@@ -10,13 +10,13 @@ import { homeShort } from './projectname.ts'
 import { q, getSetting, setSetting, now, one } from './db.ts'
 import { bus, emit, patch, type Patch, type HqEvent } from './events.ts'
 import { beats } from './beats.ts'
-import { allAgents, getAgent, liveAgents, onDialog, pageAgent, stopAgent, update, type Agent } from './agents.ts'
+import { allAgents, getAgent, liveAgents, onDialog, pageAgent, update, type Agent } from './agents.ts'
 import type { Term } from './terminal.ts'
 import { termMessage } from './termws.ts'
 import { createFeature, createTicket, launchEngineer, resumeEngineer, startReady, startReadyRepo, fillSlots, cancelTicket, cancelFeature, fixConflicts } from './tickets.ts'
 import { readCriteria } from './criteria.ts'
 import { messageTpm, restartTpm } from './tpm.ts'
-import { freshStart, freshStartAll, parkRepo, resumeRepo } from './freshstart.ts'
+import { freshStart, freshStartAll, parkRepo, resumeRepo, userStop } from './freshstart.ts'
 import { clearRepo } from './clear.ts'
 import { HostRefused, setAllowedHost } from './allowhosts.ts'
 import { removeRepo } from './remove.ts'
@@ -66,7 +66,11 @@ function seedExtras(): void {
     const cur = extras.get(r.agent_id) ?? {}; if (!('steps_total' in cur)) extras.set(r.agent_id, { ...cur, steps_done: r.done ?? 0, steps_total: r.total })
   }
 }
-bus.on('patch', (p: Patch) => { if (p.entity === 'agent' && p.patch) { const cur = extras.get(p.id) ?? {}; for (const [k, v] of Object.entries(p.patch)) if (['activity', 'last_message', 'steps_done', 'steps_total', 'context_tokens', 'five_hour_pct', 'seven_day_pct', 'type_waits'].includes(k)) cur[k] = v; extras.set(p.id, cur) } })
+// fresh_next_at: Bug 476, a new session is starting after this agent's fresh start (freshstart.ts completeFreshStart)
+const EXTRAS = ['activity', 'last_message', 'steps_done', 'steps_total', 'context_tokens', 'five_hour_pct', 'seven_day_pct', 'type_waits', 'fresh_next_at']
+bus.on('patch', (p: Patch) => {
+  if (p.entity === 'agent' && p.patch) { const cur = extras.get(p.id) ?? {}; for (const [k, v] of Object.entries(p.patch)) if (EXTRAS.includes(k)) cur[k] = v; extras.set(p.id, cur) }
+})
 /** What follows a clicked Fresh start: the body's choice, else the user's setting ('wait' parks the work for Resume). */
 const afterFresh = (v: unknown): 'continue' | 'park' => v === 'continue' || v === 'park' ? v : getSetting('after_fresh_start', DEFAULTS.after_fresh_start) === 'wait' ? 'park' : 'continue'
 /** Bug 122: an exited agent has no activity line, even when a late patch (a build's turn coming up after it was stopped) left one in `extras`. */
@@ -207,7 +211,7 @@ async function api(req: http.IncomingMessage, url: URL, res: http.ServerResponse
     if (r0 === 'tickets' && r1 && r2 === 'resume') { try { return json(res, 200, agentView(await resumeEngineer(r1))) } catch (e) { return json(res, 409, { error: (e as Error).message }) } }
     if (r0 === 'agents' && r1 && r2 === 'stop-frozen-runs' && req.method === 'POST') {
       try { return json(res, 200, await stopFrozen(r1, 'user')) } catch (e) { return json(res, 409, { error: (e as Error).message }) } }
-    if (r0 === 'agents' && r1 && r2 === 'stop') { await stopAgent(r1, 'user'); return json(res, 200, { ok: true }) }
+    if (r0 === 'agents' && r1 && r2 === 'stop') { await userStop(r1); return json(res, 200, { ok: true }) } // Bug 473: calls off a fresh start
     if (r0 === 'agents' && r1 && r2 === 'takeover') { update(r1, { takeover_locked_until: body.locked ? now() + 365 * 86_400_000 : 0 }); return json(res, 200, { ok: true }) }
     if (r0 === 'agents' && r1 && r2 === 'type') { const a = getAgent(r1); if (!a) return json(res, 404, {}); update(r1, { takeover_locked_until: now() + getSetting('takeover_lock_s', DEFAULTS.takeover_lock_s) * 1000 }); await tmux.sendKeys(a.tmux_session, String(body.text ?? ''), body.enter !== false); return json(res, 200, { ok: true }) }
     if (r0 === 'agents' && r1 && r2 === 'events') { if (!getAgent(r1)) return json(res, 404, { error: 'no such agent' }) // Bug 121: its Events tab

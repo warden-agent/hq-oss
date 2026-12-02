@@ -112,6 +112,7 @@ test("a change HQ can't send back changes nothing; with no engineer left a fresh
   assert.equal(e2.in_plan_mode, 0); assert.equal((await hq.state()).reviews.filter((x: any) => x.ticket_id === t.id).length, 0)
   assert.ok((await sent('hq', tpm)).some((m: any) => m.body.startsWith(`HQ: engineer ${e2.id} started on T-01 to build the change to its spec (branch hq/s2/T-01-invoices).`)))
   // That engineer stops before it's built: the user is told once, with the button that starts another.
+  assert.equal((await hq.mcp(e2.id, 'report_blocked', { reason: 'B445: not the next one\'s' })).isError, false)
   await hq.api(`agents/${e2.id}/stop`, {}); await hq.api(`repos/${repo.id}/sync`, {})
   const n = await waitFor('the stopped-engineer notice', async () => (await notices(t, 'change_stalled'))[0])
   assert.equal(n.detail, 'T-01: its engineer stopped while building the change to its spec. Press Build the change to start another.')
@@ -127,6 +128,8 @@ test("a change HQ can't send back changes nothing; with no engineer left a fresh
   assert.equal((await sent('hq', e2.id)).filter((m: any) => !m.delivered_at).length, 0)
   assert.match(prompt(e3.id), /HQ: the TPM changed the spec of T-01 after it was finished\./); assert.doesNotMatch(prompt(e3.id), /conflict|git merge/)
   assert.equal((await notices(t, 'change_stalled')).length, 0)
+  // Bug 445, what it must not catch: a send-back's fresh engineer starts other work, so the stopped one's blocker stays its own
+  assert.deepEqual((await notices(t, 'blocked')).filter((a: any) => !a.resolved_at).map((a: any) => a.agent_id), [e2.id])
   now = await tk(t); assert.deepEqual([now.status, now.fixing, now.assignee_agent_id], ['resolving', 'changes', e3.id])
   // It builds the change: finished again, and it merges.
   await finish(e3, wtOf(dir, t), 'v1\ninvoices with totals\n')
@@ -164,6 +167,19 @@ test('an engineer whose ticket is finished stops once its turn has ended; the ti
   // Merging needs no engineer: the work lands and the worktree goes.
   assert.equal((await merge(t)).status, 200); assert.equal(fs.readFileSync(path.join(dir, 'version.txt'), 'utf8'), 'v1\norders\n')
   await waitFor('its worktree to go', () => !fs.existsSync(wtOf(dir, t)))
+  // Bug 465: merged, it still isn't "Unknown recipient": whoever writes to its engineer hears that it's merged, and what to do instead.
+  assert.equal((await tk(t)).status, 'merged')
+  const merged = (next: string) => `T-01 is merged and its engineer (${e.id}) has stopped, so nobody would read this. Nothing was sent. ${next}`
+  r = await hq.mcp(tpm, 'send_message', { to: e.id, reason: 'fyi', body: 'One more thing.' }); assert.equal(r.isError, true)
+  assert.equal(r.text, merged("To change what T-01 built, create a new ticket (create_ticket): a merged ticket can't be changed."))
+  r = await hq.mcp(e2.id, 'send_message', { to: e.id, reason: 'question', body: 'Which port do you use?' }); assert.equal(r.isError, true)
+  assert.equal(r.text, merged('Its work is in main now; ask the TPM for anything else.'))
+  // Cancelled, the same: its engineer stops, and a message to it says so.
+  assert.equal((await hq.api(`tickets/${t2.id}/cancel`, {})).status, 200); await stopped(e2)
+  const cancelled = (next: string) => `T-02 was cancelled and its engineer (${e2.id}) has stopped, so nobody would read this. Nothing was sent. ${next}`
+  r = await hq.mcp(tpm, 'send_message', { to: e2.id, reason: 'fyi', body: 'One more thing.' }); assert.equal(r.isError, true)
+  assert.equal(r.text, cancelled('To build it after all, create a new ticket (create_ticket).'))
+  assert.equal((await sent(tpm, e.id)).length + (await sent(e2.id, e.id)).length + (await sent(tpm, e2.id)).length, 0)
 })
 
 test('a finished engineer with something left to do is kept: a helper of its own, a message on its way, a person in its terminal', async () => {
@@ -371,4 +387,32 @@ test("Bug 421: the same for Fix conflicts: an engineer that asked a question whi
   assert.doesNotMatch(p, /Approved plan|carry on/)
   now = await tk(t2); assert.deepEqual([now.status, now.prior_status, now.assignee_agent_id], ['awaiting_answer', 'resolving', e3.id])
   assert.deepEqual((await hq.state()).questions.filter((x: any) => x.ticket_id === t2.id).map((x: any) => [x.from_agent_id, x.to_target]), [[e3.id, tpm]])
+})
+
+test("Bug 441: a sent-back ticket merged by hand while its engineer waits on a question: HQ notices, and the question closes with words to whoever was asked", async () => {
+  await hq.api('settings', { key: 'concurrency_cap', value: 20 }) // the earlier tests' engineers still run
+  const { dir, repo, f, tpm } = await setup('b441q')
+  const t1 = await ticket(f, 'Orders'), t2 = await ticket(f, 'Invoices'); await launch(t1); await launch(t2)
+  const e1 = await liveEngineer(t1), e2 = await liveEngineer(t2)
+  await finish(e1, wtOf(dir, t1), 'v1\norders\n'); await finish(e2, wtOf(dir, t2), 'v1\ninvoices\n')
+  assert.equal((await merge(t1)).status, 200); await waitFor('T-02 flagged', async () => (await tk(t2)).conflict_files === '["version.txt"]')
+  assert.equal((await fix(t2)).status, 200)
+  const e = await liveEngineer(t2), asked = (await tk(t2)).assignee_agent_id; assert.equal(e.id, asked)
+  assert.equal((await hq.mcp(e.id, 'send_message', { to: 'tpm', reason: 'question', body: 'Keep both lines?\nOr only mine? (Q-441)' })).isError, false)
+  assert.deepEqual([(await tk(t2)).status, (await tk(t2)).prior_status], ['awaiting_answer', 'resolving'])
+  // The user merges its branch by hand, fixing the conflict themselves; a sync looks again (as the 2-minute watcher would).
+  try { sh(dir, 'merge', '--no-edit', (await tk(t2)).branch) } catch { /* the conflict */ }
+  fs.writeFileSync(path.join(dir, 'version.txt'), 'v1\norders\ninvoices\n'); sh(dir, 'add', 'version.txt'); sh(dir, 'commit', '--no-edit', '-q')
+  await hq.api(`repos/${repo.id}/sync`, {})
+  await waitFor('T-02 merged', async () => (await tk(t2)).status === 'merged')
+  await stopped(e)
+  const now = await tk(t2); assert.deepEqual([now.prior_status, now.conflict_files], [null, null])
+  assert.deepEqual((await hq.state()).questions.filter((x: any) => x.ticket_id === t2.id), []) // nothing left waiting on an answer
+  const closed = ' Its engineer was waiting on an answer and has stopped, as its work is in main: its question to '
+  const n = await notices(t2, 'merged'); assert.equal(n.length, 1)
+  assert.equal(n[0].detail, `T-02 merged.${closed}the TPM ("Keep both lines? Or only mine? (Q-441)") is closed unanswered.`)
+  const told = (await sent('hq', tpm)).map((m: any) => m.body).filter((b: string) => b.startsWith('HQ: T-02 merged.'))
+  assert.deepEqual(told, [`HQ: T-02 merged. It was merged outside HQ, so HQ did not test it as it merged.${closed}you ("Keep both lines? Or only mine? (Q-441)") is closed unanswered.`])
+  // An answer that comes late reaches nobody: HQ says so instead of sending it.
+  const late = await hq.mcp(tpm, 'send_message', { to: e.id, reason: 'answer', body: 'Both.' }); assert.equal(late.isError, true, late.text)
 })

@@ -7,6 +7,7 @@ import type { Message } from './delivery.ts'
 import { autoGoing, hqMoves, type Feature, type Repo, type Ticket } from './records.ts'
 import { criteriaBlock, criteriaOf } from './criteria.ts'
 import { replanDue } from './replan.ts'
+import { NO_ENGINEER } from './stopword.ts'
 
 /** Bug 301: its PR was closed on GitHub without merging. The board offers Merge (a new PR, merged) and Make PR; auto mode merges it through a new PR. */
 const closedPr = (t: Ticket, hq: boolean): string => `finished and pushed; PR #${t.pr_number} was closed on GitHub without merging, so `
@@ -15,17 +16,18 @@ const closedPr = (t: Ticket, hq: boolean): string => `finished and pushed; PR #$
  *  so. Not a parked ticket, and nothing starts or merges while auto mode is stopped: the user does, as the board's buttons say (hqMoves). Plans are the
  *  exception: HQ checks every plan while auto mode is on, stopped or parked too (gate.ts, plancheck.ts autoOn), as the board says (Bug 292). The TPM
  *  never starts while its project is being cleared (tpm.ts notClearing), so these words have no clearing case. */
-function standing(t: Ticket, all: Ticket[], repo: Repo): string {
+function standing(t: BoardTicket, all: Ticket[], repo: Repo): string {
   const on = !!repo.auto_mode, hq = hqMoves(repo, t), main = repo.default_branch // Bug 210: the project's own, say master
   const waits = unmergedDeps(t, all), clash = conflictLine(t, hq, main)
+  const at = (doing: string, working: string): string => t.engineer ? stoppedLine(t.engineer, doing) : working // Bug 466
   const now = ((): string => {
     switch (t.status) {
       case 'queued': return waits.length ? `waits for ${waits.join(', ')} to merge` : t.go_ahead ? 'started: HQ starts an engineer on it when a slot frees up (Bug 127)'
         : hq ? 'ready; HQ starts it when your turn ends' : 'ready to start (the user starts it from HQ)'
-      case 'planning': return 'an engineer is writing its plan'
+      case 'planning': return at('writing its plan', 'an engineer is writing its plan')
       case 'plan_review': return on ? 'HQ checks its plan, then approves it or sends it back' : "its plan waits for the user's review"
-      case 'implementing': return replanDue(t, repo.id) ? 'its spec changed after its plan was approved: its engineer shows the user a new plan first (Bug 371)'
-        : 'an engineer is building it'
+      case 'implementing': return replanDue(t, repo.id) ? at('making a new plan for its changed spec (Bug 371)',
+        'its spec changed after its plan was approved: its engineer shows the user a new plan first (Bug 371)') : at('building it', 'an engineer is building it')
       case 'awaiting_answer': return 'its engineer waits for an answer'
       case 'escalated': return 'escalated to the user'
       case 'pr_ready': if (clash) return `finished${t.pr_state === 'local' ? '' : ' and pushed'}, but it ${clash}`
@@ -35,12 +37,18 @@ function standing(t: Ticket, all: Ticket[], repo: Repo): string {
       case 'pr_open': if (clash) return `finished, but PR #${t.pr_number} ${clash}`
         if (t.pr_state === 'closed') return closedPr(t, hq)
         return hq ? `finished; HQ tests PR #${t.pr_number} on ${main} and merges it` : `finished; PR #${t.pr_number} waits for the user's merge`
-      case 'resolving': return `its engineer is ${fixWords(t.fixing, main).ing}`
+      case 'resolving': { const ing = fixWords(t.fixing, main).ing; return at(ing, `its engineer is ${ing}`) }
       default: return t.status
     }
   })()
   return repo.auto_mode && t.auto_parked_why ? `${now} (auto mode parked it: ${t.auto_parked_why.replace(/\.$/, '')})` : now
 }
+/** Bug 466: a ticket on a new TPM's board, with list_tickets' `engineer` word (stopword.ts engineerWord) when its engineer isn't working (tpm.ts board). */
+export type BoardTicket = Ticket & { engineer?: string | null }
+/** Bug 466: a ticket at work whose engineer isn't working, in list_tickets' words (Bug 452), with what it was doing and what sets it going again. */
+const stoppedLine = (word: string, doing: string): string => word === NO_ENGINEER ? `${NO_ENGINEER}: its engineer stopped while ${doing}`
+  : `its engineer is ${word} while ${doing} (${word === 'interrupted' ? 'its turn was cut short; a message to it sets it going again'
+    : "the user's Resume sets it going again"})`
 /** Bug 243: a finished ticket that conflicts with the default branch, in the board's words (which files, who merged first), and who moves next: on auto
  *  HQ sends it back to its engineer (auto.ts), else the user presses Fix conflicts on its box. null when it merges cleanly. */
 function conflictLine(t: Ticket, hq: boolean, main: string): string | null {
@@ -69,9 +77,11 @@ function autoLine(repo: Repo, history: boolean): string {
 const stamp = (t: number): string => `${new Date(t).toISOString().slice(0, 16).replace('T', ' ')} UTC`
 /** The launch prompt of the project's TPM (Bug 52), built from HQ's records, never from an old session. `previous`: the session
  *  it takes over from (a fresh start, a resume, a TPM that stopped), with its handoff note. `cleared`: the user just cleared the
- *  board. `message`: what the user just wrote, when that is what starts it. PROJECT.md and features/ have the rest. */
+ *  board; `clearedSince`: no TPM session has run since the last Clear (Bug 477). `message`: what the user just wrote, when that is what
+ *  starts it. PROJECT.md and features/ have the rest. */
 export function tpmPrompt(repo: Repo, o: { ws: string; previous: string | null; note?: string | null; olderNote?: number | null;
-  board: { f: Feature; tickets: Ticket[] }[]; messages: Message[]; message?: string | null; cleared?: boolean; context?: boolean; localOnly?: boolean }): string {
+  board: { f: Feature; tickets: BoardTicket[] }[]; messages: Message[]; message?: string | null; cleared?: boolean; clearedSince?: boolean;
+  context?: boolean; localOnly?: boolean }): string {
   const name = (f: Feature) => f.handle ? `${f.handle} ${f.title}` : f.title
   const board = o.board.map(({ f, tickets }) => `- ${name(f)}\n${tickets.map((t) => `  - ${t.key} (${t.size}) ${t.title}: ${standing(t, tickets, repo)}${t.branch ? ` · branch ${t.branch}` : ''}`)
     .join('\n') || '  - no tickets yet'}`).join('\n')
@@ -89,9 +99,12 @@ export function tpmPrompt(repo: Repo, o: { ws: string; previous: string | null; 
     + (o.localOnly ? `\n\nHQ can't push to ${repo.name}, so nothing in it goes to GitHub: no PRs; ${autoGoing(repo) ? 'HQ merges' : 'the user merges'} finished tickets into the local`
       + ` ${repo.default_branch}${autoGoing(repo) ? '' : ' from HQ'}.` : '') // stopped: the user, until Resume (Bug 292)
   // Bug 442: `olderNote` (when it was left): an earlier session's note; the last one ended without writing its own. It stays the project's memory (Bug 52)
+  // Bug 477: `clearedSince`: the board was cleared after the last session, so there is no ticket list or message to point at: the note's tickets are gone
+  const gone = 'the board was cleared after it was written: any tickets it names are gone, their code kept on their branches'
   const note = !o.note ? '' : o.olderNote ? `\n\nThe handoff note an earlier TPM session left on ${stamp(o.olderNote)}. The last session${o.previous ? ` (${o.previous})` : ''}`
-    + ' ended without writing one, so what this says is in flight or next may be out of date: HQ\'s ticket list above and the last messages are newer.'
-    + `\n${o.note}` : `\n\nThe previous TPM's handoff note (HQ's ticket list above is the truth for statuses):\n${o.note}`
+    + ` ended without writing one, so what this says is in flight or next may be out of date${o.clearedSince ? `, and ${gone}.`
+      : ': HQ\'s ticket list above and the last messages are newer.'}\n${o.note}`
+    : `\n\nThe previous TPM's handoff note (${o.clearedSince ? gone : 'HQ\'s ticket list above is the truth for statuses'}):\n${o.note}`
   const ask = o.message
     ? `\n\nThe user's new message, verbatim:\n"""\n${o.message}\n"""\n\nAct on it. New work: start_feature, then create_ticket for each ticket (S/M/L, spec, criteria,`
       + ' expected_files, depends_on), set_merge_order, and tell the user the breakdown in a few lines; don\'t assign tickets unless they ask you to start now.'

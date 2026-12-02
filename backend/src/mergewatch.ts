@@ -2,7 +2,7 @@
 import fs from 'node:fs'
 import { changedWords, checkOf, testedFor } from './hqcheckrules.ts'
 import path from 'node:path'
-import { attention, resolveForTicket, resolveKind, resolveKindForTicket } from './attention.ts'
+import { attention, resolveAttention, resolveForTicket, resolveKind, resolveKindForTicket, type Attention } from './attention.ts'
 import { branchMerged, parseGithubRemote } from './reposync.ts'
 import { decidingPr, mergePr, openOrLink, prsForBranch, pushBranch, type Pr } from './github.ts'
 import { FINISHED, readyDependents } from './readiness.ts'
@@ -11,10 +11,10 @@ import { bus, emit } from './events.ts'
 import { beat } from './beats.ts'
 import { j } from './util.ts'
 import { conflictsWith, mergeIntoMain, names } from './localmerge.ts'
-import { backWords, clearConflict, clearStalled, fixButton, fixWords, forTests, mergeBase, notedSince, setConflict, stalledKind, testsFailed, whoMergedFirst }
-  from './conflicts.ts'
+import { backWords, clearConflict, clearStalled, fixButton, fixWords, forTests, mergeBase, notedSince, sentBack, SENT_BACK_SQL, setConflict, stalledKind, testsFailed,
+  whoMergedFirst } from './conflicts.ts'
 import { getAgent, stopAgent, type Agent } from './agents.ts'
-import { sendMessage } from './delivery.ts'
+import { displayName, dropOldQuestions, openQuestions, sendMessage, type QuestionView } from './delivery.ts'
 import { autoGoing, getFeature, getRepo, getTicket, keepCheck, sweepNotices, setTicket, ticketForAgent, tickets, usesGithub, type Feature, type MergeTest, type Repo, type Ticket, liveTpm,
   closedWhy, hqMoves } from './records.ts'
 import { countWords, took } from './testcounts.ts'
@@ -68,7 +68,7 @@ export async function finishTicket(agent: Agent, title: string, body: string, na
   const from = (await mergedPart(repo.path, base.ref, t))?.from ?? base.ref // its tests count from where it began, part of it in main or not
   const checked = await checkProof({ repoPath: repo.path, base: from, branch: t.branch, criteria: criteriaOf(cur), tests: given, expected: j<string[]>(cur.expected_files, []), at: now() })
   if ('problem' in checked) throw new Error(checked.problem)
-  const fixed = t.status === 'resolving' || (t.status === 'awaiting_answer' && t.prior_status === 'resolving')
+  const fixed = sentBack(t)
   const tests = fixed && forTests(t.fixing) // it went back for its tests, not conflicts (Bug 84)
   // Bug 373: back from HQ's check of it: what its engineer changed since the commit HQ tested, read before anything is saved
   const did = tests ? await changedSince(repo.path, t.finished_sha, sha, base.ref) : null
@@ -238,10 +238,12 @@ export function checkMerges(): Promise<void> {
   checking = (async () => { do { again = false; try { await checkOnce() } finally { beat('merges') } } while (again) })().finally(() => { checking = null })
   return checking
 }
+/** The tickets the watcher looks at: finished ones waiting on their merge, and sent-back ones (Bug 441: also while their engineer waits on a question). */
+const WATCHED = `(t.status IN ('pr_ready', 'pr_open') OR ${SENT_BACK_SQL})`
 async function checkOnce(): Promise<void> {
   const waiting = q<Ticket & { repo_id: string }>(`SELECT t.*, f.repo_id FROM tickets t JOIN features f ON f.id = t.feature_id
     JOIN repos r ON r.id = f.repo_id
-    WHERE t.status IN ('pr_ready', 'pr_open', 'resolving') AND f.status != 'cancelled' AND t.branch IS NOT NULL AND r.clearing_at IS NULL`)
+    WHERE ${WATCHED} AND f.status != 'cancelled' AND t.branch IS NOT NULL AND r.clearing_at IS NULL`)
   for (const t of waiting) {
     const repo = getRepo(t.repo_id); if (!repo || !t.branch) continue
     const slug = usesGithub(repo) ? parseGithubRemote(repo.remote ?? '') : null
@@ -251,7 +253,7 @@ async function checkOnce(): Promise<void> {
     const pr = decidingPr(prs ?? [])
     if (pr?.state === 'MERGED') { markMerged(t, pr, ownMerge(t)); continue }
     if (pr?.state === 'OPEN') {
-      const resolving = t.status === 'resolving' // its engineer is merging main in: only the PR fields change
+      const resolving = sentBack(t) // its engineer is merging main in (or asked a question meanwhile): only the PR fields change
       if ((!resolving && t.status !== 'pr_open') || t.pr_number !== pr.number || t.pr_state !== 'open') {
         setTicket(t.id, { ...(resolving ? {} : { status: 'pr_open' as const }), pr_number: pr.number, pr_url: pr.url, pr_state: 'open' })
       }
@@ -275,6 +277,7 @@ const toldStopped = new Set<string>() // engineers whose stalled fix the user ha
  *  cleanly again loses them. A resolving ticket whose engineer has gone gets the notice again, so Fix conflicts can restart it; one
  *  that went back for its tests gets its own notice and Fix tests (Bug 84), one that went back for a changed spec, Build the change. */
 async function checkConflict(t0: Ticket, repo: Repo, pr?: Pr): Promise<void> {
+  // not while its engineer waits on an answer (Bug 441): one that exits meanwhile gets engineer_exited, and Resume briefs the next one (Bug 421)
   const t = getTicket(t0.id); if (!t?.branch || !['pr_ready', 'pr_open', 'resolving'].includes(t.status)) return
   if (t.status === 'resolving') {
     const eng = t.assignee_agent_id ? getAgent(t.assignee_agent_id) : undefined
@@ -336,7 +339,8 @@ function markMerged(t: Ticket, pr: Pr | null, o: { byUser?: boolean; tested?: Te
     return
   }
   saveMergeTest(t.id, m, o.tested?.output ?? null)
-  setTicket(t.id, { status: 'merged', pr_state: 'merged', conflict_files: null, conflict_with: null, ...(pr ? { pr_number: pr.number, pr_url: pr.url } : {}) })
+  const closed = closeQuestions(t) // before it leaves awaiting_answer
+  setTicket(t.id, { status: 'merged', prior_status: null, pr_state: 'merged', conflict_files: null, conflict_with: null, ...(pr ? { pr_number: pr.number, pr_url: pr.url } : {}) })
   emit({ agentId: t.assignee_agent_id, source: 'system', kind: 'ticket.merged', payload: { ticket: t.id, key: t.key, pr: pr?.number ?? null } })
   const a = t.assignee_agent_id ? getAgent(t.assignee_agent_id) : undefined
   if (t.assignee_agent_id) for (const k of ['pr_ready', 'pr_open', 'pr_failed']) resolveKind(k, t.assignee_agent_id)
@@ -346,12 +350,36 @@ function markMerged(t: Ticket, pr: Pr | null, o: { byUser?: boolean; tested?: Te
   const f = getFeature(t.feature_id)!; applyMapOnMerge(t, f.repo_id) // its change to the feature map goes in with its work (mapstore.ts)
   const ready = readyDependents(t.key, tickets(f.id), j<string[]>(f.merge_order, [])).map((x) => x.key)
   const what = `${t.key} merged${pr ? ` (PR #${pr.number})` : ''}.${ready.length ? ` Ready now: ${ready.join(', ')}.` : ''}`
-  const cur = getRepo(f.repo_id), auto = !!cur && autoGoing(cur) // auto mode starts what's ready and sums the run up at the end; stopped, the user does (Bug 246)
-  if (!auto && (ready.length || !o.byUser)) {
-    attention('merged', ready.length ? `${what} ${startWords(ready.length, !!cur?.auto_mode, !canLaunch().free)}` : what, { agentId: t.assignee_agent_id, ticketId: t.id })
+  // auto mode starts what's ready and sums the run up at the end; stopped, the user does (Bug 246)
+  const cur = getRepo(f.repo_id), auto = !!cur && autoGoing(cur), main = cur?.default_branch ?? 'main'
+  if ((!auto && (ready.length || !o.byUser)) || closed.some((x) => x.to_target === 'user')) { // a question to the user closed: they hear so, on auto too
+    const said = !auto && ready.length ? `${what} ${startWords(ready.length, !!cur?.auto_mode, !canLaunch().free)}` : what
+    attention('merged', `${said}${closedWords(closed, 'user', main)}`, { agentId: t.assignee_agent_id, ticketId: t.id })
   }
-  const tested = `${t.key} merged${pr ? ` (PR #${pr.number})` : ''}. ${testedWords(m, getRepo(f.repo_id)?.default_branch ?? 'main')}` // what HQ ran on it first (Bug 126)
-  tellTpm(f, `HQ: ${tested}${ready.length ? ` Ready now: ${ready.join(', ')}.${auto ? ' HQ starts them.' : ' The user starts them from HQ.'}` : ''}`)
+  const tested = `${t.key} merged${pr ? ` (PR #${pr.number})` : ''}. ${testedWords(m, main)}` // what HQ ran on it first (Bug 126)
+  tellTpm(f, `HQ: ${tested}${ready.length ? ` Ready now: ${ready.join(', ')}.${auto ? ' HQ starts them.' : ' The user starts them from HQ.'}` : ''}${closedWords(closed, 'tpm', main)}`)
+}
+/** Bug 441: a sent-back ticket merged (by hand) while its engineer waited on an answer: the engineer stops with its work in main, so the questions it waited on
+ *  close unanswered and leave the page, with the "Message for you" notice of one it asked the user. The merge's words quote them (closedWords): whoever was asked
+ *  hears what became of the question instead of seeing it vanish. Questions an earlier wait left open aren't waited on (Bug 157) and aren't quoted. */
+function closeQuestions(t: Ticket): QuestionView[] {
+  if (getTicket(t.id)?.status !== 'awaiting_answer') return []
+  const open = openQuestions().filter((x) => x.ticket_id === t.id).reverse() // oldest first
+  dropOldQuestions(t.id)
+  for (const x of open.filter((y) => y.to_target === 'user')) { // delivery.ts raised it as `<name> (question): <first 200 characters>`
+    const told = q<Attention>("SELECT * FROM needs_attention WHERE agent_id = ? AND kind = 'message_for_user' AND resolved_at IS NULL", x.from_agent_id)
+    for (const a of told) if (a.detail.endsWith(` (question): ${x.body.slice(0, 200)}`)) resolveAttention(a.id)
+  }
+  return open
+}
+/** What became of the questions closeQuestions closed, for the user's notice or the TPM's message ('' when none). */
+export function closedWords(closed: Pick<QuestionView, 'to_target' | 'body'>[], to: 'user' | 'tpm', base: string): string {
+  if (!closed.length) return ''
+  const who = (x: string): string => x === 'user' ? (to === 'user' ? 'you' : 'the user') : x === 'team' ? 'the team'
+    : getAgent(x)?.role === 'tpm' ? (to === 'tpm' ? 'you' : 'the TPM') : displayName(x)
+  const quote = (b: string): string => { const l = b.replace(/\s+/g, ' ').trim(); return `"${l.length > 200 ? `${l.slice(0, 197)}...` : l}"` }
+  const each = closed.map((x) => `its question to ${who(x.to_target)} (${quote(x.body)})`).join(' and ')
+  return ` Its engineer was waiting on an answer and has stopped, as its work is in ${base}: ${each} ${closed.length > 1 ? 'are' : 'is'} closed unanswered.`
 }
 /** Bug 264: where the user starts tickets that are ready, by the buttons' own names: Start under Your turn (the TPM box and the ⚠ menu; its label names the
  *  tickets) and Launch engineer on a ticket's box (frontend/src/Nodes.tsx, App.tsx, board.ts). Only said while auto mode isn't going (markMerged): `stopped`, it is
@@ -477,10 +505,10 @@ async function mergeOnGithub(t: Ticket, repo: Repo, tested?: Tested, head?: stri
   void syncRepo(repo.id).catch(() => {}) // local main gets the merge
   return { merged: true, sha, already: false }
 }
-/** Every 2 min, only while some ticket waits for its PR to be opened or merged (or for its conflicts to be fixed). */
+/** Every 2 min, only while some ticket waits for its PR to be opened or merged (or for its conflicts, tests or change to be fixed). */
 export function startMergeWatcher(): void {
   const tick = () => {
-    sweepNotices(); if (!one("SELECT 1 AS x FROM tickets WHERE status IN ('pr_ready', 'pr_open', 'resolving')")) return
+    sweepNotices(); if (!one(`SELECT 1 AS x FROM tickets t WHERE ${WATCHED}`)) return
     checkMerges().catch((e) => emit({ agentId: null, source: 'system', kind: 'merge.check.error', payload: { error: String(e) } }))
   }
   tick(); setInterval(tick, 120_000)

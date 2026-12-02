@@ -8,12 +8,12 @@ import os from 'node:os'
 import path from 'node:path'
 import { execFile } from 'node:child_process'
 import { createRequire } from 'node:module'
-import type { Recipe } from './apprun.ts'
+import { npmWorkspace, packageManager, type Recipe } from './apprun.ts'
 import { copyMainData } from './trydata.ts'
 import { shq } from './util.ts'
 import { movedNoStart, type MovedPort, type Seen } from './smokerules.ts'
 import { blocked, placePorts } from './testports.ts'
-import { toolCaches } from './testrun.ts'
+import { testInstall, toolCaches } from './testrun.ts'
 
 /** What HQ starts to look at a project's app: its launch recipe (the user's own command, or the steps they OK'd for the preview), the checkout whose own
  *  settings and data a copy is taken of (as Try it does), and the recipe in a few words for a report. */
@@ -74,8 +74,19 @@ export function ensureBrowser(): Promise<string | null> {
 type Run = (cwd: string, cmd: string, o: { network: boolean; timeoutMs: number; signal?: AbortSignal; block?: number[]; env?: Record<string, string> }) =>
   Promise<{ code: number | null; output: string; timedOut: boolean }>
 /** A part's install is needed in a fresh checkout unless its packages came with it: HQ copies the main checkout's node_modules into a test checkout
- *  (worktrees.ts seedPackages), and an npm install on top of them would only rewrite files. Anything else (uv sync, go build) is quick when up to date. */
-const installs = (p: Recipe['parts'][number], dir: string): boolean => !!p.install && !(/^(npm|yarn|pnpm|bun)\b/.test(p.install.trim()) && fs.existsSync(path.join(dir, 'node_modules')))
+ *  (worktrees.ts seedPackages), and an npm install on top of them would only rewrite files. Anything else (uv sync, go build) is quick when up to date.
+ *  Bug 471: npm, Yarn and Bun put a workspace member's packages in its root's node_modules (one inside the checkout `wt` that lists it), so a member
+ *  (web/) has them when its root does; pnpm gives each member a node_modules of its own. Null: no install; else where it runs and what.
+ *  Bug 479: when that root has none yet, the member's own install wrote them there, and HQ's sandbox lets a run write only in the folder it starts in, so it
+ *  failed (EPERM). Such a member gets the install HQ's own test run gives it (testrun.ts testInstall: at the root), run from the checkout as a test run's
+ *  is, when that install is the recipe's tool; else the recipe's own command, as before. */
+const installs = (p: Recipe['parts'][number], dir: string, wt: string): { cwd: string; cmd: string } | null => {
+  const tool = p.install?.trim().match(/^(npm|yarn|pnpm|bun)\b/)?.[1], own = p.install ? { cwd: dir, cmd: p.install } : null; if (!own || !tool) return own
+  const ws = tool === 'pnpm' ? null : npmWorkspace(dir, wt)
+  if ([dir, ws].some((d) => d && fs.existsSync(path.join(d, 'node_modules')))) return null
+  const root = ws && packageManager(dir, wt).tool === tool ? testInstall(wt, path.relative(wt, dir) || '.') : null
+  return root ? { cwd: wt, cmd: root } : own
+}
 
 export type Prepared = { kind: 'ready'; plan: LookPlan } | Exclude<Seen, { kind: 'looked' }> | { kind: 'stopped' }
 /** Gets a throwaway checkout ready for the app to run in: HQ's browser on the machine, a copy of the user's own settings and data (as Try it takes), a port
@@ -92,11 +103,11 @@ export async function prepareApp(wt: string, plan0: LookPlan, o: { signal: Abort
   if (o.signal.aborted) return stopped
   const plan = placed.plan
   for (const p of plan.recipe.parts) {
-    const dir = path.join(wt, p.dir); if (!installs(p, dir)) continue
+    const how = installs(p, path.join(wt, p.dir), wt); if (!how) continue
     // Bug 454: where Yarn, pnpm and Bun keep what they download, as for HQ's test runs: else a folder of the one run, and pnpm's store in the checkout
-    const i = await o.run(dir, p.install!, { network: true, timeoutMs: INSTALL_MS, signal: o.signal, env: toolCaches(p.install!) })
+    const i = await o.run(how.cwd, how.cmd, { network: true, timeoutMs: INSTALL_MS, signal: o.signal, env: toolCaches(how.cmd) })
     if (o.signal.aborted) return stopped
-    if (i.code !== 0) return { kind: 'no_start', why: `installing its ${p.name} part failed (\`${p.install}\`)`, output: i.output.slice(-3000) }
+    if (i.code !== 0) return { kind: 'no_start', why: `installing its ${p.name} part failed (\`${how.cmd}\`)`, output: i.output.slice(-3000) }
   }
   return { kind: 'ready', plan }
 }

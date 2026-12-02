@@ -8,7 +8,7 @@ import path from 'node:path'
 import { execFileSync } from 'node:child_process'
 
 process.env.HQ_HOME = fs.mkdtempSync(path.join(os.tmpdir(), 'hq-mw-'))
-const { changedSince, didWords, finishWords, startWords } = await import('./mergewatch.ts')
+const { changedSince, closedWords, didWords, finishWords, startWords } = await import('./mergewatch.ts')
 const front = (f: string) => fs.readFileSync(path.join(import.meta.dirname, '..', '..', 'frontend', 'src', f), 'utf8')
 
 test('startWords: one ticket or several; Resume only while auto mode is on but stopped; the parallel limit when no slot is free', () => {
@@ -75,4 +75,14 @@ test('Bug 373: a ticket back from HQ\'s check: the TPM hears why it had gone bac
   assert.equal(finishWords(repo, t, { ...o, tests: false, fixed: false, again: undefined }).tpm,
     "HQ: T-01 is finished (hq/x/T-01). The user merges it into main from HQ; you'll be told when it merges.")
   assert.equal(finishWords(repo, t, { ...o, tests: false, again: undefined }).tpm, "HQ: T-01's conflicts with main are fixed. The user merges it from HQ; you'll be told when it merges.")
+})
+
+test('Bug 441: the closed questions of a ticket merged while its engineer waited on an answer, in words for the user and for the TPM', () => {
+  assert.equal(closedWords([], 'user', 'main'), '')
+  const asked = [{ to_target: 'user', body: '  Keep both\n lines? ' }]
+  assert.equal(closedWords(asked, 'user', 'main'), ' Its engineer was waiting on an answer and has stopped, as its work is in main: its question to you ("Keep both lines?") is closed unanswered.')
+  assert.equal(closedWords(asked, 'tpm', 'trunk'),
+    ' Its engineer was waiting on an answer and has stopped, as its work is in trunk: its question to the user ("Keep both lines?") is closed unanswered.')
+  const two = closedWords([...asked, { to_target: 'team', body: 'x'.repeat(300) }], 'user', 'main')
+  assert.match(two, /: its question to you \("Keep both lines\?"\) and its question to the team \("x{197}\.\.\."\) are closed unanswered\.$/)
 })

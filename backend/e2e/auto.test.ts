@@ -364,7 +364,7 @@ test('Bug 84: a ticket sent back for its tests says so, and an engineer that tak
   await until(t1, 'resolving'); assert.equal((await tk(t1)).fixing, 'tests')
   await hq.api(`agents/${e1.id}/stop`, {}) // gone before it fixed them: auto mode starts another
   const e3 = await engineer(t1, e1.id)
-  assert.match(prompt(e3.id), /It was fixing its tests on main; HQ's instructions for that are below\.[\s\S]*fails its tests[\s\S]*join/)
+  assert.match(prompt(e3.id), /It was fixing its tests on its branch; HQ's instructions for that are below\.[\s\S]*fails its tests[\s\S]*join/)
   assert.doesNotMatch(prompt(e3.id), /conflict/i); assert.equal((await tk(t1)).fixing, 'tests')
   assert.match(prompt(e3.id), /main passes them without your ticket, so the failure is your ticket's/) // Bug 405: kept for the engineer that takes over
   assert.deepEqual(await cameBack(e1.id), [`${t1.key} came back: its tests fail`]) // Bug 206
@@ -1349,7 +1349,8 @@ test('a named test that HQ\'s run skipped, or never ran, sends the ticket back; 
   // Bug 373: the TPM hears what came back and why, in HQ's words (its engineer still runs, so it used to hear nothing until "fixed its tests")
   const tpmTold = await waitFor('HQ to tell the TPM', async () => (await hq.state()).messages.find((m: any) => m.from_id === 'hq' && m.to_id === p.tpm.id && /went back/.test(m.body)))
   assert.equal(tpmTold.body, `HQ: ${t.key} went back to its engineer (${e.id}, still running) because its tests passed with it merged into main and none failed, but 2 tests `
-    + "named for its criteria weren't seen running. HQ tested it before merging, and sent it back instead of merging it.")
+    + `named for its criteria weren't seen running. HQ tested it before merging, and sent it back instead of merging it. Nothing of it is in main: main is unchanged, `
+    + `and the work to fix is on its branch ${(await tk(t)).branch}.`) // Bug 448: not "on main"
   assert.deepEqual((await proofNow(t)).tests.map((x: any) => x.state), ['skipped', 'not_run']); assert.equal(fs.existsSync(path.join(p.dir, 'add.js')), false, 'not merged')
   const w = wt(p, t); fs.writeFileSync(path.join(w, 'test', 'add.test.js'), ADD_TEST); sh(w, 'mv', 'checks/bold.js', 'test/bold.test.js'); sh(w, 'add', '-A'); sh(w, 'commit', '-qm', 'they run now')
   const same = await finish(e); assert.equal(same.isError, true) // the tests it named last time are checked again, and one has moved
@@ -1532,7 +1533,8 @@ test('Bug 184: on auto its engineer has stopped by the time a late commit lands:
     const toTpm = (await hq.state()).messages.filter((m: any) => m.to_id === p.tpm.id).map((m: any) => m.body)
     assert.ok(toTpm.some((b: string) => b.startsWith(`HQ: ${t.key}'s tested commit (${first.slice(0, 7)}) is merged into main`) && /a fresh engineer will finish them/.test(b)), toTpm.join('\n'))
     const started = toTpm.find((b: string) => b.startsWith(`HQ: engineer ${e2.id} started on ${t.key}`))
-    assert.match(started, /to take over after a fresh start \(branch/, 'no handoff note was left, and the TPM isn\'t told there was one')
+    // Bug 457: why the last one ended (stopped as it finished), not "after a fresh start"; no handoff note was left, and the TPM isn't told there was one
+    assert.match(started, /to take over after the last engineer was stopped as the ticket was finished \(branch/)
     await openPr(e2); await onPage(p, `${t.id}:ticket:running`); await letGo(p); await until(t, 'merged')
     assert.ok(fs.existsSync(path.join(p.dir, 'late.txt')))
   }))
@@ -1580,7 +1582,7 @@ test('a ticket that breaks a page goes back to its engineer with what HQ saw; wh
   assert.deepEqual(await cameBack(e2.id), [`${t2.key} came back: HQ's look at the app found something wrong`]) // Bug 206: not "tests fail"
   await hq.api(`agents/${e2.id}/stop`, {}) // gone before it fixed it: the next engineer is told the same, and the board never calls it a test failure
   const e3 = await engineer(t2, e2.id)
-  assert.match(prompt(e3.id), /It was fixing what went wrong when HQ opened the app with it on main; HQ's instructions for that are below\.[\s\S]*boom from the page/)
+  assert.match(prompt(e3.id), /It was fixing what went wrong when HQ opened the app with it merged with main; HQ's instructions for that are below\.[\s\S]*boom from the page/)
   const w = wt(p, t2); sh(w, 'merge', '--no-edit', 'main'); fs.writeFileSync(path.join(w, 'look.json'), JSON.stringify({ pages: [{ console: ['old noise'] }, { path: '/list' }] }))
   sh(w, 'add', '.'); sh(w, 'commit', '-qm', 'no boom'); await openPr(e3)
   await until(t2, 'merged'); assert.deepEqual(await lookOf(t2), { ran: 'pass', pages: 2, ms: 5, known: 1, offline: [] }); assert.equal((await tk(t2)).fixing, null)

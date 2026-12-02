@@ -225,7 +225,8 @@ test('a failing check is red; main alone decides whose it is; Send goes to the e
   assert.match(told.body, /main passes them without your ticket, so the failure is your ticket's/); assert.doesNotMatch(told.body, /may have merged first/)
   // Bug 373: the TPM hears what came back and why, in HQ's words: here a test did fail, and it is named
   assert.match((await toTpm(p, /went back/)).body, new RegExp(`^HQ: T-01 went back to its engineer \\(${eng.id}, still running\\) because its tests failed with it merged into main: `
-    + '.*adds two.*\\. The user had HQ test it and sent it back\\.$'))
+    + '.*adds two.*\\. The user had HQ test it and sent it back\\. Nothing of it is in main: main is unchanged, and the work to fix is on its branch '
+    + 'hq/red/T-01-add-maths\\.$')) // Bug 448: a Haiku TPM read "merged into main" as the bad commit being on main
   const now = await tk(t); assert.equal(now.status, 'resolving'); assert.equal(now.fixing, 'tests'); assert.ok(checkOf(now)!.sent_at)
   assert.equal(await button(t), null, 'its engineer has it: no button until it is finished again')
   assert.match((await hq.api(`tickets/${t.id}/check-send`, {})).json.error, /sent to its engineer already/)
@@ -259,6 +260,24 @@ test('Bug 426: a test command that exits 0 though a test failed is a failure, sa
   const told = await waitFor('the engineer told', async () => (await hq.state()).messages.find((m: any) => m.to_id === eng.id && /so the user sent it back to you/.test(m.body)))
   assert.match(told.body, /`npm test` exits 0 even when a test fails, so don't go by its exit code: read what it prints\. HQ went by its counts, 1 passed, 1 failed\./)
   assert.match((await toTpm(p, /went back/)).body, /because its tests failed with it merged into main: .*adds two \(`npm test` exited 0 all the same, but its output says 1 passed, 1 failed\)/)
+})
+
+// Bug 448: after a send-back a Haiku TPM told the user the bad commit was "on main": HQ's "its tests failed with it merged into main" (its test merge) didn't
+// say where the work is. Every "went back" the TPM hears says main is unchanged and names the ticket's branch: its engineer still running, and Fix tests again
+test('Bug 448: the TPM hears that a sent-back ticket\'s work is on its branch and main is unchanged, also when Fix tests starts another engineer', async () => {
+  const p = await project('b448b'), mainHead = sh(p.dir, 'rev-parse', 'main')
+  const { t, eng } = await finished(p, 'Add maths', { 'test/maths.test.js': FAIL }), branch = (await tk(t)).branch
+  assert.equal((await check(t)).status, 200); assert.equal((await ended(t)).state, 'fail')
+  assert.equal((await hq.api(`tickets/${t.id}/check-send`, {})).status, 200)
+  const where = `Nothing of it is in main: main is unchanged, and the work to fix is on its branch ${branch}.`
+  assert.ok((await toTpm(p, /went back to its engineer/)).body.endsWith(` The user had HQ test it and sent it back. ${where}`))
+  // its engineer stops before it's fixed: Fix tests starts another, and the TPM hears the same about where the work is
+  assert.equal((await hq.api(`agents/${eng.id}/stop`, {})).status, 200)
+  await waitFor('it stopped', async () => (await hq.state()).agents.find((a: any) => a.id === eng.id)?.status === 'exited')
+  const again = await hq.api(`tickets/${t.id}/fix-conflicts`, {}); assert.equal(again.status, 200, JSON.stringify(again.json)); assert.equal(again.json.via, 'launch')
+  const told = (await toTpm(p, /went back to an engineer/)).body
+  assert.ok(told.includes(`. Its last engineer stopped before finishing, so another takes it up. ${where} Engineer ${again.json.engineer} started on it (branch ${branch}).`), told)
+  assert.equal(sh(p.dir, 'rev-parse', 'main'), mainHead, 'and that is true: main has not moved')
 })
 
 test('main\'s own tests failing too: amber, not the ticket\'s fault, and nothing to send', async () => {
@@ -556,7 +575,8 @@ test('Bug 373: tests that pass with a named one unseen are amber, not a failed t
   const s = await hq.api(`tickets/${t.id}/check-send`, {}); assert.equal(s.status, 200, JSON.stringify(s.json))
   const e2: string = s.json.engineer; assert.notEqual(e2, eng.id)
   assert.equal((await toTpm(p, /went back/)).body, "HQ: T-01 went back to an engineer because its tests passed with it merged into main and none failed, but 1 test named for its "
-    + `criteria wasn't seen running. The user had HQ test it and sent it back. Engineer ${e2} started on it (branch ${branch}). Address messages for this ticket to id ${e2}.`)
+    + `criteria wasn't seen running. The user had HQ test it and sent it back. Nothing of it is in main: main is unchanged, and the work to fix is on its branch ${branch}. `
+    + `Engineer ${e2} started on it (branch ${branch}). Address messages for this ticket to id ${e2}.`)
   const tpmHeard = async () => (await hq.state()).messages.filter((m: any) => m.from_id === 'hq' && m.to_id === p.f.tpm_agent_id).map((m: any) => m.body).join('\n')
   assert.doesNotMatch(await tpmHeard(), /fix its tests|tests failed|tests fail/) // the words it guessed "its tests didn't pass" from
   let now = await tk(t); assert.deepEqual([now.status, now.fixing], ['resolving', 'tests_unseen'])

@@ -3,6 +3,8 @@
 // turn that starts during the pause is refused and stopped too, messages wait (Urgent as well), and Resume tells the stopped ones to carry on. The tests
 // act as the agents and their mods; the stand-in Claude Code shows the screens they draw.
 import { test, before, after } from 'node:test'
+import fs from 'node:fs'
+import path from 'node:path'
 import assert from 'node:assert/strict'
 import { startHq, waitFor, type Hq } from './harness.ts'
 
@@ -108,4 +110,70 @@ test('Bug 195: a turn that starts by itself during the pause is stopped; an engi
   assert.equal((await fromHq(late.id)).length, 1); assert.equal((await fromHq(idle.id)).length, 0, 'nothing to carry on with')
   const b = (await hq.modNext(idle.id)).batch; assert.match(b.text, /Read this when you can\./) // never interrupted: its mod delivers, as always
   assert.deepEqual(await hq.modNext(late.id), {}); await waitFor('the line in its terminal', () => pane(late).includes('the pause is over, carry on'))
+})
+
+// Bug 452: the TPM's list_tickets said "implementing" while the ticket's engineer sat interrupted, stopped by the pause, or wasn't running at all.
+// It now says so in the words of the ticket's pill (stopword.ts), and says nothing extra while the engineer works.
+test('Bug 452: list_tickets says when a ticket\'s engineer is interrupted, stopped by the pause, or not running, in its pill\'s words', async () => {
+  const { tpm, engs: [a, b, c], tickets } = await team('b452x', 3)
+  const keys = tickets.map((t) => t.key)
+  const listed = async (): Promise<[string, string | null][]> => {
+    const r = await hq.mcp(tpm.id, 'list_tickets'); assert.equal(r.isError, false, r.text)
+    const all = JSON.parse(r.text).flatMap((f: any) => f.tickets)
+    return keys.map((k) => { const t = all.find((x: any) => x.key === k); return [t.status, t.engineer ?? null] })
+  }
+  const at = (await listed()).map(([s]) => s); assert.ok(at.every((s) => ['planning', 'implementing'].includes(s)), at.join())
+  assert.deepEqual((await listed()).map(([, e]) => e), [null, null, null], 'all three at work: nothing extra')
+
+  await escaped(a) // Escape in a's terminal
+  await escaped(c); await hq.api(`agents/${c.id}/stop`, {}); await waitFor('c to stop', async () => (await agentNow(c.id)).status === 'exited')
+  const now1 = await listed()
+  assert.equal(now1[0]![1], 'interrupted'); assert.equal(now1[1]![1], null)
+  // stopped while interrupted: whatever it kept on record (Bug 451), no engineer runs on its ticket now
+  assert.deepEqual(now1[2], [at[2], 'no engineer running'])
+
+  // the pause stops b (a sat at its prompt already: it stays interrupted)
+  await hq.hook(b.id, { hook_event_name: 'PostModelSwitch', from_model: SONNET, to_model: OPUS, source: 'auto', requested_model: null })
+  await waitFor('b to be stopped', async () => (await agentNow(b.id)).pause_stopped_at); await escaped(b)
+  assert.deepEqual((await listed()).map(([, e]) => e), ['interrupted', 'stopped by the pause', 'no engineer running'])
+
+  // Resume: b's carry-on is typed into its terminal; once its turn starts it is at work again, and list_tickets says nothing extra
+  assert.equal((await hq.api('roles/engineer/resume', {})).status, 200)
+  assert.deepEqual((await listed()).map(([, e]) => e), ['interrupted', 'interrupted', 'no engineer running'], 'resumed, its turn not started yet')
+  assert.deepEqual(await hq.modNext(b.id), {}); await waitFor("b's line in its terminal", () => pane(b).includes('the pause is over, carry on'))
+  await hq.hook(b.id, { hook_event_name: 'UserPromptSubmit', prompt: pane(b).slice(pane(b).indexOf('HQ message batch')).replace(/\s+/g, ' ').slice(0, 60) })
+  await waitFor('b at work', async () => (await agentNow(b.id)).status === 'working')
+  assert.deepEqual((await listed()).map(([, e]) => e), ['interrupted', null, 'no engineer running'])
+})
+
+// Bug 466: a new TPM's start-up board said "an engineer is …" for a ticket whose engineer sat interrupted, stopped by the pause, or wasn't running.
+// It now says so in list_tickets' words (Bug 452), and the board of a TPM started while one works still says it's at work.
+test("Bug 466: a new TPM's board says when a ticket's engineer is interrupted, stopped by the pause, or not running, as list_tickets does", async () => {
+  const { tpm, engs: [a, b, c], tickets } = await team('b466x', 3)
+  const repoId = (await agentNow(tpm.id)).repo_id
+  /** Stop the project's TPM, write to it, and read the board in the new one's launch prompt: each ticket's line, by key. */
+  const anew = async (old: string, body: string): Promise<[string, string]> => {
+    await hq.api(`agents/${old}/stop`, {}); await waitFor('the TPM to stop', async () => (await agentNow(old)).status === 'exited')
+    const r = await hq.api(`repos/${repoId}/message`, { body }); assert.equal(r.status, 200, JSON.stringify(r.json))
+    const id = r.json.agent.id; assert.notEqual(id, old)
+    const p = fs.readFileSync(path.join(hq.hqHome, 'agents', id, 'prompt.md'), 'utf8')
+    return [id, p]
+  }
+  const line = (p: string, i: number) => p.match(new RegExp(`\\n {2}- ${tickets[i].key} \\(S\\) Part ${i + 1}: ([^\\n]*)`))?.[1] ?? ''
+  const doing = /(writing its plan|building it)/.source
+
+  await escaped(a); await escaped(c); await hq.api(`agents/${c.id}/stop`, {}); await waitFor('c to stop', async () => (await agentNow(c.id)).status === 'exited')
+  const [tpm2, p2] = await anew(tpm.id, 'how is it going b466?')
+  assert.match(line(p2, 0), new RegExp(`^its engineer is interrupted while ${doing} \\(its turn was cut short; a message to it sets it going again\\)`))
+  assert.match(line(p2, 1), /^an engineer is (writing its plan|building it)/, 'b works: at work, as before')
+  assert.match(line(p2, 2), new RegExp(`^no engineer running: its engineer stopped while ${doing}`))
+
+  // the pause stops b (a stays interrupted)
+  await hq.hook(b.id, { hook_event_name: 'PostModelSwitch', from_model: SONNET, to_model: OPUS, source: 'auto', requested_model: null })
+  await waitFor('b to be stopped', async () => (await agentNow(b.id)).pause_stopped_at); await escaped(b)
+  const [, p3] = await anew(tpm2, 'and now b466?')
+  assert.match(line(p3, 0), /^its engineer is interrupted while/)
+  assert.match(line(p3, 1), new RegExp(`^its engineer is stopped by the pause while ${doing} \\(the user's Resume sets it going again\\)`))
+  assert.match(line(p3, 2), /^no engineer running: /)
+  assert.equal((await hq.api('roles/engineer/resume', {})).status, 200) // as it was for the next test
 })

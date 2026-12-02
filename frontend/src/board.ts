@@ -3,7 +3,7 @@
 import { createContext, useContext, useRef, useState } from 'react'
 import { MarkerType, type Edge, type Node } from '@xyflow/react'
 import { agentPlanWait, agentWord, alertFrom, api, planWait, interrupted, errText, jsonList, keepNewest, liveActivity, noteLine, onDialog, pauseStopped, showError, shownStatus,
-  stopWord, unmergedDeps, waitLine, type Agent, type State } from './api'
+  unmergedDeps, waitLine, type Agent, type State } from './api'
 import { ALERT_KINDS, askedWho, firstLine, goodNews, hqAnswersPlan, keysText, ticketQuestion, turnQuestionText, yourTurn, type Ask, type Question, type Turn } from './needs.ts'
 import { featureTestsLine, mergeTestOf, mergeTestWords, runWords } from './testruns.ts'
 import { planWaitsWhy } from '../../backend/src/checks.ts'
@@ -11,6 +11,8 @@ import { autoRetries, nextMover } from '../../backend/src/mover.ts'
 import { boxCriteria, criteriaOf } from '../../backend/src/criteria.ts'
 import { checkButton, checkOf, commandGap, fixBack, gapWords, outOfDate, roundOf, unseenCount, unseenOnly, unseenWords } from '../../backend/src/hqcheckrules.ts'
 import { archiveName } from '../../backend/src/projectname.ts'
+import { AT_WORK, NO_ENGINEER, ticketStopWord } from '../../backend/src/stopword.ts'
+import { mergedWith } from '../../backend/src/trialwords.ts'
 import { fitSets } from './fit.ts'
 import { MORE, replyPreview } from './reply.ts'
 import { kTok } from './usage.ts'
@@ -39,7 +41,8 @@ export type TpmView = { repo: any; tpm: Agent | null; live: boolean; lines: Line
 /** `crit`: the line that opens its acceptance criteria ("Criteria: 2 on the screen · 1 behind it"), null with none. */
 export type TicketView = { t: any; eng: Agent | null; review: any | null; hqPlan: boolean; clearing: boolean; question: Question | null; askedWho: string
   titleRows: 1 | 2; actRows: number; lines: Line[]; acts: Act[]; att: any[]; compact: boolean; border: string; crit: string | null
-  back: boolean } // Bug 401: its engineer finished what the user sent back from HQ's test, for the user to test again (hqcheckrules.ts fixBack)
+  back: boolean // Bug 401: its engineer finished what the user sent back from HQ's test, for the user to test again (hqcheckrules.ts fixBack)
+  gap: boolean } // Bug 476: its engineer's fresh start goes on, and the new session is starting (freshGap)
 /** `fits`: which boxes the view tries to show, widest first (Bug 119); Graph.tsx shows the first one that is readable in the pane (fit.ts). */
 export type Board = { nodes: Node[]; edges: Edge[]; fits: string[][]; has: (node: string) => boolean; attNode: (a: any) => string | null; agentNode: (agentId: string) => string | null
   /** Boxes whose agent is held up until the user answers: a plan to review, a question (Bug 365: the edge pills say so). */
@@ -241,6 +244,16 @@ export const featureDone = (s: State, fid: string): boolean => {
 }
 // Fresh start: an agent writes a handoff note and a new session takes over. The rules match the backend's (freshstart.ts).
 const RESUMABLE = ['planning', 'implementing', 'awaiting_answer', 'resolving']
+/** Bug 476: a fresh start that continues ends the old session, then HQ gets the branch, the worktree and its packages ready and starts the new one (a few
+ *  seconds on a GitHub project). Meanwhile the box says so, with no Resume (HQ would answer "already starting"). The backend marks the old agent
+ *  (`fresh_next_at`, in memory only: a restart meanwhile starts nothing, and the mark is gone) and clears it once the new one runs or failed; the time
+ *  limit keeps a mark the page never saw cleared from sticking. */
+export const FRESH_NEXT_MS = 60_000
+export const FRESH_NEXT = 'fresh start · new session starting'
+const freshNext = (a: Agent | null | undefined, now: number): boolean => !!a?.fresh_next_at && now - a.fresh_next_at < FRESH_NEXT_MS
+/** Bug 476: `t` waits for the new session of its engineer's fresh start: none runs on it yet, and HQ didn't park it. */
+export const freshGap = (t: any, s: State, now = Date.now()): boolean => RESUMABLE.includes(t.status) && !t.parked_at && !liveEngineer(t, s)
+  && s.agents.some((a) => a.role === 'engineer' && a.ticket_id === t.id && freshNext(a, now))
 /** The context size past which HQ suggests a fresh start: the user's pick for the TPM, about two-thirds of it for engineers. */
 export function ctxLimit(s: State, role: string): number | null {
   const pick = Number(s.settings.context_limit ?? s.defaults.context_limit ?? 150_000)
@@ -354,15 +367,12 @@ type ParkRepo = { auto_mode: number | boolean | null; auto_stopped_why?: string 
 export const parkNext = (repo: ParkRepo | null | undefined): string => !repo?.auto_mode ? PARK_OFF : repo.auto_stopped_why ? PARK_STOPPED : PARK_NEXT
 export const parkWords = (t: { auto_parked_why?: string | null }, repo: ParkRepo | null | undefined): { why: string; next: string } | null =>
   t.auto_parked_why ? { why: t.auto_parked_why, next: parkNext(repo) } : null
-/** Bug 437: statuses whose pill says what its engineer is doing ("planning", "building", "fixing tests"). */
-const AT_WORK = ['planning', 'implementing', 'resolving']
-/** Bug 437: the pill's word while the ticket's engineer sits at its prompt after its turn was cut short (Escape, the pause), as its box says; else null. */
-const stoppedPill = (t: any, eng: Agent | null | undefined): string | null => eng && AT_WORK.includes(t.status) ? stopWord(eng) : null
 /** A ticket's status in words where the stored one would mislead (a local branch has no PR; a finished one may conflict; one sent
- *  back is fixing its conflicts or, on auto, its tests, or building a change to its spec; its engineer was interrupted or stopped by the pause, Bug 437).
+ *  back is fixing its conflicts or, on auto, its tests, or building a change to its spec; its engineer was interrupted or stopped by the pause, Bug 437,
+ *  in the words the TPM's list_tickets uses too: stopword.ts ticketStopWord, Bug 452).
  *  `back`: its engineer's fix of what the user sent back from HQ's test is back (TicketView.back), not "ready to merge" as if it had never gone (Bug 401).
- *  `eng`: its running engineer (liveEngineer). */
-export const ticketLabel = (t: any, hqPlan = false, clearing = false, back = false, eng: Agent | null = null): string => stoppedPill(t, eng)
+ *  `eng`: its running engineer (liveEngineer), null with none running; left out, the stored status's words (older callers). */
+export const ticketLabel = (t: any, hqPlan = false, clearing = false, back = false, eng?: Agent | null, gap = false): string => engineerWord(t, eng, gap)
   ?? ((t.status === 'pr_ready' || t.status === 'pr_open') && t.conflict_files != null ? 'conflicts'
   : (t.status === 'pr_ready' || t.status === 'pr_open') && t.pr_state === 'closed' ? 'PR closed' // Bug 301: not "PR open" or "ready to merge"
   : (t.status === 'pr_ready' || t.status === 'pr_open') && back ? 'fix is back'
@@ -376,8 +386,16 @@ export const ticketLabel = (t: any, hqPlan = false, clearing = false, back = fal
   : t.status === 'pr_ready' ? 'ready to merge' : ({ queued: 'not started', planning: 'planning', plan_review: 'plan for you',
     implementing: 'building', awaiting_answer: 'has a question', escalated: 'needs you', pr_open: 'PR open', resolving: 'fixing conflicts', merged: 'merged',
     cancelled: 'cancelled' } as Record<string, string>)[t.status] ?? t.status)
-/** Bug 437: the status a ticket's pill is coloured by: its engineer's idle grey while its turn is cut short, not the green of "building". */
-export const ticketTone = (t: any, eng: Agent | null = null): string => stoppedPill(t, eng) ? 'idle' : t.status
+/** Bug 437: the status a ticket's pill is coloured by: its engineer's idle grey while its turn is cut short, not the green of "building"; Bug 467: or
+ *  while none runs on it. */
+export const ticketTone = (t: any, eng?: Agent | null, gap = false): string => gap && AT_WORK.includes(t.status) ? 'launching'
+  : engineerWord(t, eng) ? 'idle' : t.status
+/** Bug 467: a ticket at work whose engineer isn't working, in the words of its box's line: ticketStopWord (interrupted, stopped by the pause, NO_ENGINEER),
+ *  but "parked" with none running on one a fresh start, a switch of projects (its line "parked · handoff note saved") or auto mode ("parked: …") parked.
+ *  `eng` left out: not known, so null (the stored status's words). Bug 476: "fresh start" while a fresh start's new session starts (`gap`: freshGap). */
+const engineerWord = (t: any, eng: Agent | null | undefined, gap = false): string | null => eng === undefined ? null
+  : gap && AT_WORK.includes(t.status) ? 'fresh start'
+  : !eng && AT_WORK.includes(t.status) && (t.parked_at || t.auto_parked_why) ? 'parked' : ticketStopWord(t, eng)
 /** Bug 301: after "PR #N was closed without merging" on a finished ticket's box, what happens next: its conflicts first (Fix conflicts is its button),
  *  else who opens a new PR (auto mode merges it through one, as the user's Merge does). `auto`: HQ does the next step itself. */
 const closedNext = (t: any, auto: boolean, base: string): string => t.status !== 'pr_ready' && t.status !== 'pr_open' ? ''
@@ -532,9 +550,11 @@ export function buildBoard(s: State, now = Date.now(), repo: any = s.repos[0] ??
   const tpmView = (): TpmView => {
     const tpm = (repo?.tpm_agent_id ? agentById.get(repo.tpm_agent_id) : undefined) ?? null, up = live(tpm), att = attOf.get('tpm') ?? []
     const parked = !!repo?.tpm_parked_at && !up, tpmIds = s.agents.filter((a) => a.role === 'tpm').map((a) => a.id)
+    const gap = !up && !parked && freshNext(tpm, now) // Bug 476: its fresh start goes on, and the new session is starting
     const reply = s.messages.filter((m) => m.to_id === 'user' && tpmIds.includes(m.from_id)).sort((a, b) => b.created_at - a.created_at)[0] ?? null
     const lines: Line[] = [up ? { text: `${tpm.status === 'launching' ? 'starting' : agentWord(tpm)}`, tone: tpm.status === 'working' ? 'emerald' : 'muted' }
       : parked ? { text: 'parked · handoff note saved · your message brings it back', tone: 'sky' }
+      : gap ? { text: FRESH_NEXT, tone: 'sky' }
       : { text: tpm ? 'not running · your message starts it again' : 'starts when you send it a message', tone: 'muted' }]
     const c = ctxLine(tpm); if (c) lines.push(c)
     if (reply) { const p = replyPreview(reply.body); lines.push({ text: `💬 ${p.text}`, tone: 'plain', more: p.more }) }
@@ -544,7 +564,7 @@ export function buildBoard(s: State, now = Date.now(), repo: any = s.repos[0] ??
       border: mine ? '#f59e0b' : up ? agentColor[tpm.status] ?? '#3f3f46' : '#3f3f46' }
   }
   const ticketView = (t: any, all: any[], base: string, loop: boolean): TicketView => {
-    const eng = liveEngineer(t, s), att = attOf.get(`t:${t.id}`) ?? []
+    const eng = liveEngineer(t, s), att = attOf.get(`t:${t.id}`) ?? [], gap = freshGap(t, s, now)
     const review = s.reviews.find((r) => r.ticket_id === t.id && r.status === 'open') ?? null // a newer plan closes the older round
     // On auto no person is asked for a plan: HQ's plan check answers it (plancheck.ts), in seconds, or once a usage limit lifts
     const hqPlan = !!review && hqAnswersPlan(s, review), wait = review ? planWait(s, t.id, review) : null // whom its plan waits on; the Agents menu says the same (Bug 216)
@@ -563,23 +583,24 @@ export function buildBoard(s: State, now = Date.now(), repo: any = s.repos[0] ??
     const inPlace = !!run && run.what !== 'command' && (t.status === 'pr_ready' || t.status === 'pr_open') && !t.auto_parked_why
     // Bug 336: a parked ticket the user started by hand (Launch, Resume, Start, Fix …): while its engineer works its first line says what that engineer
     // does, as on any ticket, and the park comes under it. Auto mode still leaves the ticket to the user (mover.ts) until Try again, so it stays parked.
-    const parkFirst = !!t.auto_parked_why && (!eng || t.status === 'pr_ready' || t.status === 'pr_open') // finished: its engineer is only on its way out
+    const parkFirst = !!t.auto_parked_why && !gap && (!eng || t.status === 'pr_ready' || t.status === 'pr_open') // finished: its engineer is only on its way out
     const parkTip = `Auto mode parked it: ${t.auto_parked_why} ${parkNext(repo)}` // the Ticket tab's words (parkWords), for the mode it's in (Bug 364)
     const parked: Line | null = !t.auto_parked_why || parkFirst ? null : { text: `parked by auto mode: ${t.auto_parked_why}`, tone: 'rose', tip: parkTip }
     const detail: Line | null = inPlace ? testing : parkFirst ? { text: `parked: ${t.auto_parked_why}`, tone: 'rose', tip: parkTip }
       : wait && clearing ? { text: hqPlan ? "HQ won't check its plan: the project is being cleared" // Bug 197
         : 'its plan stays unanswered: the project is being cleared', tone: 'muted' } // Bug 231: HQ refuses an answer now
       : wait ? (wait.since !== null ? { text: wait.text, tone: 'sky', since: wait.since, dot: 'running' } : { text: wait.text, tone: wait.hq ? 'sky' : 'amber' })
+      : gap ? { text: FRESH_NEXT, tone: 'sky', tip: 'Its engineer left its handoff note and its session ended. HQ is starting the new session, which takes over from the note.' }
       : t.pr_state === 'closed' ? { text: `PR #${t.pr_number} was closed without merging${closedNext(t, auto, base)}`, tone: 'rose' } // Bug 301: what now
       : t.status === 'resolving' ? (!eng ? { text: `${ticketLabel(t)} · its engineer stopped`, tone: 'rose' }
         : eng.status === 'idle' ? { text: `its engineer ${pauseStopped(eng) ? 'was stopped by the pause' : interrupted(eng) ? 'was interrupted' : 'went idle'} before finishing`,
           tone: 'rose' }
         : { text: t.fixing === 'changes' ? 'its spec changed · its engineer is building the change'
-          : t.fixing === 'tests_hung' ? `its tests never finished on ${base} · its engineer is finding why`
+          : t.fixing === 'tests_hung' ? `its tests never finished ${mergedWith(base)} · its engineer is finding why`
           : t.fixing === 'review' ? 'a fresh reader of its changes found problems · its engineer is fixing them'
           : t.fixing === 'look' ? 'the app had problems when HQ opened it · its engineer is fixing them'
           : t.fixing === 'tests_unseen' ? "its tests passed, some for its criteria weren't seen · its engineer is on it" // Bug 373: nothing failed
-          : t.fixing ? `its tests failed on ${base} · its engineer is fixing them`
+          : t.fixing ? `its tests failed ${mergedWith(base)} · its engineer is fixing them` // Bug 469: not "on main"
           : `its engineer is merging ${base} in`, tone: 'amber' })
       : clearing && (t.status === 'pr_ready' || t.status === 'pr_open') ? { text: 'done · not merged: the project is being cleared', tone: 'muted' } // Bug 311
       : conflictText(t, base) && (t.status === 'pr_ready' || t.status === 'pr_open') ? { text: conflictText(t, base)!, tone: 'rose' }
@@ -606,7 +627,7 @@ export function buildBoard(s: State, now = Date.now(), repo: any = s.repos[0] ??
         : clearing ? { text: "won't start: the project is being cleared", tone: 'muted' } // Bug 311: HQ refuses a start now
         : t.go_ahead ? { text: 'starts when an engineer slot frees up', tone: 'sky' } : auto ? { text: 'HQ starts it when the TPM finishes', tone: 'sky' } : { text: 'ready to start',
           tone: 'emerald' })
-      : t.status === 'merged' ? null : { text: 'no engineer running', tone: 'muted' }
+      : t.status === 'merged' ? null : { text: NO_ENGINEER, tone: 'muted' }
     const told = question?.to_target === 'user' ? att.filter((a) => a.kind !== 'message_for_user') : att // a question for the user: its first line says it already
     const notes = parkFirst ? [] : note(t.auto_parked_why ? told.filter((a) => a.kind !== 'auto_parked') : told, eng, !!review) // parked: its line says it
     const lines = [detail, inPlace ? null : testing, parked, ctxLine(eng), ...notes].filter((l): l is Line => !!l)
@@ -618,7 +639,7 @@ export function buildBoard(s: State, now = Date.now(), repo: any = s.repos[0] ??
     // Read plan opens it with every answer; no Approve HQ would race, or HQ refuses during a Clear (Bug 231)
     if (review) acts.push({ kind: 'read-plan' }, ...(hqPlan || clearing ? [] : [{ kind: 'approve' } as const]))
     if (question) acts.push({ kind: 'read-question' })
-    if (!eng && RESUMABLE.includes(t.status) && t.branch && !clearing) acts.push({ kind: 'resume', parked: !!t.parked_at })
+    if (!eng && !gap && RESUMABLE.includes(t.status) && t.branch && !clearing) acts.push({ kind: 'resume', parked: !!t.parked_at })
     const check = checkButton(t, userMoves) // with auto mode off: HQ tests this one ticket on request, and the button shows how that went (hqcheckrules.ts)
     if (check && back) acts.push({ kind: 'check', label: check.label }) // Bug 401: the fix is back: testing it again comes first, and Merge isn't the primary
     const pv = s.previews.find((p) => p.id === s.features.find((f) => f.id === t.feature_id)?.repo_id)
@@ -627,9 +648,10 @@ export function buildBoard(s: State, now = Date.now(), repo: any = s.repos[0] ??
     if (check && !back) acts.push({ kind: 'check', label: check.label })
     if (!repo?.auto_mode && !clearing && (review || acts.some((a) => a.kind === 'merge'))) acts.push({ kind: 'do-rest' }) // every stop offers it; not a Clear (HQ refuses)
     // HQ at work on it: green, as a working engineer's
-    const border = inPlace && going ? agentColor.working! : eng ? agentColor[shownStatus(eng, s)] ?? '#3f3f46' : ticketColor[t.status] ?? '#3f3f46'
+    const border = inPlace && going ? agentColor.working! : eng ? agentColor[shownStatus(eng, s)] ?? '#3f3f46' : gap ? agentColor.launching!
+      : ticketColor[ticketTone(t, null)] ?? '#3f3f46' // none running: grey
     return { t, eng, review, hqPlan, clearing, question, askedWho: who, titleRows: 1, actRows: 0, lines, acts, att, compact: t.status === 'merged', border,
-      crit: boxCriteria(criteriaOf(t)), back }
+      crit: boxCriteria(criteriaOf(t)), back, gap }
   }
   // 3. Sizes: a box is as wide as its header and its buttons need (within W..MAX; a feature's tickets share one width so its columns
   //    line up); then each line takes one or two rows, the buttons wrap, and the height adds it all up.
@@ -639,7 +661,7 @@ export function buildBoard(s: State, now = Date.now(), repo: any = s.repos[0] ??
       return CHROME + textW(`✓ ${v.t.key}`) + textW('· merged') + (tested ? textW(`· ${tested.box}`) + GAP : 0) + pr + (v.att.length ? 30 : 0) + 3 * GAP + 12
     }
     const t = v.t, icons = (v.att.length ? 30 : 0) + (v.eng ? 16 : 0) + (t.status !== 'merged' && t.status !== 'cancelled' && !v.clearing ? 16 : 0) // ✕, not during a Clear
-    return CHROME + Math.max(textW(t.key, true) + textW(t.size) + textW(ticketLabel(t, v.hqPlan, v.clearing, v.back, v.eng)) + 16 + icons + 20, rowW(v.acts.map(actLabel)))
+    return CHROME + Math.max(textW(t.key, true) + textW(t.size) + textW(ticketLabel(t, v.hqPlan, v.clearing, v.back, v.eng, v.gap)) + 16 + icons + 20, rowW(v.acts.map(actLabel)))
   }
   const ticketFit = (v: TicketView, w: number) => {
     if (v.compact) return CHROME + ROW

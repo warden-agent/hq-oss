@@ -292,13 +292,38 @@ test('Bug 453: a ticket\'s check plans a few scenarios for each of its screen cr
   assert.deepEqual([0, 1, 12].map((n) => scenariosFor(n, false)), [30, 30, 30]) // what it must not change: the whole app, as an auto run ends
   const news = ['- [T-01 A1] Shows Dune ×2.']
   assert.match(planPrompt('MAP', news, 4, true), /\n\nWrite about 4 scenarios, every one about an item in what's new: .* Nothing about the rest of the app\. Fewer is fine: /)
-  assert.match(planPrompt('MAP', news, 4, true), / an item that needs an outside service gets one scenario, not its share\.\n$/)
+  assert.match(planPrompt('MAP', news, 4, true), / an item that needs an outside service gets one scenario, not its share\. A goal checks only /)
   assert.match(planPrompt('MAP', news, 30), /\n\nWrite about 30 scenarios: about half basic, a third weird, the rest complex\.\n$/)
   const s: Scenario[] = [{ id: 's-01', kind: 'basic', title: 'Add Dune twice', goal: 'Add Dune twice and see ×2.', criteria: ['T-01 A1'] }]
   // the tester is told what a finding with no [id] is taken for, in a ticket's check only
   assert.match(testerPrompt({ map: 'MAP', news, scenarios: s, budget: BUDGET, onlyNew: true }),
     /screenshots\.\nOnly what's new is under test\. A finding names an item's \[id\] only when what that item's line says doesn't hold; anything else you notice, even on the same /)
   assert.match(testerPrompt({ map: 'MAP', news, scenarios: s, budget: BUDGET }), /screenshots\.\n$/)
+})
+
+test('Bug 462: a ticket\'s check doesn\'t blame the ticket for what another control does after it, or for what a goal adds to its line; the run\'s end is unchanged', () => {
+  const news = ['- [T-02 A1] A Clear all button empties the list, and the page then says "All notes cleared."']
+  const s: Scenario[] = [{ id: 's-01', kind: 'complex', title: 'Clear, then start fresh', goal: 'Clear, add a note; the message no longer misleads.', criteria: ['T-02 A1'] }]
+  // the planner writes goals in the line's words, with nothing new expected of other controls (it wrote "the cleared message goes away" in 4 of 5 runs)
+  assert.match(planPrompt('MAP', news, 4, true), /\nWrite about 4 scenarios, [^\n]* A goal checks only what the item's line says: it expects nothing new of the rest /)
+  // the tester: another control's own doings after the item, and a goal's extra hopes, get no [id]; the item's own result not lasting still does
+  const p = testerPrompt({ map: 'MAP', news, scenarios: s, budget: BUDGET, onlyNew: true })
+  assert.match(p, / So is how another control behaves when you use it after the item \(its own messages and leftovers\), and anything a scenario's goal hopes /)
+  assert.match(p, / But when the item's own result doesn't last \(a reload or the next step undoes it\), that is the item's\. /)
+  // what it must not change: the whole app's run, where every finding counts
+  assert.doesNotMatch(planPrompt('MAP', news, 30), /A goal checks only/)
+  assert.doesNotMatch(testerPrompt({ map: 'MAP', news, scenarios: s, budget: BUDGET }), /another control|doesn't last/)
+})
+
+test('Bug 470: a ticket\'s check keeps another control\'s message out of a finding\'s words; the run\'s end is unchanged', () => {
+  const news = ['- [T-03 A1] A Clear all button empties the list, and the page then says "All notes cleared."']
+  const s: Scenario[] = [{ id: 's-01', kind: 'complex', title: 'Clear, then start fresh', goal: 'Clear, then add a note.', criteria: ['T-03 A1'] }]
+  // the real fault went red with Add's old "Note deleted." in the same sentence (4 checks of 5), and the engineer was sent both
+  const p = testerPrompt({ map: 'MAP', news, scenarios: s, budget: BUDGET, onlyNew: true })
+  assert.match(p, / A finding with an \[id\] speaks only of how that item's line doesn't hold: what another control showed on the way \(its own message, say\) /)
+  assert.match(p, / stays out of its words, even in the same steps, and goes in your notes\.\n$/)
+  // what it must not change: the whole app's run, where every finding counts and any message may be the finding
+  assert.doesNotMatch(testerPrompt({ map: 'MAP', news, scenarios: s, budget: BUDGET }), /speaks only of|stays out of its words/)
 })
 
 test('Bug 453: HQ takes no finding away for its words: an error from the app\'s own server reads the same as one from an outside service, and stays a finding', () => {

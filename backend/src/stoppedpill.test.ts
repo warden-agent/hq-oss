@@ -5,6 +5,7 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { register } from 'node:module'
 import { agentPill, agentWord, busyWords, type Agent } from '../../frontend/src/api.ts'
+import { engineerWord, ticketStopWord } from './stopword.ts'
 
 // The frontend imports its own files without an extension (Vite finds them): the same here, for board.ts.
 register(`data:text/javascript,${encodeURIComponent(`export async function resolve(s, c, next) {
@@ -42,6 +43,12 @@ test('what it must not catch: an engineer at work, plainly idle or at a question
   assert.equal(ticketLabel(tk('pr_ready'), false, false, false, eng('idle', CUT)), 'ready to merge')
   assert.equal(ticketTone(tk('pr_ready'), eng('idle', CUT)), 'pr_ready')
   assert.equal(ticketLabel(tk('plan_review'), false, false, false, eng('plan_review', PAUSED)), 'plan for you')
+  // Bug 452 (the rule list_tickets reads too): an exited engineer is no stopped one, whatever it kept on record (Bug 451): none runs (Bug 467)
+  assert.equal(ticketStopWord(tk('implementing'), eng('exited', { ...CUT, ...PAUSED })), 'no engineer running')
+  assert.equal(ticketStopWord(tk('implementing'), eng('idle', CUT)), 'interrupted')
+  // Bug 466 (the TPM's start-up board, and list_tickets): no running engineer on a ticket at work, and nothing for a ticket not at work
+  assert.equal(engineerWord(tk('implementing'), null), 'no engineer running'); assert.equal(engineerWord(tk('pr_ready'), null), null)
+  assert.equal(engineerWord(tk('resolving'), eng('idle', PAUSED)), 'stopped by the pause'); assert.equal(engineerWord(tk('planning'), eng('working')), null)
 })
 
 test('Bug 437: the agent\'s own pill (Agents menu, its tab) says interrupted / stopped by the pause, not "idle"', () => {
@@ -83,4 +90,53 @@ test('Bug 437: the box is measured with the pill it shows (a longer word widens 
   assert.equal(ticketLabel(v.t, v.hqPlan, v.clearing, v.back, v.eng), 'stopped by the pause')
   assert.equal(v.lines[0].text, 'engineer · stopped by the pause') // the box's own line said it already (Bug 195)
   assert.ok(box(s(PAUSED)).style.width > box(s({})).style.width) // a long key: the header sets the width
+})
+
+// Bug 467: with no engineer running on a ticket at work, its pill stayed sky-blue "planning" / green "building" while its line said "no engineer running".
+test('Bug 467: a ticket at work with no engineer running: its pill says so, as its line does, in grey', () => {
+  for (const status of ['planning', 'implementing', 'resolving']) {
+    assert.equal(ticketLabel(tk(status), false, false, false, null), 'no engineer running', status)
+    assert.equal(ticketTone(tk(status), null), 'idle', status)
+    assert.equal(ticketStopWord(tk(status), null), 'no engineer running', status) // list_tickets' word too (Bug 452)
+    // a fresh start or a switch of projects parked it (its line: "parked · handoff note saved"), or auto mode did ("parked: …")
+    assert.equal(ticketLabel(tk(status, { parked_at: 5 }), false, false, false, null), 'parked', status)
+    assert.equal(ticketLabel(tk(status, { auto_parked_why: 'its tests kept failing' }), false, false, false, null), 'parked', status)
+    assert.equal(ticketTone(tk(status, { parked_at: 5 }), null), 'idle', status)
+  }
+})
+
+test('Bug 467, what it must not catch: an engineer at work, a ticket not at work, or no engineer given (older callers)', () => {
+  assert.equal(ticketLabel(tk('implementing', { parked_at: 5 }), false, false, false, eng('working')), 'building') // resumed: its engineer works again
+  assert.equal(ticketLabel(tk('planning'), false, false, false, eng('launching')), 'planning') // a new session starting
+  for (const [status, words] of [['queued', 'not started'], ['plan_review', 'plan for you'], ['awaiting_answer', 'has a question'], ['pr_ready', 'ready to merge'],
+    ['merged', 'merged'], ['cancelled', 'cancelled'], ['escalated', 'needs you']] as const) {
+    assert.equal(ticketLabel(tk(status), false, false, false, null), words, status)
+    assert.equal(ticketTone(tk(status), null), status, status)
+    assert.equal(ticketStopWord(tk(status), null), null, status)
+  }
+  assert.equal(ticketLabel(tk('plan_review'), true, false, false, null), 'plan check') // HQ answers its plan (auto)
+  assert.equal(ticketLabel(tk('implementing')), 'building') // no engineer given: not known, the stored status's words
+  assert.equal(ticketTone(tk('implementing')), 'implementing')
+})
+
+test('Bug 467: the box with no engineer running: pill, first line and border agree; a parked one says parked', () => {
+  const s = (t: Record<string, unknown>, agents: any[]): any => ({
+    repos: [{ id: 'r1', name: 'garden', default_branch: 'main', auto_mode: 0 }],
+    features: [{ id: 'f1', repo_id: 'r1', title: 'Water the plants', status: 'planning', created_at: 1 }],
+    tickets: [{ id: 't1', key: 'T-01', feature_id: 'f1', title: 'Reminders', size: 'S', status: 'implementing', deps: '[]', assignee_agent_id: 'e1', branch: 'b', ...t }],
+    agents, reviews: [], messages: [], attention: [], asks: [], settings: {}, defaults: {}, held: 0, ports: {}, previews: [], testRuns: [],
+  })
+  const box = (x: any) => buildBoard(x, 10, x.repos[0]).nodes.find((n: any) => n.id === 't:t1').data.view
+  const ended = [eng('exited', { feature_id: 'f1', repo_id: 'r1', display_name: 'eng-1', ...CUT })]
+  const stopped = box(s({}, ended))
+  assert.equal(ticketLabel(stopped.t, stopped.hqPlan, stopped.clearing, stopped.back, stopped.eng), 'no engineer running')
+  assert.equal(stopped.lines[0].text, 'no engineer running')
+  assert.equal(stopped.border, '#3f3f46') // not the green of "building"
+  assert.ok(stopped.acts.some((a: any) => a.kind === 'resume'))
+  const parked = box(s({ parked_at: 5 }, ended))
+  assert.equal(ticketLabel(parked.t, parked.hqPlan, parked.clearing, parked.back, parked.eng), 'parked')
+  assert.equal(parked.lines[0].text, 'parked · handoff note saved')
+  const working = box(s({}, [eng('working', { feature_id: 'f1', repo_id: 'r1', display_name: 'eng-1' })]))
+  assert.equal(ticketLabel(working.t, working.hqPlan, working.clearing, working.back, working.eng), 'building')
+  assert.equal(working.border, '#10b981')
 })

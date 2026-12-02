@@ -3,12 +3,12 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
-import { countWords, shownLine, summaryLines, testCounts, took } from './testcounts.ts'
+import { countWords, ranCount, shownLine, summaryLines, testCounts, took, type Counts } from './testcounts.ts'
 
 const read = (...chunks: string[]) => { const s = summaryLines(); chunks.forEach(s.take); return testCounts(s.lines()) }
 const NODE = `> test\n> node --test\n\n✔ a (0.6ms)\n✔ b (0.04ms)\n﹣ c (0.05ms) # SKIP\n✔ d (0.03ms) # TODO\nℹ tests 4\nℹ suites 0\nℹ pass 2\nℹ fail 0
 ℹ cancelled 0\nℹ skipped 1\nℹ todo 1\nℹ duration_ms 73.2755\n`
-const SAMPLES: [string, string, { passed: number; failed: number; skipped: number; todo?: number } | null][] = [
+const SAMPLES: [string, string, Counts | null][] = [
   ['node --test', NODE, { passed: 2, failed: 0, skipped: 1, todo: 1 }],
   ['node --test, TAP', 'TAP version 13\nok 1 - a\n1..1\n# tests 3\n# pass 3\n# fail 0\n# cancelled 0\n# skipped 0\n# todo 0\n', { passed: 3, failed: 0, skipped: 0 }],
   ['pytest -q', '..s                                                                      [100%]\n2 passed, 1 skipped in 0.00s\n', { passed: 2, failed: 0, skipped: 1 }],
@@ -93,17 +93,49 @@ test('Bug 384: todo alone, and what todo must NOT catch', () => {
 // (fixed in the -pass captures), a skipped one, and where the runner has them a todo and a test expected to fail: vitest's `1 expected fail`, jest's
 // test.failing, pytest's xfail and xpass, unittest's expectedFailure, mocha's pending.
 const cap426 = (name: string): string => readFileSync(new URL(`./testdata/bug426/${name}.txt`, import.meta.url), 'utf8')
-const COUNTS_426: [string, { passed: number; failed: number; skipped: number; todo?: number }][] = [
+const COUNTS_426: [string, Counts][] = [
   ['mocha-11.8.0-fail', { passed: 1, failed: 1, skipped: 1 }], ['mocha-11.8.0-pass', { passed: 2, failed: 0, skipped: 1 }],
   ['jest-30.1.2-fail', { passed: 2, failed: 1, skipped: 1, todo: 1 }], ['jest-30.1.2-pass', { passed: 3, failed: 0, skipped: 1, todo: 1 }],
-  ['vitest-4.1.11-fail', { passed: 1, failed: 1, skipped: 1, todo: 1 }], ['vitest-4.1.11-pass', { passed: 2, failed: 0, skipped: 1, todo: 1 }],
-  ['pytest-9.2.0-fail', { passed: 1, failed: 1, skipped: 1 }], ['pytest-9.2.0-pass', { passed: 2, failed: 0, skipped: 1 }],
+  ['vitest-4.1.11-fail', { passed: 1, failed: 1, skipped: 1, todo: 1, xfailed: 1 }], ['vitest-4.1.11-pass', { passed: 2, failed: 0, skipped: 1, todo: 1, xfailed: 1 }],
+  ['pytest-9.2.0-fail', { passed: 1, failed: 1, skipped: 1, xfailed: 1, xpassed: 1 }], ['pytest-9.2.0-pass', { passed: 2, failed: 0, skipped: 1, xfailed: 1, xpassed: 1 }],
   ['node-25.4.0-fail', { passed: 1, failed: 1, skipped: 1, todo: 1 }], ['node-25.4.0-pass', { passed: 2, failed: 0, skipped: 1, todo: 1 }],
-  ['unittest-3.14-fail', { passed: 1, failed: 1, skipped: 1 }], ['unittest-3.14-pass', { passed: 2, failed: 0, skipped: 1 }],
+  ['unittest-3.14-fail', { passed: 1, failed: 1, skipped: 1, xfailed: 1 }], ['unittest-3.14-pass', { passed: 2, failed: 0, skipped: 1, xfailed: 1 }],
 ]
 for (const [name, want] of COUNTS_426) test(`Bug 426: ${name} has ${want.failed ? 'its failed test' : 'no failed test'} in its counts`, () => assert.deepEqual(read(cap426(name)), want))
 test('Bug 426: vitest\'s two-word count (`1 expected fail`) no longer loses the whole line, and is neither a pass nor a failure', () => {
-  assert.deepEqual(read(' Tests  2 passed | 1 expected fail | 1 skipped (4)\n'), { passed: 2, failed: 0, skipped: 1 })
-  assert.deepEqual(read(' Tests  1 failed | 1 expected fail (2)\n'), { passed: 0, failed: 1, skipped: 0 })
+  assert.deepEqual(read(' Tests  2 passed | 1 expected fail | 1 skipped (4)\n'), { passed: 2, failed: 0, skipped: 1, xfailed: 1 }) // xfailed: Bug 443
+  assert.deepEqual(read(' Tests  1 failed | 1 expected fail (2)\n'), { passed: 0, failed: 1, skipped: 0, xfailed: 1 })
   assert.equal(read(' Test Files  1 failed (1)\n'), null, 'the files line is not the tests line')
+})
+
+// Bug 443: pytest's xfailed and xpassed were dropped from the counts: "1 passed, 2 xfailed, 1 xpassed in 0.01s" read "1 passed" while the xpass test, named
+// in the ticket's map, read "passed" just below it. They are counts of their own now, in pytest's words and order: xfailed is no failure, xpassed is no longer
+// missing. Real pytest 9.2.0 and unittest (Python 3.14) output from testdata/bug426 and testdata/bug427.
+const cap427 = (name: string): string => readFileSync(new URL(`./testdata/bug427/${name}.txt`, import.meta.url), 'utf8')
+test('Bug 443: pytest\'s xfailed and xpassed are counted and named, and an xfail is no failure', () => {
+  const pass = read(cap426('pytest-9.2.0-pass'))!
+  assert.deepEqual(pass, { passed: 2, failed: 0, skipped: 1, xfailed: 1, xpassed: 1 })
+  assert.equal(countWords(pass), '2 passed, 1 skipped, 1 xfailed, 1 xpassed')
+  assert.equal(ranCount(pass), 5, 'every test pytest ran')
+  const v = read(cap427('pytest-9.2.0-v'))! // a strict xpass is pytest's own "1 failed"
+  assert.deepEqual(v, { passed: 2, failed: 1, skipped: 0, xfailed: 3, xpassed: 1 }); assert.equal(countWords(v), '2 passed, 1 failed, 3 xfailed, 1 xpassed')
+  assert.deepEqual(read(cap427('pytest-9.2.0-rA')), v, '-rA, the same summary')
+  assert.deepEqual(read('========================= 1 passed, 2 xfailed, 1 xpassed in 0.01s =========================\n'),
+    { passed: 1, failed: 0, skipped: 0, xfailed: 2, xpassed: 1 }, 'the run the entry saw')
+  const only = read('2 xfailed in 0.01s\n')!
+  assert.deepEqual(only, { passed: 0, failed: 0, skipped: 0, xfailed: 2 }, 'a run of nothing but xfails still has counts, none failed')
+  assert.equal(countWords(only), '0 passed, 2 xfailed'); assert.equal(ranCount(only), 2, 'it ran tests (teststeps: not "ran no tests")')
+  assert.deepEqual(read('1 xpassed in 0.01s\n'), { passed: 0, failed: 0, skipped: 0, xpassed: 1 })
+})
+test('Bug 443: unittest\'s expected failures and unexpected successes are xfailed and xpassed, not lost or passed', () => {
+  assert.deepEqual(read(cap427('unittest-3.14-v')), { passed: 1, failed: 0, skipped: 0, xfailed: 1, xpassed: 1 }) // Ran 3: one each
+  assert.deepEqual(read('Ran 4 tests in 0.1s\n\nOK (skipped=1, expected failures=2)\n'), { passed: 1, failed: 0, skipped: 1, xfailed: 2 })
+})
+test('Bug 443: what xfailed and xpassed must NOT catch', () => {
+  assert.deepEqual(read('3 passed, 1 xfail in 0.1s\n'), { passed: 3, failed: 0, skipped: 0 }, 'a word pytest never prints')
+  assert.equal(read('2 xfailed\n'), null, 'pytest-like words with no "in Ns"')
+  assert.deepEqual(read('1 failed, 2 passed in 0.1s\n'), { passed: 2, failed: 1, skipped: 0 }, 'a real failure is still one')
+  assert.deepEqual(read('3 passed in 0.1s\n'), { passed: 3, failed: 0, skipped: 0 }, 'no xfailed or xpassed field when there were none')
+  assert.equal(countWords({ passed: 3, failed: 0, skipped: 0, xfailed: 0, xpassed: 0 }), '3 passed', 'no "0 xfailed"')
+  assert.equal(ranCount({ passed: 0, failed: 0, skipped: 0, todo: 2 }), 0, 'todo tests never ran')
 })

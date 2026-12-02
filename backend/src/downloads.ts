@@ -61,6 +61,37 @@ export function refusedHosts(words: string): string[] {
 /** Whether the notice also says a download failed the Mac's certificate check: allowing hosts doesn't help with that. */
 export const certIn = (words: string): boolean => words.includes("failed the Mac's certificate check")
 
+// Bug 463: agents' sandbox keeps them off the project's own git host (github.com) on purpose: HQ fetches the default branch and pushes
+// branches itself. So an engineer's `git fetch` refused there is no download the project needs, and offering to allow the host would
+// open that boundary. These say which refused hosts were only git reaching the project's own remote.
+/** A git remote URL's host (https://, ssh://, git://, or scp-like user@host:path), or null for a local path or file://. */
+export function remoteHost(url: string): string | null {
+  const u = url.trim(), m = /^(?:https?|ssh|git|git\+ssh|ssh\+git):\/\/(?:[^@/]*@)?(\[[^\]]+\]|[^/:?#]+)/i.exec(u) ?? /^(?:[^@/:\s]+@)?([^/:\s]+):(?!\/)/.exec(u)
+  return m && m[1]!.includes('.') ? normalHost(m[1]!.replace(/^\[(.*)\]$/, '$1')) : null
+}
+/** A remote URL as one key per repository: `github.com/octo/app` for its https, ssh and scp-like forms alike. */
+const repoKey = (url: string): string | null => {
+  const host = remoteHost(url); if (!host) return null
+  const rest = url.trim().replace(/^[a-z+]+:\/\/(?:[^@/]*@)?[^/]+\//i, '').replace(/^(?:[^@/:\s]+@)?[^/:\s]+:/, '')
+  return `${host}/${rest.toLowerCase().replace(/\/+$/, '').replace(/\.git$/, '')}`
+}
+/** One step of a shell command that reaches the network through git: `git fetch`, `pull`, `push`, `ls-remote`, `clone`, `remote update`,
+ *  with any git options (`-C dir`, `-c k=v`) and env settings before it. */
+const ENV = String.raw`(?:[A-Za-z_]\w*=\S*\s+)*`, OPT = String.raw`\s+(?:-[Cc]\s+(?:"[^"]*"|'[^']*'|\S+)|--?[\w-]+(?:=\S+)?)`
+const GIT_NET = new RegExp(String.raw`^${ENV}(?:env\s+${ENV}|command\s+)?git(?:${OPT})*\s+(?:fetch|pull|push|ls-remote|clone|remote\s+update)\b`)
+const URL_ARG = /^(?:[a-z+]+:\/\/\S+|[^@/:\s]+@[^/:\s]+:\S+)$/i
+/** The hosts among `refused` that `command` reached only as git talking to the project's own remotes (`remotes`: their URLs). A host counts
+ *  when the command has a git network step, every step that names the host is such a step, and each URL a git step names is one of the
+ *  project's own (`git clone https://github.com/someone/lib` is a download, the project may need it). A plain `curl github.com/…` beside a
+ *  `git fetch` keeps the host refused, as do hosts that aren't the project's remote. */
+export function gitOwnHosts(command: string, refused: string[], remotes: string[]): string[] {
+  const own = new Set(remotes.map(remoteHost).filter((h): h is string => !!h)), keys = new Set(remotes.map(repoKey).filter(Boolean))
+  const steps = command.split(/&&|\|\||[;|&\n]/).map((s) => s.trim().replace(/^[({]\s*/, '').replace(/^(?:then|do|else)\s+/, ''))
+  const git = steps.filter((s) => GIT_NET.test(s))
+  if (!git.length || git.some((s) => s.split(/\s+/).some((w) => URL_ARG.test(w.replace(/^["']|["']$/g, '')) && !keys.has(repoKey(w.replace(/^["']|["']$/g, '')))))) return []
+  return refused.filter((h) => own.has(h) && steps.every((s) => git.includes(s) || !s.toLowerCase().includes(h)))
+}
+
 /** Bug 425: a host as the user typed it, as HQ keeps it. */
 export const normalHost = (host: string): string => host.trim().toLowerCase().replace(/\.$/, '')
 /** Names on the user's own network (and the Mac itself): agents stay off them whatever the user types. */

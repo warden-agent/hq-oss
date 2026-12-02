@@ -22,7 +22,7 @@ import { repush, serial } from './preview.ts'
 import { onPath } from './apprun.ts'
 import { saveTestCmds } from './heavy.ts'
 import { detectTests, exitedAnyway, failReport, filesAt, testBase, testParts, type Failed } from './testrun.ts'
-import { countWords } from './testcounts.ts'
+import { countWords, ranCount } from './testcounts.ts'
 import { notRun, notRunWords, ruleParts, type NotRun } from './testcensus.ts'
 import { chain, checkSteps, gapKey, hasTests, readSteps, stepsSkip, writeSteps, type SavedSteps, type StepsFile, type TestSteps } from './teststepsstore.ts'
 import { j } from './util.ts'
@@ -105,7 +105,11 @@ async function startOne(repoId: string, o: Start): Promise<StepsFile> {
   if (live(f.job?.agent_id)) return f // already on it
   if (repo.empty) throw new Error(`${repo.name} has nothing on ${repo.default_branch} to test yet.`)
   if (f.job?.worktree) await removeWorktree(repo.path, f.job.worktree)
-  const sha = o.sha ?? await git(repo.path, ['rev-parse', mergeBase(repo).ref]), gap = await stepsGap(repo, sha), why = o.why ?? (f.steps ? 'again' : 'first')
+  // Bug 474: the steps are what HQ runs without the user's own command, so with one saved the helper is told the gap HQ has without it, and its job keeps
+  // that gap, the one auto-check and stepsReady look up (it kept '', so a stopped helper's folders were offered again). A failed install (Bug 416) is the
+  // one job about the user's command: that goes on being what HQ tests with
+  const sha = o.sha ?? await git(repo.path, ['rev-parse', mergeBase(repo).ref]), gap = await stepsGap(repo, sha, { own: !!o.install })
+  const why = o.why ?? (f.steps ? 'again' : 'first')
   const name = `${STEPS_WORKTREE}${Date.now().toString(36)}`, wt = path.join(repo.path, '.claude', 'worktrees', name)
   await git(repo.path, ['worktree', 'add', '-q', '-b', `hq-teststeps/${name}`, wt, sha])
   await excludeHqFolders(repo.path)
@@ -166,7 +170,7 @@ export async function checkStepsRun(repo: Repo, steps: TestSteps, sha: string, s
   if (r.kind === 'error') return { problem: r.why, words: '' }
   if (r.kind === 'fail') return { problem: `\`${r.test}\` failed${r.hung ? ' (it ran out of time)' : exitedAnyway(r)}. Its output:\n${failReport(r, 3000)}`, words: '' }
   if (r.kind !== 'pass') return { problem: `HQ couldn't run the steps (${r.kind})`, words: '' }
-  const none = (r.parts ?? []).find((p) => p.counts && p.counts.passed + p.counts.failed + p.counts.skipped === 0)
+  const none = (r.parts ?? []).find((p) => p.counts && ranCount(p.counts) === 0)
   if (none) return { problem: `\`${none.cmd}\` passed but ran no tests: its command has to run that folder's test suite`, words: '' }
   const files = await filesAt(repo.path, sha).catch(() => [] as string[]), set = new Set(files)
   const gaps = stepsSkip(files, { parts: all, left_out: steps.left_out }, (p) => set.has(p), (p) => { try { return fs.readFileSync(path.join(repo.path, p), 'utf8') } catch { return '' } })

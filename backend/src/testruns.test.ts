@@ -48,6 +48,8 @@ test('Bug 126: a merged ticket says what HQ ran on it first and how it ended, an
   assert.equal(words(JSON.stringify({ ...pass, counts: null, ms: 125_000 }))!.long, "HQ's tests passed on main with it merged in, before it merged · 2 min 5 s", 'no counts: none made up')
   assert.equal(words(JSON.stringify({ ...pass, counts: { passed: 2, failed: 0, skipped: 1, todo: 1 } }))!.long,
     "HQ's tests passed on main with it merged in, before it merged · 2 passed, 1 skipped, 1 todo · 8 s", 'Bug 384: todo tests are counted, as the runner says them')
+  assert.equal(words(JSON.stringify({ ...pass, test: 'pytest', counts: { passed: 1, failed: 0, skipped: 0, xfailed: 2, xpassed: 1 } }))!.long,
+    "HQ's tests passed on main with it merged in, before it merged · 1 passed, 2 xfailed, 1 xpassed · 8 s", 'Bug 443: pytest\'s xfailed and xpassed, in its words')
   assert.deepEqual(words(JSON.stringify({ ran: 'none', by: 'user', at: 1 })), { box: 'no HQ test', passed: false,
     long: 'You merged it with Merge, which runs no tests: HQ did not test this version as it merged (Have HQ test this, or auto mode, tests before a merge).' })
   assert.equal(words(JSON.stringify({ ran: 'none', by: 'outside', at: 1 }))!.long, 'It was merged outside HQ, so HQ did not test it as it merged.')

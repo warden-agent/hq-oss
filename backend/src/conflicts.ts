@@ -11,6 +11,7 @@ import { j } from './util.ts'
 import { getTicket, setTicket, usesGithub, type Fixing, type Repo, type Ticket } from './records.ts'
 import { criteriaOf } from './criteria.ts'
 import { unseenWords } from './hqcheckrules.ts'
+import { mergedWith, ON_BRANCH } from './trialwords.ts'
 
 /** What a ticket's branch merges into: `main` for a local (or local-only) repo; `origin/main` for a GitHub one (HQ fetches it; engineers can't). */
 export function mergeBase(repo: Repo): { name: string; ref: string } {
@@ -54,12 +55,14 @@ export const conflictFiles = (t: Ticket): string[] => j<string[]>(t.conflict_fil
 
 /** What a finished ticket went back to its engineer for, as "to …" and "…ing" (Bug 84: a `resolving` ticket isn't always fixing conflicts). */
 export function fixWords(fixing: Fixing, base: string): { to: string; ing: string } {
-  return fixing === 'tests_hung' ? { to: `find what never finishes in its tests on ${base}`, ing: `finding what never finishes in its tests on ${base}` }
-    : fixing === 'tests' ? { to: `fix its tests on ${base}`, ing: `fixing its tests on ${base}` }
+  // Bug 469: HQ's check ran with it merged with main; the fix is on its branch, not "on main" (trialwords.ts)
+  return fixing === 'tests_hung' ? { to: `find what never finishes in its tests ${ON_BRANCH}`, ing: `finding what never finishes in its tests ${ON_BRANCH}` }
+    : fixing === 'tests' ? { to: `fix its tests ${ON_BRANCH}`, ing: `fixing its tests ${ON_BRANCH}` }
     // Bug 373: no test failed, so nothing says "fix its tests": the TPM read that as "its tests didn't pass" and told the user so
-    : fixing === 'tests_unseen' ? { to: `get the tests named for its criteria seen running on ${base} (no test failed)`,
-      ing: `getting the tests named for its criteria seen running on ${base} (no test failed)` }
-    : fixing === 'look' ? { to: `fix what went wrong when HQ opened the app with it on ${base}`, ing: `fixing what went wrong when HQ opened the app with it on ${base}` }
+    : fixing === 'tests_unseen' ? { to: `get the tests named for its criteria seen running ${ON_BRANCH} (no test failed)`,
+      ing: `getting the tests named for its criteria seen running ${ON_BRANCH} (no test failed)` }
+    : fixing === 'look' ? { to: `fix what went wrong when HQ opened the app with it ${mergedWith(base)}`,
+      ing: `fixing what went wrong when HQ opened the app with it ${mergedWith(base)}` }
     : fixing === 'review' ? { to: 'fix what a fresh reader of its changes found', ing: 'fixing what a fresh reader of its changes found' }
     : fixing === 'changes' ? { to: 'build the change to its spec', ing: 'building the change to its spec' }
     : { to: `merge ${base} in and fix its conflicts`, ing: `fixing its conflicts with ${base}` }
@@ -70,6 +73,11 @@ export function fixWords(fixing: Fixing, base: string): { to: string; ing: strin
 export const forTests = (fixing: Fixing): boolean => fixing === 'tests' || fixing === 'tests_hung' || fixing === 'tests_unseen' || fixing === 'look' || fixing === 'review'
 /** What a send-back for HQ's check is `resolving` for (tickets.fixing), from what the check showed. */
 export const fixingFor = (failed: Failed): Fixing => failed.review ? 'review' : failed.look ? 'look' : failed.hung ? 'tests_hung' : failed.unproven ? 'tests_unseen' : 'tests'
+/** Bug 421: the ticket went back to its engineer (`fixing` says what for), also while that engineer waits on an answer to a question it asked
+ *  meanwhile (awaiting_answer keeps `resolving` in prior_status). Bug 441: the merge watcher looks at both. */
+export const sentBack = (t: Pick<Ticket, 'status' | 'prior_status'>): boolean => t.status === 'resolving' || (t.status === 'awaiting_answer' && t.prior_status === 'resolving')
+/** The same in SQL, on tickets `t`. */
+export const SENT_BACK_SQL = "(t.status = 'resolving' OR (t.status = 'awaiting_answer' AND t.prior_status = 'resolving'))"
 /** The ⚠ notice for a sent-back ticket whose engineer stopped: its kind picks the button that starts another (Fix conflicts, Fix tests, Fix the app, Build the
  *  change). */
 export const stalledKind = (fixing: Fixing): string => fixing === 'changes' ? 'change_stalled' : fixing === 'look' ? 'look_stalled' : fixing === 'review' ? 'review_stalled'
@@ -125,6 +133,12 @@ export function backWords(r: Failed, base: string): string {
 }
 /** Who sent it back, as a sentence: the user, after having HQ test it (hqcheck.ts), or auto mode's test before a merge. */
 export const backBy = (r: Failed): string => r.asked ? 'The user had HQ test it and sent it back.' : 'HQ tested it before merging, and sent it back instead of merging it.'
+/** Bug 448: where the work that came back is. From "its tests failed with it merged into main" (HQ's test merge) a Haiku TPM told the user the bad commit was
+ *  on main: nothing of the ticket is, so the TPM hears that main is unchanged and the work is on the ticket's branch. */
+export const onlyOnBranch = (t: Pick<Ticket, 'branch'>, base: string): string => {
+  const b = base.replace(/^origin\//, '') // the project's default branch (Bug 210), as fixConflictsText names it
+  return `Nothing of it is in ${b}: ${b} is unchanged, and the work to fix is on its branch ${t.branch}.`
+}
 
 /** How the step that calls open_pr again ends. A ticket with acceptance criteria named a test for each when it finished: open_pr takes those again when
  *  `tests` is left out, and checks them afresh. A ticket with none hears nothing about tests it was never asked for. */

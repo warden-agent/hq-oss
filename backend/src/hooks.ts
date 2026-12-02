@@ -16,14 +16,14 @@ import { listen, wake, type Waiter } from './wake.ts'
 import { onPostModelSwitch, onTurnStep } from './modelguard.ts'
 import { heldByPause, pauseRefused, PAUSE_NOTE, stopForPause } from './pause.ts'
 import { attention, resolveKind } from './attention.ts'
-import { getRepo, getTicket, repoOfAgent } from './records.ts'
+import { getRepo, getTicket, HANDED_IN, remoteUrls, repoOfAgent, type Repo } from './records.ts'
 import { gateBash, laneMoved } from './heavy.ts'
 import { addRun, endRuns, turnHadEnded, waitingText, watchedTask } from './bgruns.ts'
 import { isBridgePid } from './terminal.ts'
 import * as tmux from './tmux.ts'
 import { readJson, asObject, TooLarge } from './util.ts'
 import { TOKEN_HEADER, REGISTRY_WORDS, systemCerts } from './roles.ts'
-import { hookText, stoppedDownloads, stoppedWords } from './downloads.ts'
+import { gitOwnHosts, hookText, stoppedDownloads, stoppedWords } from './downloads.ts'
 import { projectHosts } from './allowhosts.ts'
 import { sawTestCmd } from './auto.ts'
 import { overPause, pauseLevels } from './scheduler.ts'
@@ -341,7 +341,7 @@ function handleHook(agent: Agent, body: Record<string, unknown>, res: http.Serve
   if (!sub && DIALOG_MAY_BE_OVER.has(ev) && agent.status !== 'exited') dialogMayBeOver(agent.id, `hook:${ev}`) // Bug 188: after the update, which the look reads
   // Bug 107: a Bash command of an engineer's (or of a helper of its: same session, same worktree) is over. Was it the project's test command, refused by Claude Code?
   if (tool === 'Bash' && (ev === 'PostToolUse' || ev === 'PostToolUseFailure')) sawTestCmd(agent, String(input.command ?? ''), ev === 'PostToolUse' ? undefined : String(body.error ?? ''))
-  if (tool === 'Bash' && (ev === 'PostToolUse' || ev === 'PostToolUseFailure')) sawDownloads(agent, body)
+  const gitNote = tool === 'Bash' && (ev === 'PostToolUse' || ev === 'PostToolUseFailure') ? sawDownloads(agent, body, String(input.command ?? '')) : null
 
   // ---- decisions ----
   if (ev === 'PermissionRequest') {
@@ -408,21 +408,35 @@ function handleHook(agent: Agent, body: Record<string, unknown>, res: http.Serve
   if (ev === 'StopFailure' && !payload.told) { attention('api_error', `${agent.display_name ?? agent.id}: turn ended with an API error: ${trim(body.error ?? body, 200)}`, { agentId: agent.id, ticketId: agent.ticket_id }) }
   if (ev === 'SessionEnd' && !cleared) { revokeToken(agent.id); resolveKind('dialog', agent.id) } // the session is over: its token is no good to anyone now, and it has no dialog
   if (ev === 'SessionEnd' && !cleared && !agent.fresh_start_at && agent.role === 'engineer' && agent.ticket_id) { const tk = getTicket(agent.ticket_id); if (tk && !['pr_ready', 'pr_open', 'merged', 'cancelled'].includes(tk.status)) attention('engineer_exited', `${agent.display_name ?? agent.id} exited with ticket ${tk.key} in status ${tk.status}`, { agentId: agent.id, ticketId: agent.ticket_id }) }
-  if (ev === 'PostToolUse' || (ev === 'PostToolUseFailure' && body.is_interrupt !== true)) return json(res, 200, atStep(agent, ev, sub, body))
+  if (ev === 'PostToolUse' || (ev === 'PostToolUseFailure' && body.is_interrupt !== true)) return json(res, 200, atStep(agent, ev, sub, body, gitNote))
   return json(res, 200, {})
 }
 
-/** Bug 370: the answer to the agent's own tool step (not a helper's): what can't wait for its turn to end goes in with it (stepNotes). */
-function atStep(agent: Agent, ev: string, sub: boolean, body: Record<string, unknown>): Record<string, unknown> {
-  const notes = sub ? null : stepNotes(agent.id, now(), String(body.tool_use_id ?? '')); return notes ? { hookSpecificOutput: { hookEventName: ev, additionalContext: notes } } : {}
+/** Bug 370: the answer to the agent's own tool step (not a helper's): what can't wait for its turn to end goes in with it (stepNotes).
+ *  `extra`: a note about this very step (Bug 463), for whoever ran it, a helper too. */
+function atStep(agent: Agent, ev: string, sub: boolean, body: Record<string, unknown>, extra: string | null = null): Record<string, unknown> {
+  const notes = [extra, sub ? null : stepNotes(agent.id, now(), String(body.tool_use_id ?? ''))].filter(Boolean).join('\n')
+  return notes ? { hookSpecificOutput: { hookEventName: ev, additionalContext: notes } } : {}
 }
 /** Bugs 412, 415: one of a sandboxed agent's commands was refused a download (a host not on the list, or the Mac's certificate check): the user hears
  *  which host, in one notice per agent that newer words replace. Only the agent sees the command's output, and it may just give up on the download. */
-function sawDownloads(agent: Agent, body: Record<string, unknown>): void {
-  if (agent.role !== 'engineer' && agent.role !== 'launcher') return // the only ones with a sandbox
-  const s = stoppedDownloads(hookText(body), process.platform === 'darwin' && !systemCerts()); if (!s) return
-  const own = projectHosts(getRepo(repoOfAgent(agent) ?? ''))
-  attention('download_refused', stoppedWords(agent.display_name ?? agent.id, s, REGISTRY_WORDS, own), { agentId: agent.id, ticketId: agent.ticket_id })
+function sawDownloads(agent: Agent, body: Record<string, unknown>, command: string): string | null {
+  if (agent.role !== 'engineer' && agent.role !== 'launcher') return null // the only ones with a sandbox
+  const s0 = stoppedDownloads(hookText(body), process.platform === 'darwin' && !systemCerts()); if (!s0) return null
+  const repo = getRepo(repoOfAgent(agent) ?? ''), own = projectHosts(repo)
+  // Bug 463: git reaching the project's own remote (git fetch origin main) is kept off on purpose, not a download to allow: the agent hears why
+  const git = repo ? gitOwnHosts(command, s0.hosts, remoteUrls(repo)) : [], s = { ...s0, hosts: s0.hosts.filter((h) => !git.includes(h)) }
+  // Bug 463: its ticket is handed in (the notice would go with it, records.ts sweepNotices): nothing is left that needs the download
+  const done = HANDED_IN.includes(getTicket(agent.ticket_id ?? '')?.status ?? '')
+  if ((s.hosts.length || s.cert) && !done) attention('download_refused', stoppedWords(agent.display_name ?? agent.id, s, REGISTRY_WORDS, own), { agentId: agent.id, ticketId: agent.ticket_id })
+  return git.length && repo ? gitWords(git, repo) : null
+}
+/** Bug 463: what an agent hears when git couldn't reach the project's own remote: nothing to fix, and where HQ keeps what it wanted. */
+function gitWords(hosts: string[], repo: Repo): string {
+  const b = repo.default_branch, where = hosts.join(' and ')
+  return `HQ: git can't reach ${where} from your sandbox; that's on purpose, and nothing for you to fix. ` + (repo.kind === 'github'
+    ? `HQ fetches ${b} from GitHub itself and keeps origin/${b} here up to date, and it pushes an engineer's branch at open_pr: use origin/${b} as it is.`
+    : `HQ works with this project locally: ${b} here is where it merges, and it takes an engineer's branch from here at open_pr.`)
 }
 function recordTask(agent: Agent, tool: string, input: Record<string, unknown>, resp: Record<string, unknown> | undefined): void {
   const taskId = String(input.taskId ?? input.id ?? resp?.id ?? resp?.taskId ?? '')

@@ -32,6 +32,16 @@ export function resolveAttention(attId: string): void { run('UPDATE needs_attent
 export function resolveKind(kind: string, agentId: string | null): void {
   for (const r of q<Attention>("SELECT * FROM needs_attention WHERE kind = ? AND resolved_at IS NULL AND IFNULL(agent_id, '') = IFNULL(?, '')", kind, agentId)) resolveAttention(r.id)
 }
+/** Bug 445: a new session takes over `from`'s work, so `from`'s open notices of this kind are the new one's (its box, and the user's answer to it
+ *  closes them). One the new session has already raised itself is newer and stands: `from`'s go, as attention() replaces an older one. */
+export function moveKind(kind: string, from: string, to: string): void {
+  const mine = q<Attention>('SELECT * FROM needs_attention WHERE kind = ? AND agent_id = ? AND resolved_at IS NULL', kind, from)
+  const theirs = one('SELECT 1 AS x FROM needs_attention WHERE kind = ? AND agent_id = ? AND resolved_at IS NULL', kind, to)
+  for (const r of mine) {
+    if (theirs) { resolveAttention(r.id); continue }
+    run('UPDATE needs_attention SET agent_id = ? WHERE id = ? AND resolved_at IS NULL', to, r.id); patch('attention', r.id, { agent_id: to })
+  }
+}
 /** Open notices of one kind about one ticket (attention() keys on the agent; a ticket can outlive its engineer). */
 export function resolveKindForTicket(kind: string, ticketId: string): void {
   for (const r of q<Attention>('SELECT * FROM needs_attention WHERE kind = ? AND ticket_id = ? AND resolved_at IS NULL', kind, ticketId)) resolveAttention(r.id)

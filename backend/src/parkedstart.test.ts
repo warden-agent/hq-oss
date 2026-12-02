@@ -32,7 +32,8 @@ test('started by hand while parked: the engineer\'s line comes first and the par
     { name: 'Resume: building', t: { status: 'implementing' }, first: /^engineer · working/ },
     { name: 'its plan, which HQ checks', t: { status: 'plan_review' }, o: { agents: [eng({ status: 'plan_review' })],
       reviews: [{ id: 'R1', ticket_id: 't1', status: 'open', round: 1, plan_check: null }] }, first: /HQ's check/ },
-    { name: 'Fix tests', t: { status: 'resolving', fixing: 'tests' }, first: /^its tests failed on main · its engineer is fixing them/ },
+    { name: 'Fix tests', t: { status: 'resolving', fixing: 'tests' }, first: /^its tests failed merged with main · its engineer is fixing them/ },
+    { name: 'Fix tests (never finished)', t: { status: 'resolving', fixing: 'tests_hung' }, first: /^its tests never finished merged with main · its engineer is finding why/ },
     { name: 'Fix conflicts', t: { status: 'resolving', fixing: null }, first: /^its engineer is merging main in/ },
   ]
   for (const c of cases) {

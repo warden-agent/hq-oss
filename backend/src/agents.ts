@@ -54,6 +54,10 @@ export function liveAgents(): Agent[] { return q<Agent>("SELECT * FROM agents WH
 export function update(agentId: string, fields: Partial<Omit<Agent, 'id'>>, shown: Record<string, unknown> = {}): void {
   // Bug 218: every status change passes here, so an agent that isn't blocked any more loses why it was (the API showed a stale reason)
   if (fields.status !== undefined && fields.status !== 'blocked' && !('blocked_why' in fields)) fields = { ...fields, blocked_why: null }
+  // Bug 451: an agent that has ended has no interrupted turn (Bug 110), however it ended (Stop, lost, SessionEnd, a restart's look), and a late report
+  // after it ended (a mod's aborted turn.complete) doesn't set one again. A Resume starts a new agent, with none
+  if (fields.status === 'exited') fields = { ...fields, interrupted_at: null }
+  else if (fields.interrupted_at && getAgent(agentId)?.status === 'exited') { const { interrupted_at: _late, ...rest } = fields; fields = rest }
   const keys = Object.keys(fields) as (keyof typeof fields)[]
   if (keys.length) run(`UPDATE agents SET ${keys.map((k) => `${k} = ?`).join(', ')} WHERE id = ?`, ...keys.map((k) => fields[k] as never), agentId)
   if (fields.status === 'exited') shown = { ...shown, activity: null } // Bug 122: an agent that has ended is doing nothing, however it ended

@@ -123,6 +123,7 @@ export function eventLine(kind: string, payload: Record<string, unknown>): strin
     case 'tpm.started': return "Took over as the project's TPM"
     case 'fresh_start.requested': return `Asked ${p.again ? 'again ' : ''}for its handoff note: ${noteFor(p)}` // Bug 308: which case; 338: in new words
     case 'fresh_start.done': return `Its session ended: ${noteDone(p)}`
+    case 'fresh_start.cancelled': return `Fresh start called off: you stopped it ${p.noted ? 'after its note was in (the next session gets it)' : 'before it left a note'}` // Bug 473
     case 'takeover.input': return 'You typed in its terminal'
     case 'launch.helper_started': return 'Started working out how to launch the app'
     case 'launch.saved': return 'Saved how to launch the app'

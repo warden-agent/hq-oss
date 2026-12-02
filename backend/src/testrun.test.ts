@@ -159,7 +159,7 @@ test('Bug 430: an npm workspace member installs with npm ci by its root\'s lockf
   withPath(`${toolBin}${path.delimiter}${process.env.PATH}`, () => {
     for (const [lock, install, run] of [['yarn.lock', 'yarn install --frozen-lockfile', 'yarn test'], ['bun.lock', 'bun install --frozen-lockfile', 'bun run test']]) {
       const yb = (files: Record<string, string>) => detectTests(dir({ '.git/HEAD': '', 'package.json': WS, [lock!]: '', 'web/package.json': WEB, ...files }))
-      assert.deepEqual(yb({}), { install: `(cd "web" && ${install})`, test: `(cd "web" && ${run})` }, lock)
+      assert.deepEqual(yb({}), { install, test: `(cd "web" && ${run})` }, lock) // at the root, where they put it (Bug 472)
       assert.deepEqual(yb({ 'package.json': root }), { install, test: run }, lock)
     }
   })
@@ -172,10 +172,10 @@ test('Bug 446: a workspace member that lists no packages of its own gets its roo
   assert.deepEqual(ws({ 'package-lock.json': '{}', 'node_modules/jest/index.js': '' }), { install: null, test: '(cd "web" && npm test)' }) // seeded already
   assert.deepEqual(ws({ 'package-lock.json': '{}', 'api/package.json': WEB.replace('"web"', '"api"'), 'package.json': ROOT.replace('["web"]', '["web","api"]') }),
     { install: 'npm ci', test: '(cd "api" && npm test) && (cd "web" && npm test)' }) // two such members: one install
-  assert.deepEqual(ws({}), { install: '(cd "web" && npm install)', test: '(cd "web" && npm test)' }) // no lockfile: as a member that lists packages
+  assert.deepEqual(ws({}), { install: 'npm install', test: '(cd "web" && npm test)' }) // no lockfile: at its root, as a member that lists packages (Bug 456)
   withPath(`${toolBin}${path.delimiter}${process.env.PATH}`, () => {
     for (const [lock, install, run] of [['yarn.lock', 'yarn install --frozen-lockfile', 'yarn test'], ['bun.lock', 'bun install --frozen-lockfile', 'bun run test']]) {
-      assert.deepEqual(ws({ [lock!]: '' }), { install: `(cd "web" && ${install})`, test: `(cd "web" && ${run})` }, lock)
+      assert.deepEqual(ws({ [lock!]: '' }), { install, test: `(cd "web" && ${run})` }, lock) // at its root (Bug 472)
     }
     const pnpm = { 'package.json': ROOT.replace(',"workspaces":["web"]', ''), 'pnpm-workspace.yaml': 'packages:\n  - web\n', 'pnpm-lock.yaml': '' }
     assert.deepEqual(ws(pnpm), { install: '(cd "web" && pnpm install --frozen-lockfile)', test: '(cd "web" && pnpm test)' })
@@ -185,6 +185,71 @@ test('Bug 446: a workspace member that lists no packages of its own gets its roo
   assert.deepEqual(ws({ 'package-lock.json': '{}', 'package.json': ROOT.replace('["web"]', '["api"]') }), { install: null, test: '(cd "web" && npm test)' })
   const above = dir({ 'package.json': ROOT.replace('["web"]', '["app/web"]'), 'package-lock.json': '{}', 'app/.git/HEAD': '', 'app/web/package.json': WEB })
   assert.deepEqual(detectTests(path.join(above, 'app')), { install: null, test: '(cd "web" && npm test)' })
+})
+// Bug 456: a member with no lockfile anywhere got `(cd "web" && npm install)`, looked for at web/node_modules, but npm puts its packages at the root:
+// a root node_modules copied from the main checkout never stopped the install, so every test run installed again
+test('Bug 456: an npm workspace member with no lockfile installs at its root, and not again when the root has its packages', () => {
+  const WS = '{"name":"b456ws","private":true,"workspaces":["web","api"]}', WEB = '{"name":"web","scripts":{"test":"node --test"},"dependencies":{"ms":"2.1.3"}}'
+  const ws = (files: Record<string, string>) => detectTests(dir({ '.git/HEAD': '', 'package.json': WS, 'web/package.json': WEB, ...files }))
+  assert.deepEqual(ws({ 'node_modules/ms/index.js': '' }), { install: null, test: '(cd "web" && npm test)' }) // the entry's case: it installed every run
+  assert.deepEqual(ws({}), { install: 'npm install', test: '(cd "web" && npm test)' }) // nothing there yet: installed where npm puts them
+  assert.deepEqual(ws({ 'api/package.json': WEB.replace('"web"', '"api"') }), { install: 'npm install', test: '(cd "api" && npm test) && (cd "web" && npm test)' }) // once
+  assert.deepEqual(ws({ 'web/node_modules/ms/index.js': '' }), { install: 'npm install', test: '(cd "web" && npm test)' }) // the root's packages are missing
+  // what it must not catch: a folder in no workspace, one the root doesn't list, a lockfile at the root or in the member, a root above the checkout
+  const plain = { install: '(cd "web" && npm install)', test: '(cd "web" && npm test)' }
+  assert.deepEqual(detectTests(dir({ '.git/HEAD': '', 'web/package.json': WEB })), plain)
+  assert.deepEqual(detectTests(dir({ '.git/HEAD': '', 'web/package.json': WEB, 'web/node_modules/ms/index.js': '' })), { ...plain, install: null })
+  assert.deepEqual(detectTests(dir({ '.git/HEAD': '', 'package.json': '{"name":"r"}', 'web/package.json': WEB, 'node_modules/ms/index.js': '' })), plain)
+  assert.deepEqual(ws({ 'package.json': WS.replace('"web",', ''), 'node_modules/ms/index.js': '' }), plain)
+  assert.deepEqual(ws({ 'package-lock.json': '{}' }), { ...plain, install: 'npm ci' })
+  assert.deepEqual(ws({ 'package-lock.json': '{}', 'node_modules/ms/index.js': '' }), { ...plain, install: null })
+  assert.deepEqual(ws({ 'web/package-lock.json': '{}', 'node_modules/ms/index.js': '' }), { ...plain, install: '(cd "web" && npm ci)' })
+  const above = dir({ 'package.json': WS.replace('"web"', '"app/web"'), 'node_modules/ms/index.js': '', 'app/.git/HEAD': '', 'app/web/package.json': WEB })
+  assert.deepEqual(detectTests(path.join(above, 'app')), plain)
+  // a package the checkout lists that the copy from main lacks (the ticket adds it): installed, as when nothing was copied, in every shape
+  const LEFT = WEB.replace('"ms":"2.1.3"', '"ms":"2.1.3","left-pad":"1.3.0"')
+  assert.deepEqual(ws({ 'node_modules/ms/index.js': '', 'web/package.json': LEFT }), { ...plain, install: 'npm install' })
+  assert.deepEqual(ws({ 'node_modules/ms/index.js': '', 'web/node_modules/left-pad/index.js': '', 'web/package.json': LEFT }), { ...plain, install: null }) // nested
+  assert.deepEqual(ws({ 'node_modules/ms/index.js': '', 'package.json': WS.replace('{', '{"devDependencies":{"jest":"29.7.0"},') }), { ...plain, install: 'npm install' })
+  assert.deepEqual(ws({ 'package-lock.json': '{}', 'node_modules/ms/index.js': '', 'web/package.json': LEFT }), { ...plain, install: 'npm ci' })
+  const one = (files: Record<string, string>) => detectTests(dir({ 'package.json': '{"scripts":{"test":"node --test"},"devDependencies":{"ms":"2.1.3"}}', ...files }))
+  assert.deepEqual(one({ 'node_modules/ms/index.js': '' }), { install: null, test: 'npm test' })
+  assert.deepEqual(one({ 'node_modules/other/index.js': '' }), { install: 'npm install', test: 'npm test' })
+  assert.deepEqual(one({ 'package-lock.json': '{}', 'node_modules/other/index.js': '' }), { install: 'npm ci', test: 'npm test' })
+})
+// Bug 472, the Yarn and Bun twin of Bug 456: a member was looked for at web/node_modules, but Yarn 1 and Bun's hoisted layout put its packages at the root
+// (watched on Yarn 1.22.22 and Bun 1.4.5): the root's copied from the main checkout never stopped `(cd "web" && yarn install …)`, so every test run installed
+test('Bug 472: a Yarn or Bun workspace member installs at its root, and not again when the root has its packages', () => {
+  const WS = '{"name":"b472ws","private":true,"workspaces":["web","api"]}', WEB = '{"name":"web","scripts":{"test":"node --test"},"dependencies":{"ms":"2.1.3"}}'
+  withPath(`${toolBin}${path.delimiter}${process.env.PATH}`, () => {
+    for (const [lock, install, run] of [['yarn.lock', 'yarn install --frozen-lockfile', 'yarn test'], ['bun.lock', 'bun install --frozen-lockfile', 'bun run test'],
+      ['', 'yarn install --pure-lockfile', 'yarn test']]) {
+      const yb = (files: Record<string, string>) => detectTests(dir({ '.git/HEAD': '', 'package.json': lock ? WS : WS.replace('{', '{"packageManager":"yarn@1.22.22",'),
+        ...(lock ? { [lock]: '' } : {}), 'web/package.json': WEB, ...files }))
+      const plain = { install: null, test: `(cd "web" && ${run})` }
+      assert.deepEqual(yb({ 'node_modules/ms/index.js': '' }), plain, `${lock}: the entry's case, it installed every run`)
+      assert.deepEqual(yb({}), { ...plain, install }, `${lock}: nothing there yet, installed at the root`)
+      assert.deepEqual(yb({ 'api/package.json': WEB.replace('"web"', '"api"') }), { install, test: `(cd "api" && ${run}) && (cd "web" && ${run})` }, `${lock}: once`)
+      assert.deepEqual(yb({ 'web/node_modules/ms/index.js': '' }), { ...plain, install }, `${lock}: the root's packages are missing`)
+      assert.deepEqual(yb({ 'node_modules/.bun/x': '', 'web/node_modules/ms/index.js': '' }), plain, `${lock}: Bun's isolated layout, the member's links there`)
+      assert.deepEqual(yb({ 'node_modules/ms/index.js': '', 'web/package.json': WEB.replace('}}', ',"b472-new":"1.0.0"}}') }), { ...plain, install },
+        `${lock}: a package the ticket adds isn't among the copied ones`)
+      // what it must not catch: a folder the root doesn't list, the workspace root's own test script, a root above the checkout
+      const own = WEB.replace('{', `{"packageManager":"${run.split(' ')[0]}@1.2.0",`) // not a member: its own node_modules, as before
+      assert.deepEqual(yb({ 'package.json': WS.replace('"web",', ''), 'web/package.json': own, 'web/node_modules/x': '' }), plain, `${lock}: not a member`)
+      const above = dir({ 'package.json': WS.replace('"web"', '"app/web"'), ...(lock ? { [lock]: '' } : {}), 'node_modules/ms/index.js': '', 'app/.git/HEAD': '',
+        'app/web/package.json': WEB.replace('{', '{"packageManager":"yarn@1.22.22",'), 'app/web/node_modules/ms/index.js': '' })
+      assert.equal(detectTests(path.join(above, 'app'))!.install, null, `${lock}: a root above the checkout`)
+    }
+    // a member whose own packageManager says Yarn in a root that says nothing (npm's, to HQ): in the member, as before
+    assert.deepEqual(detectTests(dir({ '.git/HEAD': '', 'package.json': WS, 'node_modules/ms/index.js': '', 'web/package.json': WEB.replace('{', '{"packageManager":"yarn@1.22.22",') })),
+      { install: '(cd "web" && yarn install --pure-lockfile)', test: '(cd "web" && yarn test)' })
+    // pnpm keeps a member's packages in the member (links into the root's store), so it is left as it was
+    const pnpm = (files: Record<string, string>) => detectTests(dir({ '.git/HEAD': '', 'package.json': '{"name":"r"}', 'pnpm-workspace.yaml': 'packages:\n  - web\n',
+      'pnpm-lock.yaml': '', 'web/package.json': WEB, ...files }))
+    assert.deepEqual(pnpm({ 'node_modules/ms/index.js': '' }), { install: '(cd "web" && pnpm install --frozen-lockfile)', test: '(cd "web" && pnpm test)' })
+    assert.deepEqual(pnpm({ 'web/node_modules/x': '' }), { install: null, test: '(cd "web" && pnpm test)' })
+  })
 })
 /** Bug 430: an npm workspace whose web/ needs its sibling b430-shared (a link npm ci makes from the root's lockfile; no registry), committed with no node_modules. */
 function npmWorkspace(rootTest?: string): string {
@@ -216,6 +281,40 @@ test('Bug 446: in the sandbox, a member that lists no packages runs the tool its
   const r = await testBase(d, 'main', 'W1', null) // on main: no install, and `b446check: command not found`
   assert.equal(r.kind, 'pass', JSON.stringify(r)); assert.equal((r as { test: string }).test, '(cd "web" && npm test)')
   assert.equal(sh(d, 'status', '--porcelain'), ''); assert.equal(fs.existsSync(path.join(d, 'node_modules')), false) // nothing left in the project
+})
+test('Bug 456: in the sandbox, a member with no lockfile runs its tests on the root packages copied from main, with no install', boxed, async () => {
+  // the root's postinstall fails, so an install in the test run (from web/ or the root: npm runs it either way) fails the run
+  const d = fs.mkdtempSync(path.join(tmp, 'r-')); sh(d, 'init', '-q', '-b', 'main')
+  write(d, { '.gitignore': 'node_modules/\n.claude/\n', '.npmrc': 'audit=false\nfund=false\npackage-lock=false\n',
+    'package.json': JSON.stringify({ name: 'b456ws', private: true, workspaces: ['web'], scripts: { postinstall: 'echo b456 installed again && exit 1' } }),
+    'dep/package.json': '{"name":"b456-dep","version":"1.0.0"}', 'dep/index.js': 'module.exports = 456\n',
+    'web/package.json': '{"name":"web","version":"1.0.0","scripts":{"test":"node --test"},"dependencies":{"b456-dep":"file:../dep"}}',
+    'web/a.test.js': `${TEST}t.test('dep',()=>a.equal(require('b456-dep'),456))\n` })
+  sh(d, 'add', '.'); sh(d, 'commit', '-qm', 'base')
+  const plain = await testBase(d, 'main', 'W1', null) // nothing installed on main yet: the run installs, and the postinstall says so
+  assert.equal(plain.kind, 'fail', JSON.stringify(plain)); assert.equal((plain as { test: string }).test, 'npm install')
+  assert.match((plain as { output: string }).output, /b456 installed again/)
+  execFileSync('npm', ['install', '--offline', '--ignore-scripts', '--no-audit', '--no-fund'], { cwd: d, stdio: 'ignore' }) // the user's own install, at the root
+  assert.equal(fs.existsSync(path.join(d, 'web', 'node_modules')), false)
+  const r = await testBase(d, 'main', 'W1', null) // on main: `(cd "web" && npm install)` ran again and failed
+  assert.equal(r.kind, 'pass', JSON.stringify(r)); assert.equal((r as { test: string }).test, '(cd "web" && npm test)')
+  assert.equal(sh(d, 'status', '--porcelain'), '') // nothing left in the project
+})
+test('Bug 456: in the sandbox, a ticket that adds a package to such a member gets it installed though main\'s packages were copied', boxed, async () => {
+  const d = fs.mkdtempSync(path.join(tmp, 'r-')); sh(d, 'init', '-q', '-b', 'main')
+  write(d, { '.gitignore': 'node_modules/\n.claude/\n', '.npmrc': 'audit=false\nfund=false\npackage-lock=false\n',
+    'package.json': JSON.stringify({ name: 'b456add', private: true, workspaces: ['web'] }),
+    'dep/package.json': '{"name":"b456-dep","version":"1.0.0"}', 'dep/index.js': 'module.exports = 456\n',
+    'extra/package.json': '{"name":"b456-extra","version":"1.0.0"}', 'extra/index.js': 'module.exports = 7\n',
+    'web/package.json': '{"name":"web","version":"1.0.0","scripts":{"test":"node --test"},"dependencies":{"b456-dep":"file:../dep"}}',
+    'web/a.test.js': `${TEST}t.test('dep',()=>a.equal(require('b456-dep'),456))\n` })
+  sh(d, 'add', '.'); sh(d, 'commit', '-qm', 'base')
+  execFileSync('npm', ['install', '--offline', '--no-audit', '--no-fund'], { cwd: d, stdio: 'ignore' }) // main's packages, which the run copies
+  sh(d, 'checkout', '-qb', 'adds'); write(d, { 'web/package.json': '{"name":"web","version":"1.0.0","scripts":{"test":"node --test"},'
+    + '"dependencies":{"b456-dep":"file:../dep","b456-extra":"file:../extra"}}', 'web/b.test.js': `${TEST}t.test('extra',()=>a.equal(require('b456-extra'),7))\n` })
+  sh(d, 'commit', '-qam', 'extra'); sh(d, 'add', '.'); sh(d, 'commit', '-qm', 'extra test'); sh(d, 'checkout', '-q', 'main')
+  const r = await testCombined(d, 'main', 'adds', 'W2', null) // with only the copy, `Cannot find module 'b456-extra'`
+  assert.equal(r.kind, 'pass', JSON.stringify(r)); assert.equal(sh(d, 'status', '--porcelain'), '')
 })
 test('CI really has the sandbox: these tests can\'t quietly go back to being skipped', { skip: process.env.CI ? false : 'only matters in CI' }, () => assert.equal(problem, null))
 
@@ -400,6 +499,68 @@ test('Bug 454: an app made ready to look at installs with the same package cache
   assert.equal(got.kind, 'ready', JSON.stringify(got))
   assert.deepEqual(fs.readFileSync(pmLog, 'utf8').trim().split('\n'), [`pnpm install --frozen-lockfile store=${store} pnpm_store=${store}`,
     `yarn install --frozen-lockfile store= pnpm_store=${store}`]) // npm's spelling for a pnpm install only (Bug 450)
+})
+// Bug 471: a workspace member part (web/) was installed again at every look, as its packages were looked for in web/node_modules, but npm (and Yarn 1,
+// Bun) put them in its root's, which HQ copies from the main checkout (worktrees.ts seedPackages)
+test('Bug 471: an app made ready to look at skips a workspace member\'s install when its root has the packages; not one outside it, nor with none', async () => {
+  const ran: string[] = [], run = async (cwd: string, cmd: string) => { ran.push(`${path.relative(wt, cwd) || '.'}: ${cmd}`); return { code: 0, output: '', timedOut: false } }
+  const wt = dir({ 'package.json': '{"workspaces":["web","packages/*"]}', 'package-lock.json': '{}', 'web/package.json': DEPS, 'packages/ui/package.json': DEPS, 'packages/pn/package.json': DEPS,
+    'api/package.json': DEPS, 'api/package-lock.json': '{}', 'py/pyproject.toml': '' })
+  const part = (name: string, d: string, install: string) => ({ name, dir: d, install, run: 'node x.js', port: 'auto' as const })
+  const recipe = { parts: [part('web', 'web', 'npm ci'), part('ui', 'packages/ui', 'yarn install --frozen-lockfile'), part('pn', 'packages/pn', 'pnpm install'),
+    part('api', 'api', 'npm ci'), part('py', 'py', 'uv sync')], show: 'web', worktree_files: [], notes: '' }
+  const ready = async () => { ran.length = 0; const got = await prepareApp(wt, { recipe, repoPath: wt, how: 'x' }, { signal: new AbortController().signal, run })
+    assert.equal(got.kind, 'ready', JSON.stringify(got)); return [...ran] }
+  // nothing installed at the root yet: every part installs; the npm member at its root (Bug 479); the Yarn member keeps its own, its root says npm
+  const all = ['web: npm ci', 'packages/ui: yarn install --frozen-lockfile', 'packages/pn: pnpm install', 'api: npm ci', 'py: uv sync']
+  assert.deepEqual(await ready(), ['.: npm ci', ...all.slice(1)])
+  // the root's packages, copied from main: the npm and Yarn members have theirs; pnpm keeps a member's in its own folder; api isn't a member; uv always runs
+  fs.mkdirSync(path.join(wt, 'node_modules'))
+  assert.deepEqual(await ready(), all.slice(2))
+  assert.deepEqual(await ready(), all.slice(2)) // and again at the next look
+  fs.mkdirSync(path.join(wt, 'packages/pn/node_modules')); assert.deepEqual(await ready(), all.slice(3)) // pnpm's own, as before
+  fs.writeFileSync(path.join(wt, 'package.json'), '{"workspaces":["web"]}') // packages/ui no longer listed: it installs again
+  assert.deepEqual(await ready(), [all[1], ...all.slice(3)])
+})
+// Bug 479: a member whose root had nothing installed yet ran its own install in its folder, where HQ's sandbox let it write; npm writes at the root, so it
+// failed with EPERM (the UI tester, the feature map, the tester or scenarios in a checkout of a main with no node_modules). It now gets the install HQ's own
+// test run gives it, run from the checkout: the root's, once for all its members. A part that isn't a member, or whose tool isn't its root's, keeps its own
+test('Bug 479: a workspace member with nothing installed at its root installs there, as HQ\'s test run does; once for two members; others keep theirs', async () => {
+  const ran: string[] = [], wt = dir({ 'package.json': '{"workspaces":["web","admin"]}', 'package-lock.json': '{}', 'web/package.json': DEPS, 'admin/package.json': DEPS,
+    'api/package.json': DEPS, 'api/package-lock.json': '{}', 'apps/package.json': '{"workspaces":["site"]}', 'apps/site/package.json': DEPS,
+    'y/package.json': '{"workspaces":["app"]}', 'y/yarn.lock': '', 'y/app/package.json': DEPS, 'b/package.json': '{"workspaces":["app"]}', 'b/bun.lock': '',
+    'b/app/package.json': DEPS }); sh(wt, 'init', '-q') // a checkout, as HQ's are: a member's tool is read up to it (apprun.ts checkoutOf)
+  let fail = false
+  const run = async (cwd: string, cmd: string) => { // the install makes node_modules where its tool would: the folder it changes to, else where it starts
+    ran.push(`${path.relative(wt, cwd) || '.'}: ${cmd}`); fs.mkdirSync(path.join(cwd, /^\(cd "([^"]+)"/.exec(cmd)?.[1] ?? '.', 'node_modules'), { recursive: true })
+    return { code: fail ? 1 : 0, output: '', timedOut: false }
+  }
+  const part = (d: string, install: string) => ({ name: d, dir: d, install, run: 'node x.js', port: 'auto' as const })
+  const ready = (parts: ReturnType<typeof part>[]) => withPath(`${toolBin}${path.delimiter}${process.env.PATH}`, async () => { ran.length = 0
+    const got = await prepareApp(wt, { recipe: { parts, show: parts[0]!.name, worktree_files: [], notes: '' }, repoPath: wt, how: 'x' }, { signal: new AbortController().signal, run })
+    return { got, ran: [...ran] } })
+  // two npm members: the root's `npm ci` (its lockfile), once; api isn't a member: its own, in its folder
+  assert.deepEqual((await ready([part('web', 'npm ci'), part('admin', 'npm ci'), part('api', 'npm ci')])).ran, ['.: npm ci', 'api: npm ci'])
+  // a root inside the checkout with no lockfile: `npm install` there; Yarn's and Bun's members: their root's install
+  assert.deepEqual((await ready([part('apps/site', 'npm install --no-package-lock')])).ran, ['.: (cd "apps" && npm install)'])
+  assert.deepEqual((await ready([part('y/app', 'yarn install --frozen-lockfile'), part('b/app', 'bun install --frozen-lockfile')])).ran,
+    ['.: (cd "y" && yarn install --frozen-lockfile)', '.: (cd "b" && bun install --frozen-lockfile)'])
+  // the recipe names another tool than the root's: its own command, as before. A failed install names the command HQ ran
+  for (const d of ['node_modules', 'y/node_modules']) fs.rmSync(path.join(wt, d), { recursive: true })
+  assert.deepEqual((await ready([part('y/app', 'npm install')])).ran, ['y/app: npm install'])
+  fs.rmSync(path.join(wt, 'y/app/node_modules'), { recursive: true }); fail = true
+  const { got } = await ready([part('web', 'npm ci')])
+  assert.equal(got.kind, 'no_start'); assert.equal((got as { why: string }).why, 'installing its web part failed (`npm ci`)')
+})
+// Bug 479 in HQ's real sandbox, with real npm: the root's install works there. (The member's own failed with EPERM in a checkout of the user's project; on
+// macOS this test's temp folder is one the sandbox lets every run write, so only the test above tells the two apart there.)
+test('Bug 479: a workspace member\'s packages install in HQ\'s sandbox with nothing installed at its root (real npm)', boxed, async () => {
+  const wt = dir({ 'package.json': '{"name":"b479shop","private":true,"workspaces":["web"]}', '.npmrc': 'audit=false\nfund=false\n', 'dep/package.json': '{"name":"b479-dep","version":"1.0.0"}',
+    'dep/index.js': 'module.exports = 1\n', 'web/package.json': '{"name":"web","version":"1.0.0","dependencies":{"b479-dep":"file:../dep"}}' })
+  execFileSync('npm', ['install', '--package-lock-only', '--offline', '--no-audit', '--no-fund'], { cwd: wt, stdio: 'ignore' })
+  const recipe = { parts: [{ name: 'web', dir: 'web', install: 'npm ci', run: 'node x.js', port: 'auto' as const }], show: 'web', worktree_files: [], notes: '' }
+  const got = await prepareApp(wt, { recipe, repoPath: wt, how: 'x' }, { signal: new AbortController().signal, run: runSandboxed })
+  assert.equal(got.kind, 'ready', JSON.stringify(got)); assert.ok(fs.existsSync(path.join(wt, 'node_modules', 'b479-dep', 'index.js')))
 })
 // A rule with no check gets broken: every sandboxed run with the network on is an install, and each one gets the caches
 test('Bug 454: every sandboxed run with the network on is given toolCaches', () => {

@@ -60,23 +60,23 @@ test('Bug 84: an engineer taking over a ticket sent back says what it was fixing
   const t = (fixing: string | null) => ({ key: 'UI-3', size: 'S', title: 'Totals', branch: 'hq/ui/UI-3', spec: 'Add totals.', status: 'resolving', fixing }) as never
   const brief = (fixing: string | null) => engineerResumePrompt(t(fixing), { feature: 'phone', worktree: '/wt', base: 'main', note: null, git: none, plan: null, fix: 'HQ SAYS' })
   assert.match(brief(null), /It was fixing its conflicts with main; HQ's instructions for that are below\.[\s\S]*## HQ's instructions\nHQ SAYS/)
-  assert.match(brief('tests'), /It was fixing its tests on main;/); assert.doesNotMatch(brief('tests'), /conflict/)
-  assert.match(brief('tests_hung'), /It was finding what never finishes in its tests on main;/)
+  assert.match(brief('tests'), /It was fixing its tests on its branch;/); assert.doesNotMatch(brief('tests'), /conflict/)
+  assert.match(brief('tests_hung'), /It was finding what never finishes in its tests on its branch;/)
   assert.match(brief('changes'), /It was building the change to its spec; HQ's instructions for that are below\./); assert.doesNotMatch(brief('changes'), /conflict|its tests/)
   const board = (fixing: string | null, base = 'main') => tpmPrompt({ name: 'phone', path: '/p', auto_mode: 1, default_branch: base } as never, { ws: '/ws',
     previous: null, messages: [], board: [{ f: { title: 'Totals', handle: 'F-1' } as never, tickets: [t(fixing)] }] })
   assert.match(board(null), /UI-3 \(S\) Totals: its engineer is fixing its conflicts with main/)
-  assert.match(board('tests'), /UI-3 \(S\) Totals: its engineer is fixing its tests on main/)
+  assert.match(board('tests'), /UI-3 \(S\) Totals: its engineer is fixing its tests on its branch/)
   // what HQ saw when it opened the app is not a test failure, to the next engineer or to the TPM
-  assert.match(brief('look'), /It was fixing what went wrong when HQ opened the app with it on main;/); assert.doesNotMatch(brief('look'), /conflict|its tests/)
-  assert.match(board('look'), /UI-3 \(S\) Totals: its engineer is fixing what went wrong when HQ opened the app with it on main/)
+  assert.match(brief('look'), /It was fixing what went wrong when HQ opened the app with it merged with main;/); assert.doesNotMatch(brief('look'), /conflict|its tests/)
+  assert.match(board('look'), /UI-3 \(S\) Totals: its engineer is fixing what went wrong when HQ opened the app with it merged with main/)
   assert.match(brief('review'), /It was fixing what a fresh reader of its changes found;/); assert.doesNotMatch(brief('review'), /conflict|its tests/)
   assert.match(board('review'), /UI-3 \(S\) Totals: its engineer is fixing what a fresh reader of its changes found/)
   assert.match(board('changes'), /UI-3 \(S\) Totals: its engineer is building the change to its spec/)
   // Bug 210: the project's own default branch, not always main
   assert.match(board(null, 'master'), /UI-3 \(S\) Totals: its engineer is fixing its conflicts with master/)
-  assert.match(board('tests', 'master'), /UI-3 \(S\) Totals: its engineer is fixing its tests on master/)
-  assert.doesNotMatch(board('tests', 'master'), /\bmain\b/)
+  assert.match(board('look', 'master'), /UI-3 \(S\) Totals: its engineer is fixing what went wrong when HQ opened the app with it merged with master/)
+  assert.doesNotMatch(board('look', 'master'), /\bmain\b/); assert.doesNotMatch(board('tests', 'master'), /\bmain\b/)
 })
 
 test("Bug 101: HQ's note lists the engineer's own last six tool calls, oldest first, readable", () => {

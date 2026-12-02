@@ -1,14 +1,14 @@
 // Features and tickets: creating them, starting TPM and engineer sessions, Start ready, Fix conflicts, and cancelling.
 import fs from 'node:fs'
 import path from 'node:path'
-import { attention, resolveForTicket, resolveKind, resolveKindForTicket } from './attention.ts'
+import { attention, moveKind, resolveForTicket, resolveKind, resolveKindForTicket } from './attention.ts'
 import { depsProblem, launchBlocker, readyTickets, unmergedDeps } from './readiness.ts'
 import { canLaunch, starting } from './scheduler.ts'
 import { one, q, run, now, tx } from './db.ts'
 import { emit, patch } from './events.ts'
 import { id, j } from './util.ts'
 import type { TicketStatus } from './readiness.ts'
-import { getAgent, launchAgent, liveAgents, stopAgent, type Agent } from './agents.ts'
+import { beingStopped, getAgent, launchAgent, liveAgents, stopAgent, type Agent } from './agents.ts'
 import { pendingFor, sendMessage } from './delivery.ts'
 import { modelFor } from './roles.ts'
 import { autoGoing, closedWhy, features, getFeature, getRepo, getTicket, liveTpm, notClearing, setTicket, sweepNotices, ticketInRepo, tickets, type Feature, type Fixing, type Repo,
@@ -24,8 +24,8 @@ import { writeFeatureMd } from './projectmd.ts'
 import { gitFacts, lastNote } from './notes.ts'
 import { suiteCmd } from './suiteran.ts'
 import { stepsOf } from './teststepsstore.ts'
-import { backBy, backWords, changeText, clearConflict, clearStalled, fixConflictsText, fixingFor, fixTestsText, fixWords, forTests, keepTestsFailed, mergeBase, testsFailed,
-  whoMergedFirst } from './conflicts.ts'
+import { backBy, backWords, changeText, clearConflict, clearStalled, fixConflictsText, fixingFor, fixTestsText, fixWords, forTests, keepTestsFailed, mergeBase, onlyOnBranch,
+  sentBack, testsFailed, whoMergedFirst } from './conflicts.ts'
 import { conflictsWith } from './localmerge.ts'
 import * as tmux from './tmux.ts'
 import { excludeHqFolders, seedPackages } from './worktrees.ts'
@@ -135,9 +135,6 @@ export async function launchEngineer(ticketId: string, opts: { synced?: boolean;
   starting.add(t.id)
   try { return await startEngineer(t, opts) } finally { starting.delete(t.id) }
 }
-/** Bug 421: the ticket went back to its engineer (`fixing` says what for), also while that engineer waits on an answer to a question it asked
- *  meanwhile (awaiting_answer keeps `resolving` in prior_status): an engineer taking over gets HQ's instructions for it, not the plan from before. */
-const sentBack = (t: Ticket): boolean => t.status === 'resolving' || (t.status === 'awaiting_answer' && t.prior_status === 'resolving')
 /** `fix`: an engineer that finished work goes back to (Fix conflicts, auto mode's failed test on main, or a spec the TPM changed, as
  *  `fixing` says): it starts in acceptEdits with HQ's instructions as its prompt (no plan to review), and the ticket goes to `resolving`. */
 type Resume = { prompt: (worktree: string) => Promise<string>; mode: 'plan' | 'acceptEdits'; status: TicketStatus; noted: boolean } // noted: a handoff note was left
@@ -184,6 +181,18 @@ async function startEngineer(t: Ticket, opts: { synced?: boolean; quiet?: boolea
   run('UPDATE worker_slots SET agent_id = ? WHERE idx = ?', a.id, slot.idx)
   return recordStart(t, a, { f, repo, branch, wtPath, slot: slot.idx, how: { fix: !!opts.fix, fixing: opts.fixing, back: opts.back, quiet: opts.quiet, resume: opts.resume } })
 }
+/** Bug 457: why the engineer a resume takes over from ended, for the TPM's "started on … to take over …", from the reason HQ kept as it ended
+ *  (`ended_why`, Bug 122: stopAgent's reason, freshstart.ts, a SessionEnd hook, `lost`). Every resume used to say "after a fresh start". */
+const TOOK_OVER: Record<string, string> = { fresh_start: 'after a fresh start', user: 'after the user stopped the last engineer',
+  parked: 'after its work was parked', 'replaced by auto mode': 'from the last engineer, which auto mode stopped',
+  finished: 'after the last engineer was stopped as the ticket was finished', merged: 'after the last engineer was stopped as its work was merged',
+  cancelled: 'after the ticket was cancelled', cleared: 'after the project was cleared', 'removed from HQ': 'after the project was removed from HQ',
+  lost: "after the last engineer's process ended without HQ stopping it" }
+export function tookOverFrom(prev: Pick<Agent, 'ended_why'> | undefined): string {
+  const why = prev?.ended_why ?? ''
+  if (why.startsWith('session:')) return "after the last engineer's session ended by itself"
+  return TOOK_OVER[why] ?? (prev ? 'from the last engineer, which has ended' : 'the ticket')
+}
 /** How an engineer started on a ticket, for what startEngineer records: Launch (none of these), a send-back (`fix`, what for), a resume. */
 type How = { fix?: boolean; fixing?: Fixing; back?: string; quiet?: boolean; resume?: { status: TicketStatus; noted: boolean } }
 /** What startEngineer records once the engineer's session runs: the ticket names it, what waited for the engineer before it is handed over, and the TPM is
@@ -197,7 +206,7 @@ function recordStart(t: Ticket, a: Agent, s: { f: Feature; repo: Repo; branch: s
   if (prev?.status === 'exited') handOver(prev.id, a.id)
   emit({ agentId: a.id, source: 'system', kind: 'ticket.launched', payload: { ticket: t.id, branch, worktree: wtPath, slot: s.slot, fix: !!how.fix, ...(s.adopted ? { adopted: true } : {}) } })
   const why = how.fix ? ` to ${fixWords(how.fixing ?? null, mergeBase(repo).name).to}`
-    : how.resume ? ` to take over after a fresh start${how.resume.noted ? ' (the last engineer left a handoff note)' : ''}` : ''
+    : how.resume ? ` to take over ${tookOverFrom(prev)}${how.resume.noted ? ' (the last engineer left a handoff note)' : ''}` : ''
   if (!how.quiet) tellTpm(f, how.back ? `HQ: ${t.key} went back to an engineer because ${how.back} Engineer ${a.id} started on it (branch ${branch}). `
     + `Address messages for this ticket to id ${a.id}.` : `HQ: engineer ${a.id} started on ${t.key}${why} (branch ${branch}). Address messages for this ticket to id ${a.id}.`)
   return a
@@ -233,6 +242,7 @@ export async function resumeEngineer(ticketId: string, o: { replace?: boolean } 
     const note = own()
     const rev = one<{ edited_plan_text: string | null; plan_text: string }>(`SELECT edited_plan_text, plan_text FROM plan_revisions
       WHERE ticket_id = ? AND verdict IN ('approve', 'approve_with_edits') ORDER BY round DESC, submitted_at DESC`, t.id)
+    // Bug 421: sent back (a question meanwhile too): the engineer taking over gets HQ's instructions for it, not the plan from before
     const back = sentBack(t), plan = t.status === 'planning' || back ? null : rev ? rev.edited_plan_text ?? rev.plan_text : null
     const replan = !back && replanDue(t, f.repo_id) // Bug 371: its spec changed after that plan: it plans again, for the user
     const mode = t.status === 'planning' || replan ? 'plan' : 'acceptEdits'
@@ -250,9 +260,11 @@ export async function resumeEngineer(ticketId: string, o: { replace?: boolean } 
     return resumed(t, a, old, { noted: !!note })
   } finally { starting.delete(t.id) }
 }
-/** A resume's engineer runs: the notices about the one before it go, and the Events tab says it took over. */
+/** A resume's engineer runs: the notices about the one before it go, and the Events tab says it took over. Bug 445: what the one before it reported
+ *  itself blocked on (and the user hasn't answered) is the new one's: it carries on that work, so it shows on its box and the user's answer to it
+ *  closes it. Only here: a send-back's fresh engineer (Fix conflicts, Fix tests, Build the change) starts other work, so an older blocker stays its writer's. */
 function resumed(t: Ticket, a: Agent, old: Agent | undefined, o: { noted: boolean; adopted?: boolean }): Agent {
-  if (old) { for (const k of ['engineer_exited', 'agent_exited', 'stuck', 'context_high']) resolveKind(k, old.id) }
+  if (old) { for (const k of ['engineer_exited', 'agent_exited', 'stuck', 'context_high']) resolveKind(k, old.id); moveKind('blocked', old.id, a.id) }
   clearStalled(t.id) // someone is fixing its tests (or building its change) again
   emit({ agentId: a.id, source: 'system', kind: 'ticket.resumed', payload: { ticket: t.id, key: t.key, previous: old?.id ?? null, note: o.noted,
     ...(o.adopted ? { adopted: true } : {}) } })
@@ -312,11 +324,13 @@ export function stopFinished(): string[] {
   }
   return out
 }
-/** The ticket `agentId` finished, when that's why nobody reads its messages any more: HQ stopped it (or is stopping it now) and the
- *  ticket hasn't merged yet. */
+/** The ticket `agentId` finished, when that's why nobody reads its messages any more: HQ stopped it (or is stopping it now) because
+ *  the ticket is finished, merged or cancelled (Bug 465: those two stop their engineer too). Its `status` says which. */
 export function finishedAndStopped(agentId: string): Ticket | undefined {
   const a = getAgent(agentId), t = a?.role === 'engineer' && a.ticket_id ? getTicket(a.ticket_id) : undefined
-  return a && t && ['pr_ready', 'pr_open'].includes(t.status) && (a.status === 'exited' || leaving.has(t.id)) ? t : undefined
+  if (!a || !t) return undefined
+  if (['pr_ready', 'pr_open'].includes(t.status)) return a.status === 'exited' || leaving.has(t.id) ? t : undefined
+  return ['merged', 'cancelled'].includes(t.status) && (a.status === 'exited' || beingStopped(a.id)) ? t : undefined
 }
 /** A finished ticket goes back to its engineer with HQ's instructions: as a message when it still runs, else a fresh engineer on
  *  the same worktree and branch starts with them. `why`: what it's fixing, kept on the ticket while it's `resolving` (Bug 84). */
@@ -353,7 +367,8 @@ export async function fixTests(ticketId: string, failed: Failed): Promise<{ via:
     if (live && !(await tmux.hasSession(live.tmux_session))) throw new Error(`${t.key}'s engineer (${live.id}) can't be reached right now`)
     if (!live) { const cap = canLaunch({ ignoreCap: true }); if (!cap.ok) throw new Error(cap.why) }
     keepTestsFailed(t, failed); clearStalled(t.id)
-    const why = fixingFor(failed), back = `${backWords(failed, base)}. ${backBy(failed)}` // Bug 373: what came back and why, in HQ's words
+    // Bug 373: what came back and why, in HQ's words; Bug 448: and that it's on its branch, not on main
+    const why = fixingFor(failed), back = `${backWords(failed, base)}. ${backBy(failed)} ${onlyOnBranch(t, base)}`
     const r = await sendBack(t, f.id, live, (launch) => fixTestsText({ t, base, failed, launch }), why, back)
     emit({ agentId: r.engineer, source: 'system', kind: 'ticket.fix_tests', payload: { ticket: t.id, key: t.key, via: r.via, test: failed.test, ...backWhy(why, failed) } })
     // a fresh engineer's start tells the TPM (startEngineer); one that still runs got a message, and the TPM used to hear nothing until "fixed its tests"
@@ -430,7 +445,7 @@ export async function fixConflicts(ticketId: string): Promise<{ key: string; cle
     }
     if (tests) { // its tests' instructions again, with what they printed: nothing to check against main first
       const repo = getRepo(f.repo_id)!, base = mergeBase(repo).name, failed = testsFailed(t0, repo.test_cmd)
-      const back = `${backWords(failed, base)}. Its last engineer stopped before finishing, so another takes it up.`
+      const back = `${backWords(failed, base)}. Its last engineer stopped before finishing, so another takes it up. ${onlyOnBranch(t0, base)}`
       const { via, engineer } = await sendBack(t0, f.id, live, (launch) => fixTestsText({ t: t0, base, failed, launch }), again, back)
       clearStalled(t0.id)
       emit({ agentId: engineer, source: 'ui', kind: 'ticket.fix_tests', payload: { ticket: t0.id, key: t0.key, via, test: failed.test, ...backWhy(again, failed), again: true } })

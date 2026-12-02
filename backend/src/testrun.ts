@@ -18,7 +18,7 @@ import { cacheEnv, HOME_SECRETS } from './roles.ts'
 import { git } from './reposync.ts'
 import { id, real } from './util.ts'
 import { seedPackages } from './worktrees.ts'
-import { installsPackages, npmLock, onPath, ownInstall, packageManager } from './apprun.ts'
+import { installsPackages, npmLock, npmWorkspace, onPath, ownInstall, packageManager } from './apprun.ts'
 import { countWords, shownLine, summaryLines, testCounts, type Counts } from './testcounts.ts'
 import { mergeWatched, nameWatch, type Watch, type Watched } from './criteria.ts'
 import { lookIn, type LookPlan } from './smoke.ts'
@@ -37,15 +37,30 @@ const npmTest = (root: string): boolean => {
     return !!t.trim() && !/no test specified/i.test(t) // npm init's placeholder always fails
   } catch { return false }
 }
+/** The packages the package.json in `d` lists to install (dependencies, devDependencies), by name; none when it can't be read. */
+const listed = (d: string): string[] => {
+  try {
+    const p = JSON.parse(fs.readFileSync(path.join(d, 'package.json'), 'utf8')) as Record<string, unknown> | null
+    return ['dependencies', 'devDependencies'].flatMap((k) => { const v = p?.[k]; return v && typeof v === 'object' ? Object.keys(v) : [] })
+  } catch { return [] }
+}
 /** npm's install for the folder `rel` of the checkout, as the preview's installStep reads it. Bug 430: an npm workspace root that lists no packages itself
  *  still installs (its members list theirs), and a member with no lockfile of its own follows its workspace root's: `npm ci` there, where npm puts the
- *  packages (and seedPackages copies the main checkout's). */
+ *  packages (and seedPackages copies the main checkout's). Bug 456: a member with no lockfile anywhere installs at its root too (`npm install` there),
+ *  where npm puts them all the same, so a root node_modules already there isn't installed again on every run. */
 const nodeInstall = (root: string, rel: string): string | null => {
   const dir = path.join(root, rel); if (!installsPackages(dir, root)) return null // Bug 446: a member that lists none still gets its root's
-  const lock = npmLock(dir, root), at = lock ? path.relative(root, path.dirname(lock)) || '.' : rel
-  if (has(root, at, 'node_modules')) return null // seedPackages copied the main checkout's
+  const lock = npmLock(dir, root), home = lock ? path.dirname(lock) : npmWorkspace(dir, root) ?? dir, at = path.relative(root, home) || '.'
+  if (installed(home, dir)) return null
   const install = lock ? 'npm ci' : 'npm install'
   return at === '.' ? install : `(cd ${JSON.stringify(at)} && ${install})`
+}
+/** Are the packages of the folder `dir` installed already, at `home` (where its tool puts them: its workspace root, or `dir` itself)? seedPackages copied
+ *  the main checkout's. Bug 456: unless a package the checkout lists isn't among them (one the ticket adds): such a member installed on every run before,
+ *  which hid it. */
+const installed = (home: string, dir: string): boolean => {
+  const there = (n: string) => [home, dir].some((d) => fs.existsSync(path.join(d, 'node_modules', n)))
+  return has(home, 'node_modules') && [...new Set([home, dir])].every((d) => listed(d).every(there))
 }
 /** How each package manager runs a package.json's test script (`bun test` is Bun's own test runner, not the script). */
 const TEST_SCRIPT = { npm: 'npm test', yarn: 'yarn test', pnpm: 'pnpm test', bun: 'bun run test' } as const
@@ -57,11 +72,20 @@ const TEST_SCRIPT = { npm: 'npm test', yarn: 'yarn test', pnpm: 'pnpm test', bun
 function nodePart(root: string, rel: string, again: string): Omit<TestPlan, 'install'> & { install: string | null } {
   const dir = path.join(root, rel), pm = packageManager(dir), test = TEST_SCRIPT[pm.tool], at = (s: string) => rel === '.' ? s : `${rel}: ${s}`
   if (pm.tool === 'npm') return { install: nodeInstall(root, rel), test }
-  const own = has(dir, 'node_modules') ? {} : ownInstall(dir, onPath, again), install = own.install ? (rel === '.' ? own.install : `(cd ${JSON.stringify(rel)} && ${own.install})`) : null
+  // Bug 472: Yarn and Bun (hoisted) put a member's packages at the workspace root that lists it (`workspaces`, as npm's), and install the whole workspace
+  // from either folder (checked on Yarn 1.22.22 and Bun 1.4.5): looked for at the member only, the root's copied from main never stopped an install.
+  // A root that says another tool than the member's own (its packageManager) is left out: as before
+  const up = pm.tool === 'pnpm' ? null : npmWorkspace(dir, root), ws = up && packageManager(up, root).tool === pm.tool ? up : null
+  const home = ws ?? dir, where = path.relative(root, home) || '.'
+  const own = (ws ? installed(home, dir) : has(dir, 'node_modules')) ? {} : ownInstall(home, onPath, again)
+  const install = own.install ? (where === '.' ? own.install : `(cd ${JSON.stringify(where)} && ${own.install})`) : null
   const name = TOOL_NAME[pm.tool], noTool = onPath(pm.tool) ? null : `it uses ${name} (${pm.why}), and ${pm.tool} isn't installed on this computer (HQ looked in its PATH), `
     + `so HQ can't run its tests (${test}). Install ${name}, then ${again}.`
   return { install, test, ...(own.stop ? { stop: at(own.stop) } : {}), ...(noTool ? { noTool: at(noTool) } : {}) }
 }
+/** Bug 479: the install HQ's test run gives the Node folder `rel` of the checkout `root` (nodePart), a command to run in `root`: a workspace member's is at
+ *  its root. Null when it needs none, or HQ can't install it. */
+export const testInstall = (root: string, rel: string): string | null => nodePart(root, rel, '').install
 const TOOL_NAME = { yarn: 'Yarn', pnpm: 'pnpm', bun: 'Bun' } as const
 const partTest = (p: string, run: string): string => `(cd ${JSON.stringify(p)} && ${run})`
 /** One part of a test command HQ builds for a repo split into folders: the folder, and what runs in it. */

@@ -5,6 +5,7 @@ import { test, before, after } from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import path from 'node:path'
+import { WebSocket } from 'ws'
 import { startHq, waitFor, exitPlanMode, type Hq } from './harness.ts'
 
 let hq: Hq
@@ -86,6 +87,48 @@ test('fresh start: the note is capped, the engineer is replaced, and the new one
   assert.equal((await hq.state()).attention.filter((a: any) => a.agent_id === eng.id && !a.resolved_at && /exited/.test(a.kind)).length, 0)
 })
 
+test('Bug 445: a Blocked notice moves to the engineer that takes over at a fresh start; the user\'s answer to that one closes it', async () => {
+  const { f, repo } = await setup('b445-blocked')
+  const t = await ticket(f, 'Keys'), t2 = await ticket(f, 'Other'); const eng = await building(t), other = await building(t2)
+  assert.equal((await hq.mcp(eng.id, 'report_blocked', { reason: 'needs the API key (B445-MINE)' })).isError, false)
+  assert.equal((await hq.mcp(other.id, 'report_blocked', { reason: 'its own blocker (B445-OTHER)' })).isError, false)
+  const blocked = async () => (await hq.state()).attention.filter((a: any) => a.kind === 'blocked' && !a.resolved_at && /B445/.test(a.detail))
+    .map((a: any) => [a.agent_id, a.detail.replace(/^.*\((B445-\w+)\)$/, '$1')]).sort()
+  assert.equal((await hq.api(`agents/${eng.id}/fresh-start`, {})).status, 200)
+  assert.equal((await hq.mcp(eng.id, 'write_handoff_note', { text: '## Where I stopped\n- blocked on the API key' })).isError, false)
+  const next = await waitFor('the new engineer', async () => { const a = await live(t); return a?.id !== eng.id && (await tk(t)).assignee_agent_id === a?.id && a })
+  // It shows on the new engineer's box (not "From an earlier eng T-01, which has ended"); the other ticket's stays its engineer's
+  await waitFor('the notice handed over', async () => JSON.stringify(await blocked()) === JSON.stringify([[next.id, 'B445-MINE'], [other.id, 'B445-OTHER']].sort()))
+  // The user answers the engineer that now has the ticket: that closes it (it stayed open for good when it was the old one's)
+  assert.equal((await hq.api(`agents/${next.id}/message`, { body: 'The key is in .env now.', reason: 'fyi' })).status, 200)
+  assert.deepEqual(await blocked(), [[other.id, 'B445-OTHER']])
+  await stopAll(repo.id) // its engineers leave the slots to the tests after it (20 at most)
+})
+
+test('Bug 459: a session that ends while HQ types the request is no refusal: the click gets 200, and only a second click gets a 409', async () => {
+  const { f, repo } = await setup('b459fresh')
+  const typingErrors = async (id: string) => ((await hq.api(`events?agent=${id}&limit=500`)).json as any[])
+    .filter((e) => e.kind === 'backend.error' && JSON.parse(e.payload).server === 'typing')
+  // Stop pressed in the Escape's wait (the demo's note did the same): the session is gone when HQ types
+  const t = await ticket(f, 'Stopped meanwhile'); const eng = await building(t)
+  const click = hq.api(`agents/${eng.id}/fresh-start`, {})
+  await waitFor('the fresh start under way', async () => (await agent(eng.id))?.fresh_start_at)
+  const again = await hq.api(`agents/${eng.id}/fresh-start`, {}) // what it must not catch: a real second request is still refused
+  assert.equal(again.status, 409); assert.match(again.json.error, /already writing its handoff note/)
+  assert.equal((await hq.api(`agents/${eng.id}/stop`, {})).status, 200)
+  const r = await click; assert.equal(r.status, 200, JSON.stringify(r.json))
+  assert.deepEqual(await typingErrors(eng.id), []) // its session ended: nothing went wrong
+  await waitFor('the fresh start called off (Bug 473)', async () => (await agent(eng.id))?.fresh_start_at === null, 20_000)
+  // Its terminal dies without a word (to HQ it still runs): still 200, and the failed typing is in its Events
+  const t2 = await ticket(f, 'Died meanwhile'); const eng2 = await building(t2)
+  const click2 = hq.api(`agents/${eng2.id}/fresh-start`, {})
+  await waitFor('the fresh start under way', async () => (await agent(eng2.id))?.fresh_start_at)
+  hq.tmux('kill-session', '-t', (await agent(eng2.id)).tmux_session)
+  const r2 = await click2; assert.equal(r2.status, 200, JSON.stringify(r2.json))
+  assert.equal((await typingErrors(eng2.id)).length, 1)
+  await stopAll(repo.id) // as above
+})
+
 test('no fresh start while a plan waits for review', async () => {
   const { f } = await setup('fresh-review')
   const t = await ticket(f, 'Wait'); const eng = (await hq.api(`tickets/${t.id}/launch`, {})).json
@@ -141,6 +184,92 @@ test('no note in time: HQ writes one, and a parked ticket waits for Resume', () 
   assert.match(await prompt(r.json.id), /Written by HQ/); assert.equal((await tk(t)).parked_at, null)
 }))
 
+test('Bug 473: Stop pressed while a fresh start writes its note calls it off: no new session starts, the work waits for Resume', () => quickNotes(async () => {
+  await hq.api('settings', { key: 'after_fresh_start', value: 'continue' })
+  const { f, repo, tpm } = await setup('b473stop')
+  const fresh = async (id: string, body = {}) => { assert.equal((await hq.api(`agents/${id}/fresh-start`, body)).status, 200); assert.ok((await agent(id)).fresh_start_at) }
+  const stop = async (id: string) => { assert.equal((await hq.api(`agents/${id}/stop`, {})).status, 200)
+    const a = await agent(id); assert.deepEqual([a.status, a.fresh_start_at, a.ended_why], ['exited', null, 'user']) }
+  const lines = async (id: string) => (await hq.api(`agents/${id}/events`)).json.events.map((e: any) => e.text as string)
+  // Stop before any note; Stop just after the note came in (HQ ends the session 1.5 s later); one that waits for Resume; the TPM
+  const t1 = await ticket(f, 'Before the note'); const e1 = await building(t1); await fresh(e1.id); await stop(e1.id)
+  const t2 = await ticket(f, 'After the note'); const e2 = await building(t2); await fresh(e2.id)
+  assert.equal((await hq.mcp(e2.id, 'write_handoff_note', { text: '## Where I stopped\n- B473-NOTE' })).isError, false); await stop(e2.id)
+  const t3 = await ticket(f, 'Waits for Resume'); const e3 = await building(t3); await fresh(e3.id, { then: 'park' }); await stop(e3.id)
+  await fresh(tpm.id); await stop(tpm.id)
+  // One HQ asked for at the context limit, waiting for the step to end: its request is never handed out
+  const t5 = await ticket(f, 'At the limit'); const e5 = await building(t5)
+  await hq.api('settings', { key: 'context_action', value: 'auto' })
+  try { await hq.modEvent(e5.id, { kind: 'session.measure', usage: { context: { tokens: 130_000, percent: 10 } } }) }
+  finally { await hq.api('settings', { key: 'context_action', value: 'warn' }) }
+  assert.ok((await agent(e5.id)).fresh_start_at); await stop(e5.id)
+  const ask5 = (await hq.state()).messages.find((m: any) => m.to_id === e5.id && m.reason === 'fresh_start')
+  assert.deepEqual([ask5.delivery_method, ask5.dropped_why], ['dropped', 'fresh_start_over'])
+  assert.deepEqual((await lines(e1.id)).slice(0, 2), ['You stopped it', 'Fresh start called off: you stopped it before it left a note']) // newest first
+  assert.ok((await lines(e2.id)).includes('Fresh start called off: you stopped it after its note was in (the next session gets it)'))
+  // What it must not catch: a fresh start nobody stopped whose note doesn't come: HQ writes it (the sweep) and a new session takes over. That
+  // sweep looks at every open fresh start, and the ones above were called off before this one began: none of them may have a new session by now.
+  const t4 = await ticket(f, 'Nobody stopped it'); const e4 = await building(t4); await fresh(e4.id)
+  const n4 = await waitFor('HQ\'s note and a new session for the one nobody stopped', async () => { const a = await live(t4); return a?.id !== e4.id && a }, 30_000)
+  assert.match(await prompt(n4.id), /Written by HQ/)
+  for (const [t, e] of [[t1, e1], [t2, e2], [t3, e3], [t5, e5]]) {
+    assert.equal(await live(t), undefined, `${t.title}: no new session`); assert.equal((await tk(t)).assignee_agent_id, e.id); assert.equal((await tk(t)).parked_at, null)
+  }
+  assert.equal((await repoRow(repo.id)).tpm_agent_id, tpm.id); assert.equal((await repoRow(repo.id)).tpm_parked_at, null)
+  assert.equal((await hq.state()).agents.filter((a: any) => a.role === 'tpm' && a.repo_id === repo.id && a.status !== 'exited').length, 0)
+  const db = hq.db({ readOnly: true }) // no note by HQ for a fresh start the user called off
+  try { assert.equal(db.prepare("SELECT 1 FROM docs WHERE scope = ? AND key = 'note'").get(`resume:ticket:${t1.id}`), undefined) } finally { db.close() }
+  // Resume picks each up as after any Stop: a note left in that session is handed on (Bug 442), none otherwise
+  const resumed = async (t: any) => { const r = await hq.api(`tickets/${t.id}/resume`, {}); assert.equal(r.status, 200, JSON.stringify(r.json)); return prompt(r.json.id) }
+  assert.doesNotMatch(await resumed(t1), /B473-NOTE|Written by HQ/); assert.match(await resumed(t2), /B473-NOTE/)
+  await stopAll(repo.id) // its engineers leave the slots to the tests after it (20 at most)
+}))
+
+/** A page's tab: everything HQ's WebSocket sends it, oldest first (as page.test.ts). */
+async function tab(): Promise<{ msgs: any[]; close: () => void }> {
+  const msgs: any[] = [], token = fs.readFileSync(path.join(hq.hqHome, 'ui-token'), 'utf8').trim()
+  const ws = new WebSocket(`ws://127.0.0.1:${hq.ports.ui}/ws`, { headers: { authorization: `Bearer ${token}` } })
+  ws.on('message', (raw) => msgs.push(JSON.parse(String(raw))))
+  await new Promise<void>((ok, no) => { ws.once('open', () => ok()); ws.once('error', no) })
+  return { msgs, close: () => ws.close() }
+}
+
+// Bug 476: between the old session's end and the new one's start the box said "no engineer running" with a Resume HQ answered "already starting".
+// The page says "fresh start · new session starting" while the old agent carries `fresh_next_at` (board.ts freshGap, freshgap.test.ts): set before
+// its session ends, cleared once the new one runs. Only for a fresh start that continues.
+test('Bug 476: a fresh start that continues marks the old agent from before its session ends until the new session is there', async () => {
+  await hq.api('settings', { key: 'after_fresh_start', value: 'continue' })
+  const { f, repo, tpm } = await setup('b476gap'), page = await tab()
+  try {
+    const marks = (id: string) => page.msgs.flatMap((m, i) => m.type === 'patch' && m.entity === 'agent' && m.id === id && m.patch && 'fresh_next_at' in m.patch
+      ? [[i, m.patch.fresh_next_at]] : [])
+    const at = (id: string, ok: (p: any) => boolean) => page.msgs.findIndex((m) => m.type === 'patch' && m.entity === 'agent' && m.id === id && m.patch && ok(m.patch))
+    const t = await ticket(f, 'Gap'); const eng = await building(t)
+    assert.equal((await hq.api(`agents/${eng.id}/fresh-start`, {})).status, 200)
+    assert.equal((await hq.mcp(eng.id, 'write_handoff_note', { text: '## Where I stopped\n- B476-NOTE' })).isError, false)
+    const next = await waitFor('the new engineer', async () => { const a = await live(t); return a?.id !== eng.id && (await tk(t)).assignee_agent_id === a?.id && a })
+    await waitFor('the mark cleared', () => marks(eng.id).length === 2)
+    const [[on, when], [off, gone]] = marks(eng.id) as [number, number | null][]
+    assert.equal(typeof when, 'number'); assert.equal(gone, null)
+    const ended = at(eng.id, (p) => p.status === 'exited'), born = at(next.id, () => true)
+    assert.ok(on < ended && ended < born && born < off, JSON.stringify({ on, ended, born, off })) // no moment shows "no engineer running" in between
+    assert.equal((await agent(eng.id)).fresh_next_at, null) // a page opened now (the snapshot) has no mark either
+    // What it must not catch: a fresh start that waits for Resume, one a Stop called off (Bug 473); the TPM's own that continues is marked too
+    const t2 = await ticket(f, 'Waits'); const e2 = await building(t2)
+    assert.equal((await hq.api(`agents/${e2.id}/fresh-start`, { then: 'park' })).status, 200)
+    assert.equal((await hq.mcp(e2.id, 'write_handoff_note', { text: '## Where I stopped\n- B476-PARK' })).isError, false)
+    await waitFor('parked', async () => (await tk(t2)).parked_at)
+    const t3 = await ticket(f, 'Stopped'); const e3 = await building(t3)
+    assert.equal((await hq.api(`agents/${e3.id}/fresh-start`, {})).status, 200); assert.equal((await hq.api(`agents/${e3.id}/stop`, {})).status, 200)
+    assert.equal((await hq.api(`agents/${tpm.id}/fresh-start`, { then: 'continue' })).status, 200)
+    assert.equal((await hq.mcp(tpm.id, 'write_handoff_note', { text: '## What the user wants\n- B476-TPM' })).isError, false)
+    await waitFor('the new TPM', async () => (await repoRow(repo.id)).tpm_agent_id !== tpm.id)
+    await waitFor('the TPM\'s mark cleared', () => marks(tpm.id).length === 2)
+    assert.deepEqual([marks(e2.id), marks(e3.id)], [[], []])
+  } finally { page.close() }
+  await stopAll(repo.id) // its engineers leave the slots to the tests after it (20 at most)
+})
+
 // Bug 196: HQ's note from the first clear stayed as if the TPM had written it, so the second clear archived it again and the third
 // TPM was told the TPM before it waits on a dialog.
 test("Bug 196: a second clear with no note from the TPM gets HQ's new note, not the first clear's", () => quickNotes(async () => {
@@ -195,8 +324,10 @@ test('a TPM fresh start briefs the new TPM with the note', async () => {
 // engineer's handoff note", though the second had worked since. A note is handed on once: the next engineer gets one only from the session
 // it takes over from (it wrote it, or HQ wrote it as it ended); the TPM keeps an older note (the project's memory, Bug 52), labelled as such.
 test('Bug 442: a handoff note is handed on once: Resume after a plain Stop gets none; a note the next session writes is handed on', async () => {
-  const { f } = await setup('b442fresh')
+  const { f, tpm } = await setup('b442fresh')
   const t = await ticket(f, 'Once'); const e1 = await building(t, 'Plan: write once.txt (B442-PLAN).')
+  // Bug 457: what the TPM is told about each engineer that takes over: why the one before it ended
+  const told = async (id: string) => (await hq.state()).messages.find((m: any) => m.to_id === tpm.id && m.body.startsWith(`HQ: engineer ${id} started on ${t.key}`))?.body
   const ended = (id: string) => waitFor('it ended', async () => (await agent(id)).status === 'exited')
   const next = (not: string[]) => waitFor('the next engineer', async () => {
     const a = await live(t); return a && !not.includes(a.id) && (await tk(t)).assignee_agent_id === a.id && a })
@@ -204,6 +335,7 @@ test('Bug 442: a handoff note is handed on once: Resume after a plain Stop gets 
   assert.equal((await hq.api(`agents/${e1.id}/fresh-start`, {})).status, 200)
   assert.equal((await hq.mcp(e1.id, 'write_handoff_note', { text: '## Where I stopped\n- B442-FIRST-NOTE' })).isError, false)
   const e2 = await next([e1.id]); assert.match(await prompt(e2.id), /B442-FIRST-NOTE/) // the session it was written for gets it
+  assert.match(await told(e2.id), / to take over after a fresh start \(the last engineer left a handoff note\) \(branch /)
   // the user stops it in its Agent tab: no note; Resume
   assert.equal((await hq.api(`agents/${e2.id}/stop`, {})).status, 200); await ended(e2.id)
   const e3 = await resume(), p3 = await prompt(e3)
@@ -213,6 +345,7 @@ test('Bug 442: a handoff note is handed on once: Resume after a plain Stop gets 
   assert.match(p3, /B442-PLAN/) // the approved plan is still handed on
   const started = (await hq.api(`events?agent=${e3}`)).json.filter((e: any) => e.kind === 'ticket.resumed')
   assert.deepEqual(started.map((e: any) => JSON.parse(e.payload).note), [false]) // and the TPM isn't told it left a note
+  assert.match(await told(e3), / to take over after the user stopped the last engineer \(branch /) // Bug 457: not "after a fresh start"
   // stopped twice: still none
   assert.equal((await hq.api(`agents/${e3}/stop`, {})).status, 200); await ended(e3)
   const e4 = await resume(); assert.doesNotMatch(await prompt(e4), /B442-FIRST-NOTE/); assert.match(await prompt(e4), /\(none: the last engineer's/)
@@ -220,6 +353,7 @@ test('Bug 442: a handoff note is handed on once: Resume after a plain Stop gets 
   assert.equal((await hq.mcp(e4, 'write_handoff_note', { text: '## Where I stopped\n- B442-FOURTH-NOTE' })).isError, false)
   assert.equal((await hq.api(`agents/${e4}/stop`, {})).status, 200); await ended(e4)
   const e5 = await resume(); assert.match(await prompt(e5), /B442-FOURTH-NOTE/); assert.doesNotMatch(await prompt(e5), /\(none: the last/)
+  assert.match(await told(e5), / to take over after the user stopped the last engineer \(the last engineer left a handoff note\) \(branch /)
   // and a fresh start of that one hands its own note on, never the older one
   assert.equal((await hq.api(`agents/${e5}/fresh-start`, {})).status, 200)
   assert.equal((await hq.mcp(e5, 'write_handoff_note', { text: '## Where I stopped\n- B442-FIFTH-NOTE' })).isError, false)
@@ -242,6 +376,46 @@ test('Bug 442: a TPM started after a plain Stop gets the older TPM note labelled
   assert.match(p3, new RegExp(`The handoff note an earlier TPM session left on \\d{4}-\\d\\d-\\d\\d \\d\\d:\\d\\d UTC\\. The last session \\(${t2}\\) ended without writing one, `
     + 'so what this says is in flight or next may be out of date[^\\n]*\\n## What the user wants\\n- B442-TPM-NOTE'))
   assert.doesNotMatch(p3, /The previous TPM's handoff note/)
+  assert.match(p3, /HQ's ticket list above and the last messages are newer/); assert.doesNotMatch(p3, /board was cleared/) // no Clear: Bug 477's words stay out
+  assert.doesNotMatch(p3, /just cleared the board/) // and Bug 480's
+})
+
+// Bug 468: a Clear deletes the TPM's rows, so the next TPM had no last session to compare the note with and got an older one as "the previous TPM's"
+test('Bug 468: after a plain Stop and a Clear, the next TPM still gets the older TPM note labelled as an earlier session\'s', async () => {
+  const { repo, tpm } = await setup('b468clr')
+  const tpmBack = (old: string) => waitFor('the TPM back', async () => {
+    const id = (await repoRow(repo.id)).tpm_agent_id; return id && id !== old && (await agent(id))?.status === 'working' ? id as string : null })
+  assert.equal((await hq.api(`agents/${tpm.id}/fresh-start`, { then: 'continue' })).status, 200)
+  assert.equal((await hq.mcp(tpm.id, 'write_handoff_note', { text: '## What the user wants\n- B468-TPM-NOTE' })).isError, false)
+  const t2 = await tpmBack(tpm.id)
+  assert.equal((await hq.api(`agents/${t2}/stop`, {})).status, 200)
+  await waitFor('it ended', async () => (await agent(t2)).status === 'exited')
+  const c = await hq.api(`repos/${repo.id}/clear`, {}); assert.equal(c.status, 200, JSON.stringify(c.json)); assert.equal(c.json.done, true)
+  const later = /The handoff note an earlier TPM session left on \d{4}-\d\d-\d\d \d\d:\d\d UTC\. The last session ended without writing one, so what this says is in flight/
+  const r = await hq.api(`repos/${repo.id}/message`, { body: 'What next? (B468-ASK)' }); assert.equal(r.status, 200, JSON.stringify(r.json))
+  const p3 = await prompt(r.json.agent.id)
+  assert.match(p3, new RegExp(`${later.source}[^\\n]*\\n## What the user wants\\n- B468-TPM-NOTE`)); assert.doesNotMatch(p3, /The previous TPM's handoff note/)
+  // Bug 477: a cleared board has no ticket list or messages to point at: the line says the board was cleared after the note
+  const gone = 'the board was cleared after it was written: any tickets it names are gone, their code kept on their branches'
+  assert.ok(p3.includes(`so what this says is in flight or next may be out of date, and ${gone}.\n## What the user wants\n- B468-TPM-NOTE`), p3)
+  assert.doesNotMatch(p3, /ticket list above|last messages are newer/)
+  const justCleared = /\n\nThe user just cleared the board: every ticket that was on it is gone/
+  assert.match(p3, justCleared) // Bug 480: started by the user's message, not HQ's restart, it is still told of the Clear
+  // Once that session writes its own note, the session after it gets that one as the previous TPM's, after another Clear too
+  assert.equal((await hq.mcp(r.json.agent.id, 'write_handoff_note', { text: '## What the user wants\n- B468-OWN-NOTE' })).isError, false)
+  assert.equal((await hq.api(`agents/${r.json.agent.id}/stop`, {})).status, 200)
+  await waitFor('it ended', async () => (await agent(r.json.agent.id)).status === 'exited')
+  assert.equal((await hq.api(`repos/${repo.id}/clear`, {})).json.done, true)
+  const t4 = (await hq.api(`repos/${repo.id}/restart-tpm`, {})).json.id, p4 = await prompt(t4)
+  assert.ok(p4.includes(`The previous TPM's handoff note (${gone}):\n## What the user wants\n- B468-OWN-NOTE`), p4) // Bug 477
+  assert.doesNotMatch(p4, later); assert.doesNotMatch(p4, /ticket list above/)
+  assert.match(p4, justCleared) // Bug 480: "Start TPM again" after a Clear too
+  // what it must not catch: a session after one that ran since the Clear (a plain Stop, then a message) isn't told the board was just cleared
+  assert.equal((await hq.api(`agents/${t4}/stop`, {})).status, 200)
+  await waitFor('it ended', async () => (await agent(t4)).status === 'exited')
+  const r5 = await hq.api(`repos/${repo.id}/message`, { body: 'And now? (B480-ASK)' }); assert.equal(r5.status, 200, JSON.stringify(r5.json))
+  const p5 = await prompt(r5.json.agent.id)
+  assert.match(p5, /B480-ASK/); assert.doesNotMatch(p5, /just cleared the board|board was cleared/)
 })
 
 test('switching away parks the repo; coming back resumes it', async () => {
@@ -259,6 +433,8 @@ test('switching away parks the repo; coming back resumes it', async () => {
   const back = await hq.api(`repos/${repo.id}/resume`, {}); assert.equal(back.json.resumed.length, 2, JSON.stringify(back.json))
   const e2 = await waitFor('the engineer back', () => live(t)); assert.match(await prompt(e2.id), /ENG-PARK/)
   const rr = await repoRow(repo.id); assert.equal(rr.tpm_parked_at, null); assert.notEqual(rr.tpm_agent_id, tpm.id); assert.match(await prompt(rr.tpm_agent_id), /TPM-PARK/)
+  const told = (await hq.state()).messages.find((m: any) => m.to_id === rr.tpm_agent_id && m.body.startsWith(`HQ: engineer ${e2.id} started on ${t.key}`))
+  assert.match(told?.body, / to take over after its work was parked \(the last engineer left a handoff note\) \(branch /) // Bug 457
 })
 
 test('Bug 339: switching away while a fresh start is writing its note parks that agent too: no new session starts in the project left', async () => {

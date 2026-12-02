@@ -365,6 +365,81 @@ test('Bug 435: an old line that carries only part of its batch delivers nothing;
   assert.deepEqual(await hq.modNext(tpm.id), {}); await typed(tpm, 2)
 })
 
+// ---- Bug 449: a batch HQ gave up on, whose line a person later sends after all ----
+const failNotice = async (a: any) => (await hq.state()).attention.find((x: any) => x.kind === 'delivery_failed' && x.agent_id === a.id)
+/** The mod takes the agent's next batch and can't submit it. */
+async function submitFails(a: any, words: RegExp): Promise<string> {
+  const b = (await hq.modNext(a.id)).batch; assert.ok(b, 'a batch'); assert.match(b.text, words)
+  await hq.modEvent(a.id, { kind: 'batch_received', id: b.id }); await hq.modEvent(a.id, { kind: 'batch_submit_failed', id: b.id, error: 'boom' }); return b.id
+}
+
+test('Bug 449: a typed line HQ gave up on that a person sends after all is delivered, and its "not delivered" notice ends', async () => {
+  const { tpm } = await setup('b449-typed')
+  await takeLaunch(tpm.id); await draw(tpm, INTERRUPTED, 'Interrupted'); await interrupt(tpm)
+  await say(tpm.id, 'Late but read.'); assert.deepEqual(await hq.modNext(tpm.id), {})
+  for (let n = 1; n <= 3; n++) { ageBatch(await typed(tpm, n)); assert.deepEqual(await hq.modNext(tpm.id), {}) } // typed three times, no prompt ever starts
+  const att = await waitFor('the notice', () => failNotice(tpm)); assert.equal((await msgNow('Late but read.')).delivery_method, 'failed')
+  await hq.hook(tpm.id, { hook_event_name: 'UserPromptSubmit', prompt: 'Late but read.' }) // the person presses Enter on the line in the box
+  const m = await msgNow('Late but read.'); assert.ok(m.ack_at); assert.equal(m.delivery_method, 'tmux', 'delivered, not failed')
+  assert.equal(await failNotice(tpm), undefined, 'the notice ended')
+  assert.deepEqual((await payloads(tpm.id, 'batch.failed_read')).map((p: any) => p.notice), [att.id])
+})
+
+test('Bug 449: an earlier try\'s labelled line, sent after HQ gave up on the last one, delivers the message too', async () => {
+  const { tpm } = await setup('b449-label')
+  await takeLaunch(tpm.id); await draw(tpm, INTERRUPTED, 'Interrupted'); await interrupt(tpm)
+  await say(tpm.id, '/sort the list'); assert.deepEqual(await hq.modNext(tpm.id), {}) // starts with "/": typed labelled, with its batch's id
+  const ids: string[] = []
+  for (let n = 1; n <= 3; n++) { ids.push(await typed(tpm, n)); ageBatch(ids[n - 1]); assert.deepEqual(await hq.modNext(tpm.id), {}) }
+  await waitFor('the notice', () => failNotice(tpm)); const m = await msgNow('/sort the list'); assert.equal(m.batch_id, ids[2])
+  await hq.hook(tpm.id, { hook_event_name: 'UserPromptSubmit', prompt: `HQ message batch ${ids[0]}: [fyi] from the user [msg ${m.id}]: /sort the list` })
+  const now = await msgNow('/sort the list'); assert.ok(now.ack_at); assert.equal(now.delivery_method, 'tmux'); assert.equal(now.batch_id, ids[0])
+  assert.equal(await failNotice(tpm), undefined)
+})
+
+test('Bug 449: only what the old line carries stops being failed; the notice stays while another batch it stands for is still undelivered', async () => {
+  const { tpm } = await setup('b449-two')
+  await takeLaunch(tpm.id)
+  await say(tpm.id, 'First stubborn note.')
+  for (let i = 0; i < 3; i++) await submitFails(tpm, /First stubborn note/)
+  const a1 = await failNotice(tpm); assert.match(a1.detail, /3 times/)
+  await say(tpm.id, 'Second stubborn note.') // its mod never says it got it: the 3rd failure in 10 minutes, so given up at once
+  const b2 = (await hq.modNext(tpm.id)).batch; assert.match(b2.text, /Second stubborn note/); ageBatch(b2.id); assert.deepEqual(await hq.modNext(tpm.id), {})
+  const a2 = await failNotice(tpm); assert.notEqual(a2.id, a1.id, 'other words took its place'); assert.match(a2.detail, /the mod never got it/)
+  await hq.hook(tpm.id, { hook_event_name: 'UserPromptSubmit', prompt: 'Second stubborn note.' }) // the second one reaches the agent after all
+  assert.equal((await msgNow('Second stubborn note.')).delivery_method, 'mod')
+  assert.equal((await msgNow('First stubborn note.')).delivery_method, 'failed', 'not read: still failed')
+  assert.equal((await failNotice(tpm))?.id, a2.id, 'the notice stays: it stands for the first one too')
+  await hq.hook(tpm.id, { hook_event_name: 'Stop', last_assistant_message: 'Noted.' })
+  await hq.hook(tpm.id, { hook_event_name: 'UserPromptSubmit', prompt: 'First stubborn note, then more.' }) // not the whole line: delivers nothing
+  assert.equal((await msgNow('First stubborn note.')).delivery_method, 'failed'); assert.equal((await failNotice(tpm))?.id, a2.id)
+  await hq.hook(tpm.id, { hook_event_name: 'Stop', last_assistant_message: 'Hm.' })
+  await hq.hook(tpm.id, { hook_event_name: 'UserPromptSubmit', prompt: 'First stubborn note.' })
+  assert.equal((await msgNow('First stubborn note.')).delivery_method, 'mod'); assert.equal(await failNotice(tpm), undefined, 'both read: the notice ended')
+})
+
+test('Bug 449: a launch prompt HQ gave up on that starts after all ends its notice', async () => {
+  const { tpm } = await setup('b449-launch')
+  let launch = ''
+  for (let i = 0; i < 3; i++) launch = await submitFails(tpm, /./) // the launch prompt keeps its id
+  assert.match((await failNotice(tpm)).detail, /its launch prompt 3 times/)
+  const db = hq.db(), { text } = db.prepare('SELECT text FROM batches WHERE id = ?').get(launch) as { text: string }; db.close()
+  await hq.hook(tpm.id, { hook_event_name: 'UserPromptSubmit', prompt: text })
+  assert.equal(await failNotice(tpm), undefined)
+})
+
+test('Bug 449: a notice the user closed stands for nothing later; the next one ends with the batch it was raised for', async () => {
+  const { tpm } = await setup('b449-closed')
+  await takeLaunch(tpm.id)
+  await say(tpm.id, 'Never read note.')
+  for (let i = 0; i < 3; i++) await submitFails(tpm, /Never read note/)
+  await hq.api(`attention/${(await failNotice(tpm)).id}/resolve`, {}) // ✓ Done: hide it
+  await say(tpm.id, 'Read later note.'); await submitFails(tpm, /Read later note/)
+  assert.ok(await failNotice(tpm), 'a new notice')
+  await hq.hook(tpm.id, { hook_event_name: 'UserPromptSubmit', prompt: 'Read later note.' })
+  assert.equal(await failNotice(tpm), undefined); assert.equal((await msgNow('Never read note.')).delivery_method, 'failed')
+})
+
 test('Bug 146: a message that starts with / or ! goes to the mod labelled, not as the user\'s own prompt; a plain one still does', async () => {
   const { tpm } = await setup('slash-mod')
   await takeLaunch(tpm.id)

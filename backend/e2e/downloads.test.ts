@@ -148,3 +148,43 @@ test('Bug 425: a refusal notice of an engineer that has ended goes when the user
   const want = process.platform === 'darwin' ? [two.id] : []
   await waitFor('the notices settled', async () => (await notices()).map((a: any) => a.agent_id).join() === want.join())
 })
+
+test('Bug 463: git reaching the project\'s own remote raises no notice (the engineer hears why); other refusals do; a handed-in ticket\'s notice goes', async () => {
+  const dir = hq.repo('b463git'), host = 'gitlab.b463.example'
+  sh(dir, 'remote', 'add', 'origin', `git@${host}:team/b463git.git`) // not GitHub: HQ keeps it local, and its config names the host
+  const repo = (await hq.api('repos', { path: dir })).json
+  const f = (await hq.api('features', { repoId: repo.id, title: 'b463git', request: 'Build it' })).json
+  await waitFor('the TPM', async () => (await hq.state()).agents.find((a: any) => a.id === f.tpm_agent_id && a.status === 'working'))
+  const t = (await hq.api('tickets', { featureId: f.id, title: 'Fetch', size: 'S', spec: 'Fetch.' })).json
+  await hq.api(`tickets/${t.id}/launch`, {})
+  const e = await waitFor('the engineer', async () => (await hq.state()).agents.find((a: any) => a.role === 'engineer' && a.ticket_id === t.id && a.status === 'working'))
+  const notices = async () => (await hq.state()).attention.filter((a: any) => a.kind === 'download_refused' && !a.resolved_at && a.agent_id === e.id)
+  const note = (r: any): string => r?.hookSpecificOutput?.additionalContext ?? ''
+
+  // The bug's command, failed (refused in `error`) and passed (in stderr): no notice; the engineer hears it's on purpose, nothing to fix
+  let r = await bash(e.id, 'git fetch origin main; git merge --no-edit origin/main', { error: `Exit code 128\nfatal: unable to access\n\n${block(host)}` })
+  assert.ok(note(r).startsWith(`HQ: git can't reach ${host} from your sandbox; that's on purpose, and nothing for you to fix. `), note(r))
+  assert.match(note(r), /HQ works with this project locally: main here is where it merges/)
+  r = await bash(e.id, 'git -C . pull --rebase', { stdout: 'Already up to date.', stderr: block(host) }); assert.match(note(r), /nothing for you to fix/)
+  r = await bash(e.id, 'npm test', { stdout: 'ok 1' }); assert.equal(note(r), '', 'an ordinary command hears nothing')
+  assert.deepEqual(await notices(), [])
+
+  // What must not be caught: the same host reached by something other than git, and another host beside the git fetch
+  r = await bash(e.id, `curl -sL https://${host}/team/b463git/-/archive/main.zip`, { error: `Exit code 56\n\n${block(host)}` })
+  assert.equal(note(r), '')
+  await waitFor('the curl notice', async () => (await notices()).find((a: any) => a.detail.includes(`download from ${host}:`)))
+  r = await bash(e.id, 'git fetch origin && npm install', { error: `Exit code 1\n\n${block(host, 'b463.example')}` })
+  assert.match(note(r), /nothing for you to fix/)
+  const [n] = await waitFor('the newer words', async () => { const x = await notices(); return x[0]?.detail.includes('download from b463.example:') ? x : undefined })
+  assert.ok(!n.detail.includes(host), 'the git host is left out of the words'); assert.equal(n.ticket_id, t.id)
+
+  // The engineer hands the ticket in: the notice goes, and a refusal after that raises none
+  const wt = path.join(dir, '.claude', 'worktrees', t.key)
+  fs.writeFileSync(path.join(wt, 'b463.txt'), 'x\n'); sh(wt, 'add', '.'); sh(wt, 'commit', '-qm', 'b463')
+  assert.equal((await hq.mcp(e.id, 'update_handoff', { kind: 'before_pr', text: 'done' })).isError, false)
+  const pr = await hq.mcp(e.id, 'open_pr', { title: 'Fetch', body: 'Fetch.\n\n## Deviations from approved plan\nNone' }); assert.equal(pr.isError, false, pr.text)
+  assert.equal((await hq.state()).tickets.find((x: any) => x.id === t.id).status, 'pr_ready')
+  await waitFor('the notice gone', async () => (await notices()).length === 0)
+  await bash(e.id, 'npm install', { error: `Exit code 1\n\n${block('b463.example')}` })
+  assert.deepEqual(await notices(), [])
+})

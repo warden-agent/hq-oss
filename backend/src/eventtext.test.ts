@@ -196,6 +196,8 @@ test('Bug 201: what the stop of a frozen run and the other newly worded kinds sa
   assert.equal(eventLine('message.held', { id: 'm', why: 'draft' }), 'HQ held a message back: there was half-typed text in its prompt box')
   assert.equal(eventLine('message.held', { id: 'm', why: 'screen' }), "HQ held a message back: its terminal didn't show its waiting prompt") // Bug 296
   assert.equal(eventLine('message.held', { id: 'm', why: 'something new' }), 'HQ held a message back')
+  assert.equal(eventLine('fresh_start.cancelled', { role: 'engineer', noted: false }), 'Fresh start called off: you stopped it before it left a note') // Bug 473
+  assert.equal(eventLine('fresh_start.cancelled', { role: 'tpm', noted: true }), 'Fresh start called off: you stopped it after its note was in (the next session gets it)')
   assert.equal(eventLine('message.cut_short', { id: 'm', reason: 'fresh_start' }), 'HQ restarted while it was typing a message into its terminal: it types it again')
   assert.equal(eventLine('message.typed', { id: 'm', reason: 'fresh_start', again: true }), 'HQ typed a message into its terminal after its restart')
   assert.equal(eventLine('message.typed', { id: 'm', reason: 'urgent' }), 'HQ typed a message into its terminal')

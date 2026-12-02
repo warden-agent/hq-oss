@@ -9,8 +9,8 @@ import { execFileSync } from 'node:child_process'
 process.env.HQ_HOME = fs.mkdtempSync(path.join(os.tmpdir(), 'hq-conflicts-'))
 const { migrate, run } = await import('./db.ts')
 migrate()
-const { allOutside, backBy, backWords, changeText, fixButton, fixConflictsText, fixingFor, fixTestsText, fixWords, forTests, keepTestsFailed, mergeBase, notedSince, stalledKind, testsFailed,
-  whoMergedFirst } = await import('./conflicts.ts')
+const { allOutside, backBy, backWords, changeText, fixButton, fixConflictsText, fixingFor, fixTestsText, fixWords, forTests, keepTestsFailed, mergeBase, notedSince, onlyOnBranch,
+  stalledKind, testsFailed, whoMergedFirst } = await import('./conflicts.ts')
 const { getRepo, getTicket, localOnly, syncBlocks, usesGithub } = await import('./records.ts')
 
 const sh = (cwd: string, ...args: string[]): string =>
@@ -145,7 +145,7 @@ test('Bug 84: what the tests printed is kept for an engineer that takes over, an
   keepTestsFailed(t, failed); assert.deepEqual(testsFailed(t, 'other'), failed)
   keepTestsFailed(t, { ...failed, output: 'second', hung: false }); assert.equal(testsFailed(t, null).output, 'second') // the latest failure, not the first
   assert.deepEqual(fixWords(null, 'main'), { to: 'merge main in and fix its conflicts', ing: 'fixing its conflicts with main' })
-  assert.equal(fixWords('tests', 'origin/main').ing, 'fixing its tests on origin/main')
+  assert.equal(fixWords('tests', 'origin/main').ing, 'fixing its tests on its branch') // Bug 469: not "on main": main never has it
 })
 
 // Bug 426: a test command that exits 0 though a test failed: the engineer is told not to go by its exit code (it would see `npm test` "pass"), the TPM
@@ -196,7 +196,9 @@ test('a ticket with acceptance criteria: going back says what to do about the te
 })
 
 test('a ticket sent back for what HQ saw when it opened the app: its own words, notice and button, and HQ\'s report as it wrote it', () => {
-  assert.deepEqual(fixWords('look', 'main'), { to: 'fix what went wrong when HQ opened the app with it on main', ing: 'fixing what went wrong when HQ opened the app with it on main' })
+  assert.deepEqual(fixWords('look', 'main'), { to: 'fix what went wrong when HQ opened the app with it merged with main',
+    ing: 'fixing what went wrong when HQ opened the app with it merged with main' }) // Bug 469: HQ's test merge, not "on main"
+  assert.equal(fixWords('look', 'origin/trunk').ing, 'fixing what went wrong when HQ opened the app with it merged with trunk')
   assert.equal(forTests('look'), true); assert.equal(stalledKind('look'), 'look_stalled')
   assert.deepEqual([null, 'tests', 'tests_hung', 'look', 'changes'].map((f) => fixButton(f as never)), ['Fix conflicts', 'Fix tests', 'Fix tests', 'Fix the app', 'Build the change'])
   const t = getTicket('shop')!, report = "HQ started the app the way its preview does (npm run dev) and opened its pages in a headless browser.\n- /: error in the console: boom"
@@ -229,11 +231,13 @@ test('Bug 373: tests that passed with named ones unseen are a reason of their ow
   const unseen = { ...failed, unproven: true, missing: 8, output: "The tests that didn't run:\n- A1: …" }
   assert.deepEqual([failed, { ...failed, hung: true }, unseen, { ...failed, look: true }, { ...failed, look: true, tester: true }, { ...failed, review: true }].map(fixingFor),
     ['tests', 'tests_hung', 'tests_unseen', 'look', 'look', 'review'])
-  assert.deepEqual(fixWords('tests_unseen', 'origin/main'), { to: 'get the tests named for its criteria seen running on origin/main (no test failed)',
-    ing: 'getting the tests named for its criteria seen running on origin/main (no test failed)' })
+  assert.deepEqual(fixWords('tests_unseen', 'origin/main'), { to: 'get the tests named for its criteria seen running on its branch (no test failed)',
+    ing: 'getting the tests named for its criteria seen running on its branch (no test failed)' }) // Bug 469
   assert.doesNotMatch(fixWords('tests_unseen', 'main').to, /fix its tests/) // the words the TPM read as "its tests didn't pass"
   assert.equal(forTests('tests_unseen'), true); assert.equal(stalledKind('tests_unseen'), 'fix_stalled'); assert.equal(fixButton('tests_unseen'), 'Fix tests')
-  assert.equal(fixWords('tests', 'main').to, 'fix its tests on main') // a failed test keeps its words
+  assert.equal(fixWords('tests', 'main').to, 'fix its tests on its branch') // a failed test keeps its words (Bug 469: where the fix is, not "on main")
+  // Bug 469: none of HQ's check's send-backs says "on main" (it reads as if the work were in main); conflicts do merge main in
+  for (const k of ['tests', 'tests_hung', 'tests_unseen', 'look', 'review', 'changes'] as const) assert.doesNotMatch(Object.values(fixWords(k, 'main')).join(' '), /\bon main\b/, k)
   // why it went back, as one clause after "because", and who sent it
   assert.equal(backWords(unseen, 'origin/main'), "its tests passed with it merged into origin/main and none failed, but 8 tests named for its criteria weren't seen running")
   assert.equal(backWords({ ...unseen, missing: undefined }, 'main'), "its tests passed with it merged into main and none failed, but some tests named for its criteria weren't seen running")
@@ -243,6 +247,9 @@ test('Bug 373: tests that passed with named ones unseen are a reason of their ow
   assert.equal(backWords({ ...failed, look: true, tester: true }, 'main'), "HQ's UI tester found problems when it used the app in a browser with it merged into main")
   assert.equal(backWords({ ...failed, review: true }, 'main'), 'a fresh reader of its changes found problems')
   assert.equal(backBy({ ...failed, asked: true }), 'The user had HQ test it and sent it back.'); assert.match(backBy(failed), /^HQ tested it before merging, and sent it back/)
+  // Bug 448: where the work is: on the ticket's branch, main unchanged (a Haiku TPM told the user the bad commit was on main); a GitHub repo's base is origin/main
+  assert.equal(onlyOnBranch({ branch: 'hq/shop/T-01-x' }, 'main'), 'Nothing of it is in main: main is unchanged, and the work to fix is on its branch hq/shop/T-01-x.')
+  assert.equal(onlyOnBranch({ branch: 'hq/shop/T-01-x' }, 'origin/trunk'), 'Nothing of it is in trunk: trunk is unchanged, and the work to fix is on its branch hq/shop/T-01-x.')
   // kept with the ticket for whoever takes over, the count too; with nothing kept, the ticket's own reason still says "passed, unseen" and names no failed line
   const t = getTicket('shop')!
   keepTestsFailed(t, unseen); assert.deepEqual(testsFailed(t, null), { ...unseen, hung: false })

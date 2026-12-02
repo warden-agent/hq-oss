@@ -6,7 +6,7 @@ import { AgentTerminal } from './Terminal'
 import { Graph, type Focus } from './Graph'
 import { AttentionList, CheckLine, CheckResults, FreshBtn, MergeAct, ResumeRoleAct, ReviewPanel } from './Nodes'
 import { BoardCtx, buildBoard, clearConfirm, ctxLimit, ctxShare, forRepo, freshBlocker, freshConfirm, kTok, liveEngineer, localOnly, mergeActs, OPEN_PREVIEW, stopOthers, ticketLabel, ticketTone,
-  noteTakers, parkWords, removeConfirm, openAuto, openSummary, boardKeeper, turnOn, useBoard, type Board, type Pop, type PopKind } from './board'
+  freshGap, noteTakers, parkWords, removeConfirm, openAuto, openSummary, boardKeeper, turnOn, useBoard, type Board, type Pop, type PopKind } from './board'
 import { ActBtn, DownloadsDialog, Elapsed, ErrorBar, LiveDot, Md, Menu, NewProjectDialog, Pill, StopDialog } from './ui'
 import { useEscape } from './layers.ts'
 import { mergeTestOf, mergeTestWords, runWords } from './testruns.ts'
@@ -458,12 +458,12 @@ function TicketInfo({ t, state }: { t: any | null; state: State }) {
   const f = state.features.find((x) => x.id === t.feature_id), deps = jsonList(t.deps), files = jsonList(t.expected_files), ask = ticketQuestion(state, t)
   const repo = state.repos.find((r) => r.id === f?.repo_id), park = parkWords(t, repo), clearing = !!repo?.clearing_at
   // HQ refuses Try again during a Clear (Bug 335) and with auto mode off (Bug 364), so the tab doesn't offer it then, as the box doesn't
-  const retry = !!repo && autoRetries(repo)
+  const retry = !!repo && autoRetries(repo), gap = freshGap(t, state) // Bug 476: as its box's pill says
   // break-words: a long run with no spaces (a path in a stack trace) wraps instead of making the tab scroll sideways (Bug 144)
   return <div className="h-full overflow-y-auto break-words pr-1 text-xs">
     <div className="flex items-center gap-2"><span className="font-semibold">{t.key}</span><span className="text-zinc-500">{t.size}</span>
-      <Pill s={ticketTone(t, liveEngineer(t, state))} label={ticketLabel(t, state.reviews.some((r) => r.ticket_id === t.id && r.status === 'open' && hqAnswersPlan(state, r)),
-        clearingPlan(state, { ticket_id: t.id }), !!repo && nextMover(repo, t) === 'user' && fixBack(t, checkOf(t)), liveEngineer(t, state))} /></div>
+      <Pill s={ticketTone(t, liveEngineer(t, state), gap)} label={ticketLabel(t, state.reviews.some((r) => r.ticket_id === t.id && r.status === 'open' && hqAnswersPlan(state, r)),
+        clearingPlan(state, { ticket_id: t.id }), !!repo && nextMover(repo, t) === 'user' && fixBack(t, checkOf(t)), liveEngineer(t, state), gap)} /></div>
     <div className="mt-1 text-sm text-zinc-200">{t.title}</div>
     {/* Bug 349: why auto mode parked it and what comes next, as its box says; Try again here too while auto mode can take it (Bug 364), as on its box */}
     {park && <div className="mt-2 rounded-md border border-rose-900 p-2">

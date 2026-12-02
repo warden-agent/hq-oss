@@ -173,6 +173,25 @@ test('Bug 411: a helper that can\'t, one the user stops, and the user\'s own com
   assert.equal((await check(t)).status, 200); assert.equal((await ended(t, last)).state, 'pass'); assert.equal((await helpers()).length, 3)
 })
 
+// Bug 474: a helper asked for while a command of the user's is saved (the Auto box's field cleared, "Work it out now") was told HQ runs that command and
+// leaves nothing out, and its job kept '' as the gap it looked at, so after a Stop the box went on saying Claude would work the steps out (and with the
+// command cleared, the next test started another helper)
+test('Bug 474: a helper asked for while the user\'s own command is saved is told the gap HQ has without it, and a Stop counts that gap as looked at', async () => {
+  const p = await project('b474own', { ...WEB, ...API }), asks = async () => (await hq.api(`repos/${p.repo.id}/auto-check`, {})).json.asks
+  assert.equal((await hq.api(`repos/${p.repo.id}/test-cmd`, { cmd: 'cd frontend && npm test' })).status, 200)
+  assert.equal(await asks(), true)
+  assert.equal((await hq.api(`repos/${p.repo.id}/test-steps`, {})).status, 200)
+  const h = await helper(p)
+  assert.match(await nextBatch(h.id), /\nWhat HQ runs now: `\(cd "frontend" && npm test\)`\nTest files that leaves out: backend\/ \(1 Python test file\), e\.g\. /)
+  assert.equal((await hq.api(`repos/${p.repo.id}/test-steps`, { action: 'dismiss' })).status, 200)
+  const s = await over(p); assert.deepEqual([s.state, s.note], ['failed', 'You stopped Claude before it finished.']); await gone(p)
+  assert.equal(await asks(), false)
+  // the command cleared: HQ's own way runs from now on, and a test of it starts no second helper by itself
+  assert.equal((await hq.api(`repos/${p.repo.id}/test-cmd`, { cmd: '' })).status, 200); assert.equal(await asks(), false)
+  const { t } = await finished(p, 'Downloads', DOWNLOADS, NAMED)
+  assert.equal((await check(t)).status, 200); await ended(t); assert.equal((await helpers()).length, 1)
+})
+
 test('Bug 411: a restart while HQ checks a save ends that helper and says so; a ticket that adds the first tests of a folder gets its steps, and they leave other tickets alone', async () => {
   const p = await project('later', { ...WEB, 'backend/print.js': PRINT.replace("console.log('tests/test_app.py::test_answers PASSED'); ", '').replace('2 passed', '1 passed') })
   assert.equal((await hq.api(`repos/${p.repo.id}/auto-check`, {})).json.asks, false) // one folder with tests, which the rules run: nobody to ask

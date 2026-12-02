@@ -10,7 +10,7 @@ import path from 'node:path'
 process.env.HQ_HOME = fs.mkdtempSync(path.join(os.tmpdir(), 'hq-att-'))
 const { migrate, q, run } = await import('./db.ts')
 migrate()
-const { attention, openAttention, resolveKind, resolveEndedAgent, resolveLeftOnEnded, ENDS_WITH_AGENT } = await import('./attention.ts')
+const { attention, moveKind, openAttention, resolveKind, resolveEndedAgent, resolveLeftOnEnded, ENDS_WITH_AGENT } = await import('./attention.ts')
 
 const open = (kind: string) => openAttention().filter((a) => a.kind === kind)
 const ids = (kind: string) => open(kind).map((a) => a.id).sort()
@@ -86,4 +86,21 @@ test('Bug 153: one left open on an agent that has ended, or is gone from the lis
   assert.deepEqual(openOf('eng-old'), ['blocked']); assert.deepEqual(openOf('eng-deleted'), ['blocked'])
   attention('repo_sync:r1', 'demo: offline'); resolveLeftOnEnded()
   assert.equal(open('repo_sync:r1').length, 1, 'a notice with no agent is untouched')
+})
+
+test('Bug 445: a new session takes over: the open notices of that kind move to it; resolved ones, other kinds and other agents\' stay', () => {
+  const done = attention('blocked', 'eng-m1: old blocker', { agentId: 'eng-m1', ticketId: 't-m' })!; resolveKind('blocked', 'eng-m1')
+  const now = attention('blocked', 'eng-m1: needs a key (B445)', { agentId: 'eng-m1', ticketId: 't-m' })!
+  attention('engineer_exited', 'eng-m1 ended', { agentId: 'eng-m1' }); attention('blocked', 'eng-m9: its own', { agentId: 'eng-m9' })
+  moveKind('blocked', 'eng-m1', 'eng-m2')
+  assert.deepEqual(openOf('eng-m1'), ['engineer_exited']); assert.deepEqual(openOf('eng-m9'), ['blocked'])
+  assert.deepEqual(openAttention().filter((a) => a.agent_id === 'eng-m2').map((a) => [a.id, a.kind, a.detail, a.ticket_id]), [[now.id, 'blocked', 'eng-m1: needs a key (B445)', 't-m']])
+  assert.equal(q<{ agent_id: string }>('SELECT agent_id FROM needs_attention WHERE id = ?', done.id)[0]!.agent_id, 'eng-m1', 'a resolved one is history: left alone')
+  resolveKind('blocked', 'eng-m2'); assert.ok(resolvedAt(now.id), "the user's answer to the new session closes it")
+})
+
+test('Bug 445: one the new session raised itself is newer and stands; the old session\'s goes', () => {
+  const old = attention('blocked', 'eng-n1: first', { agentId: 'eng-n1' })!, mine = attention('blocked', 'eng-n2: its own', { agentId: 'eng-n2' })!
+  moveKind('blocked', 'eng-n1', 'eng-n2')
+  assert.ok(resolvedAt(old.id)); assert.deepEqual(openAttention().filter((a) => a.agent_id === 'eng-n2').map((a) => a.id), [mine.id])
 })

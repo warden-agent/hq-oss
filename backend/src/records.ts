@@ -1,5 +1,7 @@
 // HQ's records of repos, features and tickets: reads, and ticket updates. A leaf: it imports none of the modules that act on
 // them (repos, slots, mergewatch, tickets), so they can all import it.
+import fs from 'node:fs'
+import path from 'node:path'
 import { openAttention, resolveAttention } from './attention.ts'
 import { type TicketStatus, hasDependents, readyDependents } from './readiness.ts'
 import { one, q, run, now } from './db.ts'
@@ -120,6 +122,20 @@ export function liveTpm(repoId: string): Agent | undefined {
 }
 /** The repo an agent works in: its own, else its feature's (rows from before Bug 52). */
 export const repoOfAgent = (a: Pick<Agent, 'repo_id' | 'feature_id'>): string | null => a.repo_id ?? (a.feature_id ? getFeature(a.feature_id)?.repo_id ?? null : null)
+/** Bug 463: the URLs of the project's own git remotes: the one HQ syncs from, and each in its checkout's git config (an engineer's worktree shares
+ *  them). Read from the file, not by running git: a hook asks, and only when a download was refused. */
+export function remoteUrls(repo: Pick<Repo, 'path' | 'remote'>): string[] {
+  const urls = repo.remote ? [repo.remote] : []
+  try {
+    let dir = path.join(repo.path, '.git')
+    if (fs.statSync(dir).isFile()) { // a checkout that's itself a worktree: its git folder, then the repository's own
+      dir = path.resolve(repo.path, fs.readFileSync(dir, 'utf8').replace(/^gitdir:\s*/, '').trim())
+      const common = path.join(dir, 'commondir'); if (fs.existsSync(common)) dir = path.resolve(dir, fs.readFileSync(common, 'utf8').trim())
+    }
+    for (const m of fs.readFileSync(path.join(dir, 'config'), 'utf8').matchAll(/^\s*(?:push)?url\s*=\s*(.+?)\s*$/gim)) urls.push(m[1]!.replace(/^"(.*)"$/, '$1'))
+  } catch { /* no checkout there any more: the synced remote is all HQ knows */ }
+  return [...new Set(urls)]
+}
 export function ticketForAgent(agent: Agent): Ticket | undefined { return agent.ticket_id ? getTicket(agent.ticket_id) : undefined }
 
 export function setTicket(ticketId: string, fields: Partial<Omit<Ticket, 'id' | 'updated_at'>>): void {
@@ -128,10 +144,15 @@ export function setTicket(ticketId: string, fields: Partial<Omit<Ticket, 'id' | 
   patch('ticket', ticketId, fields)
   if ('status' in fields || 'assignee_agent_id' in fields) sweepNotices() // a started ticket can make a "Ready now" notice moot
 }
+/** Bug 463: a ticket its engineer has handed in. A "Download refused" notice about it goes then: nothing left on it needs the download
+ *  (and Allow stays in + Project → Downloads). */
+export const HANDED_IN: string[] = ['pr_ready', 'pr_open', 'merged'] satisfies TicketStatus[]
 /** Takes down "X merged. Ready now: …" notices once nothing they listed is left to start (all started or cancelled), and
- *  any notice about a ticket or feature that's gone or cancelled. A plain "X merged" with nothing waiting on X stays. */
+ *  any notice about a ticket or feature that's gone or cancelled. A plain "X merged" with nothing waiting on X stays.
+ *  Also a "Download refused" notice whose ticket was handed in (Bug 463). */
 export function sweepNotices(): void {
   for (const a of openAttention()) {
+    if (a.kind === 'download_refused' && a.ticket_id) { if (HANDED_IN.includes(getTicket(a.ticket_id)?.status ?? '')) resolveAttention(a.id); continue }
     if (a.kind !== 'merged' || !a.ticket_id) continue
     const t = getTicket(a.ticket_id), f = t && getFeature(t.feature_id)
     if (!t || !f || f.status === 'cancelled' || t.status === 'cancelled') { resolveAttention(a.id); continue }

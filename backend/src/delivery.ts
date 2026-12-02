@@ -6,7 +6,7 @@ import { DEFAULTS } from './config.ts'
 import { bus, emit, patch, type Patch } from './events.ts'
 import { id, sleep } from './util.ts'
 import { agentDir, getAgent, liveAgents, onDialog, update, type Agent } from './agents.ts'
-import { attention, resolveKind } from './attention.ts'
+import { attention, resolveAttention, resolveKind } from './attention.ts'
 import * as tmux from './tmux.ts'
 import { ownHalfLine, paneHasDraft, paneLooksIdle, paneShowsDialog, plainScreen } from './screen.ts'
 import { wake, wakeAll } from './wake.ts'
@@ -361,11 +361,45 @@ function giveUp(b: Batch, why: string, tries: number): void {
   tx(() => { run('UPDATE batches SET dropped_at = ? WHERE id = ?', now(), b.id); run("UPDATE messages SET delivery_method = 'failed' WHERE batch_id = ?", b.id) })
   for (const m of ms) patch('message', m.id, { delivery_method: 'failed' })
   wake(b.agent_id) // no longer the one in flight: what came after it can go
-  emit({ agentId: b.agent_id, source: 'system', kind: 'batch.given_up', payload: { id: b.id, why, tries, launch: b.method === 'launch' } })
   const how = why === 'submit_failed' ? 'the mod could not submit it' : why === 'not_received' ? 'the mod never got it' : why === 'type_failed' ? "HQ couldn't type it into its terminal"
     : 'it went in but the agent never started on it'
+  const before = failNotices(b.agent_id)
   attention('delivery_failed', `${displayName(b.agent_id)}: HQ couldn't deliver ${b.method === 'launch' ? 'its launch prompt' : 'a message batch'} ${tries} times (${how}), so it stopped trying. `
     + whatNow(b, why), { agentId: b.agent_id })
+  const att = failNotices(b.agent_id)[0] ?? null, took = before.filter((x) => x !== att) // Bug 449: the notice that stands for it (endNotice)
+  emit({ agentId: b.agent_id, source: 'system', kind: 'batch.given_up', payload: { id: b.id, why, tries, launch: b.method === 'launch', att, ...(took.length ? { took } : {}) } })
+}
+/** The agent's open "not delivered" notices (attention() keeps one per agent). */
+const failNotices = (agentId: string): string[] =>
+  q<{ id: string }>("SELECT id FROM needs_attention WHERE kind = 'delivery_failed' AND agent_id = ? AND resolved_at IS NULL", agentId).map((r) => r.id)
+/** Bug 449: the given-up batches a "not delivered" notice stands for: those it was raised or kept for (giveUp's `att`), and those of the notices
+ *  it took the place of (`took`: attention() replaces an open one when the words change, say the count of tries). Not one the user had already
+ *  closed: the next notice stands only for what failed after. */
+function standsFor(agentId: string, attId: string): string[] {
+  const ups = q<{ payload: string }>("SELECT payload FROM events WHERE agent_id = ? AND kind = 'batch.given_up'", agentId)
+    .map((r) => JSON.parse(r.payload) as { id: string; att?: string | null; took?: string[] })
+  const atts = new Set([attId])
+  for (let grew = true; grew;) {
+    grew = false
+    for (const u of ups) if (u.att && atts.has(u.att)) for (const t of u.took ?? []) if (!atts.has(t)) { atts.add(t); grew = true }
+  }
+  return ups.filter((u) => u.att && atts.has(u.att)).map((u) => u.id)
+}
+/** A given-up batch that still hasn't reached its agent: a launch prompt not acked, or a message batch with a message still marked failed. */
+const stillFailed = (batchId: string): boolean => {
+  const b = one<Batch>('SELECT * FROM batches WHERE id = ?', batchId); if (!b) return false
+  return b.method === 'launch' ? !b.acked_at : !!one("SELECT 1 AS x FROM messages WHERE batch_id = ? AND delivery_method = 'failed'", batchId)
+}
+/** Bug 449: a prompt carried (part of) batches HQ had given up on (`cleared`): a person sent the old line after all. The agent's "not delivered"
+ *  notice ends once nothing it stands for is still undelivered; while another batch it stands for still is, it stays. */
+function endNotice(agent: Agent, cleared: string[]): void {
+  if (!cleared.length) return
+  for (const n of failNotices(agent.id)) {
+    const its = standsFor(agent.id, n)
+    if (its.some((x) => cleared.includes(x)) && !its.some(stillFailed)) {
+      resolveAttention(n); emit({ agentId: agent.id, source: 'system', kind: 'batch.failed_read', payload: { notice: n, batches: cleared } })
+    }
+  }
 }
 /** Bug 146: what the user can do that will work. Sent again the normal way a message goes through the same mod, so when the mod is what failed, Urgent:
  *  HQ types that one into the terminal itself. */
@@ -383,24 +417,30 @@ export function ackBatchFromPrompt(agent: Agent, prompt: string): string | null 
     batchId = open.find((b) => head && (start(b) === head || (b.method === 'typed' && prompt.includes(start(b)))))?.id ?? null
   }
   if (!batchId) return null
-  takeBack(agent, batchId, prompt); ackBatch(agent, batchId); return batchId
+  const cleared = takeBack(agent, batchId, prompt); ackBatch(agent, batchId); endNotice(agent, cleared); return batchId
 }
 /** Bug 435: a prompt that carries a batch HQ had already taken back (requeue: its line sat unsent in the box, and no prompt started within NOT_ACKED_MS)
  *  delivered that batch's messages after all: a person pressed Enter on the old line. Those still in the queue go back on it, so they count as read
  *  and aren't handed out again. Only what the prompt really carries: a labelled line names each message (`[msg <id>]`), a raw one is the user's words
  *  as a whole, and an old line somebody cut short or changed delivers nothing. One already handed out again stays with its new batch. Not a cleared
- *  box before the retry instead: the box can also hold a person's own words, and HQ never deletes those. */
-function takeBack(agent: Agent, batchId: string, prompt: string): void {
-  const b = one<Batch>('SELECT * FROM batches WHERE id = ? AND agent_id = ?', batchId, agent.id); if (!b?.dropped_at || b.method === 'launch') return
+ *  box before the retry instead: the box can also hold a person's own words, and HQ never deletes those. Bug 449: the same goes for messages HQ
+ *  gave up on (giveUp: marked failed, still on their batch): the ones the prompt carries are delivered after all. Returns the given-up batches
+ *  it cleared (a launch prompt HQ gave up on clears whole: its head matched), for endNotice. */
+function takeBack(agent: Agent, batchId: string, prompt: string): string[] {
+  const b = one<Batch>('SELECT * FROM batches WHERE id = ? AND agent_id = ?', batchId, agent.id); if (!b?.dropped_at) return []
+  if (b.method === 'launch') return [b.id] // only giveUp drops a launch prompt (requeue hands it out again as it is)
   const handed = one<{ payload: string }>(`SELECT payload FROM events WHERE agent_id = ? AND kind = 'batch.handed' AND json_extract(payload, '$.id') = ?
     ORDER BY id DESC LIMIT 1`, agent.id, b.id) // its messages: requeue unlinked them
   const ids: string[] = handed ? JSON.parse(handed.payload).messages ?? [] : []
   const labelled = b.text.startsWith(`HQ message batch ${b.id}`) || b.method === 'mod'
   const carried = (msgId: string): boolean => labelled ? prompt.includes(`[msg ${msgId}]`) : oneLine(prompt).includes(oneLine(b.text))
-  const back = ids.filter((x) => carried(x) && one('SELECT 1 AS x FROM messages WHERE id = ? AND delivered_at IS NULL', x)); if (!back.length) return
+  const rows = ids.filter(carried).map((x) => one<Message>('SELECT * FROM messages WHERE id = ?', x))
+  const back = rows.filter((m): m is Message => !!m && (m.delivered_at === null || m.delivery_method === 'failed')); if (!back.length) return []
+  const failedIn = [...new Set(back.filter((m) => m.delivery_method === 'failed').map((m) => m.batch_id!))] // given up there (giveUp keeps them on it)
   const t = now(), how = b.method === 'typed' ? 'tmux' : 'mod'
-  tx(() => { for (const x of back) run('UPDATE messages SET batch_id = ?, delivered_at = ?, delivery_method = ? WHERE id = ?', b.id, t, how, x) })
-  emit({ agentId: agent.id, source: 'system', kind: 'batch.old_line', payload: { id: b.id, messages: back } }) // ackBatch acks them and tells the page
+  tx(() => { for (const m of back) run('UPDATE messages SET batch_id = ?, delivered_at = ?, delivery_method = ? WHERE id = ?', b.id, t, how, m.id) })
+  emit({ agentId: agent.id, source: 'system', kind: 'batch.old_line', payload: { id: b.id, messages: back.map((m) => m.id), ...(failedIn.length ? { given_up: failedIn } : {}) } })
+  return failedIn // ackBatch acks them and tells the page (a message moved off another batch too: it is on this one now)
 }
 function ackBatch(agent: Agent, batchId: string): void {
   const t = now(); run('UPDATE batches SET acked_at = ? WHERE id = ? AND agent_id = ?', t, batchId, agent.id)
@@ -458,6 +498,10 @@ export function readInbox(agent: Agent): Message[] {
 function dropMessage(msgId: string, why: 'fresh_start_over' | 'replaced' | 'finished', t: number): void {
   run("UPDATE messages SET delivered_at = ?, delivery_method = 'dropped', dropped_why = ? WHERE id = ?", t, why, msgId)
   patch('message', msgId, { delivered_at: t, delivery_method: 'dropped', dropped_why: why })
+}
+/** Bug 473: a fresh start's request not handed out yet (it waits for the turn to end), whose fresh start the user called off with Stop. */
+export function dropFreshRequest(msgId: string | null): void {
+  if (msgId && one('SELECT 1 AS x FROM messages WHERE id = ? AND delivered_at IS NULL', msgId)) dropMessage(msgId, 'fresh_start_over', now())
 }
 export function messagesForFeature(featureId: string | null, limit = 200): Message[] {
   return featureId ? q<Message>('SELECT * FROM messages WHERE feature_id = ? ORDER BY created_at DESC LIMIT ?', featureId, limit) : q<Message>('SELECT * FROM messages ORDER BY created_at DESC LIMIT ?', limit)

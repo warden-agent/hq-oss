@@ -3,7 +3,7 @@
 // certificate error on a machine with no such checker, an ordinary command.
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { certIn, hookText, hostProblem, normalHost, ownHosts, refusedHosts, REGISTRY_WORDS, stoppedDownloads, stoppedWords } from './downloads.ts'
+import { certIn, gitOwnHosts, hookText, hostProblem, normalHost, ownHosts, refusedHosts, REGISTRY_WORDS, remoteHost, stoppedDownloads, stoppedWords } from './downloads.ts'
 
 // Copied from real runs (2026-11-26): `go mod download` with proxy.golang.org off the list, a curl to rubygems.org, and pip / Go on a Mac
 const GO = 'go: github.com/google/uuid@v1.6.0: Get "https://proxy.golang.org/github.com/google/uuid/@v/v1.6.0.mod": host is not on the allow list'
@@ -89,4 +89,30 @@ test('Bug 425: a host HQ allows is one plain name with a dot; wildcards, IP addr
 test('Bug 425: the project\'s list as HQ uses it: bad JSON, odd values and entries that break the rules are left out', () => {
   assert.deepEqual(ownHosts('["github.com","*.com",3,"10.0.0.1","x.example"]'), ['github.com', 'x.example'])
   assert.deepEqual(ownHosts('nope'), []); assert.deepEqual(ownHosts(null), []); assert.deepEqual(ownHosts('{"a":1}'), [])
+})
+
+test('Bug 463: a git remote\'s host, in every shape git takes; local paths have none', () => {
+  for (const u of ['https://github.com/octo/app.git', 'https://x-access-token:t@GitHub.com/octo/app', 'ssh://git@github.com:22/octo/app.git',
+    'git@github.com:octo/app.git', 'github.com:octo/app', 'git://github.com/octo/app']) assert.equal(remoteHost(u), 'github.com', u)
+  assert.equal(remoteHost('git@gitlab.example.org:team/app.git'), 'gitlab.example.org')
+  for (const u of ['/Users/me/app', '../app', 'file:///tmp/app.git', 'C:\\repo', 'origin', '', 'https://nas/app.git']) assert.equal(remoteHost(u), null, u)
+})
+
+test('Bug 463: a refused host counts as git reaching the project\'s own remote only for a git fetch/pull/push/ls-remote/clone to it', () => {
+  const R = ['https://github.com/octo/app.git', 'git@github.com:octo/app.git'], gh = ['github.com']
+  // What counts: the bug's command, and the usual shapes of a git network step
+  for (const c of ['git fetch origin main; git merge --no-edit origin/main', 'git fetch', 'git pull --rebase origin main', 'git push -u origin HEAD',
+    'cd /w/app && git fetch origin', 'git -C "/w/my app" fetch --all', 'GIT_TERMINAL_PROMPT=0 git ls-remote origin', 'git -c http.lowSpeedTime=5 pull',
+    'git remote update', 'git fetch https://github.com/octo/app.git main', 'git clone git@github.com:Octo/App.git /tmp/x', 'git fetch origin 2>&1 | tail -5',
+    'env GIT_TRACE=1 git push origin b1 || echo failed']) assert.deepEqual(gitOwnHosts(c, gh, R), gh, c)
+  // Only the project's own host is dropped: others stay refused
+  assert.deepEqual(gitOwnHosts('git fetch origin && npm install', ['github.com', 'registry.example.org'], R), gh)
+  // What must not count
+  for (const c of ['curl -sL https://github.com/octo/app/archive/main.zip', 'npm install', 'go mod download', 'git status', 'git merge origin/main',
+    'git log --grep fetch', 'echo git fetch', 'git fetch origin; curl https://github.com/x/y/raw/z', 'git clone https://github.com/someone/lib vendor/lib',
+    'git fetch https://github.com/other/fork.git main', 'git submodule update --init']) assert.deepEqual(gitOwnHosts(c, gh, R), [], c)
+  assert.deepEqual(gitOwnHosts('git fetch origin', gh, []), [], 'a project with no remote has no own host')
+  assert.deepEqual(gitOwnHosts('git fetch origin', gh, ['/Users/me/app']), [], 'a local remote has no host')
+  assert.deepEqual(gitOwnHosts('git fetch origin', ['gitlab.example.org'], ['git@gitlab.example.org:team/app.git']), ['gitlab.example.org'])
+  assert.deepEqual(gitOwnHosts('git fetch origin', ['gitlab.example.org'], R), [], 'not the project\'s host')
 })

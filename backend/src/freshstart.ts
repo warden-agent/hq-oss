@@ -8,7 +8,7 @@ import { getSetting, now, one, q, run } from './db.ts'
 import { emit, patch } from './events.ts'
 import { attention, resolveKind } from './attention.ts'
 import { getAgent, liveAgents, onDialog, stopAgent, update, type Agent } from './agents.ts'
-import { interruptAndType, sendMessage, type Message } from './delivery.ts'
+import { dropFreshRequest, interruptAndType, sendMessage, type Message } from './delivery.ts'
 import { autoOn, features, getFeature, getRepo, getTicket, repoOfAgent, setTicket, tickets } from './records.ts'
 import { planWaitsWhy } from './checks.ts'
 import { agentNote, HQ_NOTE_HEAD, noteScope, noteStays, readNote, saveNote } from './notes.ts'
@@ -86,7 +86,16 @@ export async function freshStart(agentId: string, o: { how: 'now' | 'after_turn'
   update(a.id, { fresh_start_msg: m.id })
   // Bug 368: its Events line before the typing, which a restart can cut (the new backend types the rest, typeCutShort, and writes no line)
   emit({ agentId: a.id, source: 'system', kind: 'fresh_start.requested', payload: { how: o.how, then: o.then, role: a.role } }) // role: Bug 308's words
-  if (o.how === 'now') { update(a.id, { takeover_locked_until: 0 }); await interruptAndType(a, m) } // after_turn: the mod delivers it
+  if (o.how === 'now') { update(a.id, { takeover_locked_until: 0 }); await typeRequest(a.id, m) } // after_turn: the mod delivers it
+}
+/** Bug 459: the fresh start is under way from here, so a typing that fails is no refusal (the page showed a 409 and tmux's "can't find
+ *  pane" when the session ended in the Escape's 1.5 s, while the fresh start went ahead). Its session ended or its note came in meanwhile:
+ *  completeFreshStart or the sweep takes over, nothing to report. Still running: logged as retell does; the sweep writes HQ's note. */
+async function typeRequest(agentId: string, m: Message): Promise<void> {
+  try { await interruptAndType(getAgent(agentId)!, m) } catch (e) {
+    const a = getAgent(agentId); if (!a?.fresh_start_at || a.status === 'exited' || noteIn(a)) return
+    emit({ agentId, source: 'system', kind: 'backend.error', payload: { server: 'typing', error: String(e) } })
+  }
 }
 
 /** Bug 338: an open fresh start now ends another way (the user clears the project while it writes its note): its `then` changes, and so
@@ -125,21 +134,42 @@ function noteIn(a: Agent): boolean {
   return (one<{ updated_at: number }>("SELECT updated_at FROM docs WHERE scope = ? AND key = 'note'", scope)?.updated_at ?? 0) >= a.fresh_start_at
 }
 
+/** Bug 473: the Stop in an agent's tab. Pressed while it writes the note of a fresh start (one that continues or waits for Resume), it calls the
+ *  fresh start off: a plain Stop, so no new session takes over (the sweep did that once the session had ended) and the work waits as after any
+ *  Stop. A note already in stays for whoever picks the work up (Bug 442). A switch's or a Clear's note request isn't the user's fresh start: HQ
+ *  still writes the note once the session has ended and parks or archives the work (Bug 397). */
+export async function userStop(agentId: string): Promise<void> {
+  const a = getAgent(agentId), off = !!a?.fresh_start_at && a.status !== 'exited' && (thenOf(a) === 'continue' || thenOf(a) === 'park')
+  if (off) {
+    update(a.id, { fresh_start_at: null, fresh_start_then: null, fresh_start_msg: null }) // first: neither the sweep nor a note coming in ends it now
+    dropFreshRequest(a.fresh_start_msg) // one waiting for its turn to end
+    emit({ agentId: a.id, source: 'ui', kind: 'fresh_start.cancelled', payload: { role: a.role, noted: noteIn(a) } })
+  }
+  await stopAgent(agentId, 'user')
+  if (off) update(agentId, { ended_why: 'user' }) // a note that had just come in: completeFreshStart may have been ending it already (Bug 122's words)
+}
+
 const finishing = new Set<string>()
 /** The note is in (or HQ wrote one): the session ends, and a new one takes over or the work is parked. */
 export async function completeFreshStart(agentId: string, by: 'note' | 'fallback', why = ''): Promise<void> {
   const a = getAgent(agentId); if (!a?.fresh_start_at || finishing.has(agentId)) return
   finishing.add(agentId)
-  let then = thenOf(a)
+  let then = thenOf(a), next = false
+  /** Bug 476: from the old session's end until the new one runs (or doesn't), its box says a new session is starting, not "no engineer running"
+   *  with a Resume that answers "already starting". Only in memory (ui.ts extras): a restart meanwhile starts nothing, so the box shows the truth. */
+  const starting = (on: boolean): void => { if (on !== next) { next = on; patch('agent', a.id, { fresh_next_at: on ? now() : null }) } }
   try {
     const kept = then === 'clear' && agentNote(noteScope(a) ?? '') // a Clear archives a real note from before rather than HQ's (Bug 73), not HQ's old one (Bug 196)
     if (by === 'fallback' && !kept) saveNote(a, fallbackNote(a, why))
     // what the Agents menu says it ended for (Bug 122), also when its session had already ended; a switch parks its work (Bug 308)
     let endedWhy = why_(then)
+    starting(then === 'continue') // before its session ends: the box goes from its engineer's words straight to these
     if (a.status !== 'exited') await stopAgent(a.id, endedWhy)
+    if (!getAgent(a.id)?.fresh_start_at) return // Bug 473: the user pressed Stop meanwhile (userStop): nobody takes over
     // Bug 350: the user came back to the project (or left it) while its session ended: a switch's parking and a fresh start's new session
     // swap (resumeRepo, parkRepo). Only those two: a Clear's note was settled above.
     const after = thenOf(getAgent(a.id) ?? a); if (after !== then && SWAPS.includes(then) && SWAPS.includes(after)) { then = after; endedWhy = why_(then) }
+    starting(then === 'continue')
     update(a.id, { fresh_start_at: null, fresh_start_then: null, fresh_start_msg: null, ended_why: endedWhy })
     for (const kind of ['context_high', 'stuck', 'agent_exited', 'engineer_exited']) resolveKind(kind, a.id)
     emit({ agentId: a.id, source: 'system', kind: 'fresh_start.done', payload: { by, then, why, role: a.role } })
@@ -147,17 +177,18 @@ export async function completeFreshStart(agentId: string, by: 'note' | 'fallback
     if (then === 'park' || then === 'switch') return park(a)
     const repoId = repoOfAgent(a) ?? '', before = moves.get(repoId)?.n // Bug 339: a switch away while the new session starts parks it after all
     try {
-      const next = a.role === 'tpm' ? await restartTpm(a.repo_id!, { why: 'fresh_start' }) : await resumeEngineer(a.ticket_id!, { replace: true })
+      const took = a.role === 'tpm' ? await restartTpm(a.repo_id!, { why: 'fresh_start' }) : await resumeEngineer(a.ticket_id!, { replace: true })
+      starting(false) // its box shows the new session now
       const m = moves.get(repoId)
       if (m?.away && m.n !== before) {
-        await parkStarted(next).catch((e) => emit({ agentId: next.id, source: 'system', kind: 'backend.error', payload: { server: 'park', error: String(e) } }))
+        await parkStarted(took).catch((e) => emit({ agentId: took.id, source: 'system', kind: 'backend.error', payload: { server: 'park', error: String(e) } }))
       }
     } catch (e) {
       park(a)
       attention('fresh_start_failed', `${name(a)} saved its note, but the new session didn't start: ${(e as Error).message} Press Resume to try again.`,
         { agentId: a.id, ticketId: a.ticket_id })
     }
-  } finally { finishing.delete(agentId) }
+  } finally { finishing.delete(agentId); starting(false) }
 }
 const thenOf = (a: Agent): Then => (['park', 'switch', 'clear'] as const).find((x) => x === a.fresh_start_then) ?? 'continue'
 const SWAPS: Then[] = ['switch', 'continue']

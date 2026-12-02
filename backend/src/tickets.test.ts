@@ -10,7 +10,7 @@ import path from 'node:path'
 process.env.HQ_HOME = fs.mkdtempSync(path.join(os.tmpdir(), 'hq-tickets-'))
 const { migrate, run, q } = await import('./db.ts')
 migrate()
-const { addFeature, createTicket, cancelFeature, cancelTicket, hqOpened, withTpmText } = await import('./tickets.ts')
+const { addFeature, createTicket, cancelFeature, cancelTicket, hqOpened, tookOverFrom, withTpmText } = await import('./tickets.ts')
 const { restartTpm } = await import('./tpm.ts')
 const { tpmPrompt } = await import('./handover.ts')
 const { writeFeatureMd, writeRepoMd, tpmWorkspace } = await import('./projectmd.ts')
@@ -65,6 +65,24 @@ test('the TPM\'s briefing says where each ticket stands, quotes recent talk and 
   assert.match(tpmPrompt(getRepo('r1')!, { ws: '/ws', previous: null, note: 'n', board: [], messages: [], cleared: true }), /The user just cleared the board: every ticket that was on it is gone/)
 })
 
+// Bug 466: a new TPM's board said "an engineer is building it" while its engineer sat interrupted, stopped by the pause, or wasn't running. It now says
+// so in list_tickets' words (stopword.ts engineerWord, Bug 452), with what the engineer was doing; nothing changes while it works.
+test("Bug 466: the TPM's board says when a ticket's engineer is interrupted, stopped by the pause, or not running, in list_tickets' words", () => {
+  const t2 = tickets('f1')[1]!, on = (status: string, engineer: string | null, fixing: string | null = null) => tpmPrompt(getRepo('r1')!, { ws: '/ws',
+    previous: null, messages: [], board: [{ f: getFeature('f1')!, tickets: [{ ...t2, status, fixing, deps: '[]', engineer } as never] }] })
+  const line = (p: string) => p.match(/ {2}- APP-2 \(M\) Item list page: (.*)/)![1]
+  assert.equal(line(on('implementing', null)), 'an engineer is building it')
+  assert.equal(line(on('implementing', 'interrupted')),
+    'its engineer is interrupted while building it (its turn was cut short; a message to it sets it going again)')
+  assert.equal(line(on('planning', 'stopped by the pause')), "its engineer is stopped by the pause while writing its plan (the user's Resume sets it going again)")
+  assert.equal(line(on('resolving', 'no engineer running', 'tests')), 'no engineer running: its engineer stopped while fixing its tests on its branch')
+  assert.doesNotMatch(on('implementing', 'interrupted'), /an engineer is building it/)
+  // what it must not catch: a ticket not at work, whatever word it carries, and every ticket at work while its engineer works
+  assert.equal(line(on('pr_ready', 'interrupted')), 'finished and pushed; the user tries it, then merges it or makes a PR from HQ')
+  assert.equal(line(on('planning', null)), 'an engineer is writing its plan')
+  assert.equal(line(on('resolving', null, 'tests')), 'its engineer is fixing its tests on its branch') // Bug 469: not "on main"
+})
+
 test('Bug 442: a note is the last session\'s only if left in it; an older TPM note is labelled with when, and the session that left none', async () => {
   const { lastNote } = await import('./notes.ts')
   run("INSERT INTO docs(scope, key, text, updated_at) VALUES ('resume:ticket:b442', 'note', 'B442-N', 1000)")
@@ -79,6 +97,22 @@ test('Bug 442: a note is the last session\'s only if left in it; an older TPM no
   assert.doesNotMatch(older, /The previous TPM's handoff note/)
   const own = tpmPrompt(getRepo('r1')!, { ws: '/ws', previous: 'tpm-b442', note: 'n', olderNote: null, board: [], messages: [] })
   assert.match(own, /The previous TPM's handoff note/); assert.doesNotMatch(own, /an earlier TPM session/)
+})
+
+test('Bug 477: with no TPM session since a Clear, the note line says the board was cleared, not that a ticket list or messages are newer', () => {
+  const brief = (o: { olderNote: number | null; clearedSince?: boolean }) => tpmPrompt(getRepo('r1')!, { ws: '/ws', previous: null, note: '## In flight\n- APP-2',
+    board: [], messages: [], ...o })
+  const gone = 'the board was cleared after it was written: any tickets it names are gone, their code kept on their branches'
+  const older = brief({ olderNote: Date.UTC(2026, 10, 27, 9, 5), clearedSince: true })
+  assert.ok(older.includes(`The last session ended without writing one, so what this says is in flight or next may be out of date, and ${gone}.\n## In flight\n- APP-2`))
+  assert.ok(brief({ olderNote: null, clearedSince: true }).includes(`\n\nThe previous TPM's handoff note (${gone}):\n## In flight\n- APP-2`))
+  for (const o of [{ olderNote: 1 }, { olderNote: null }].map((x) => ({ ...x, clearedSince: true }))) {
+    assert.doesNotMatch(brief(o), /ticket list above|last messages are newer/)
+  }
+  // what it must not catch: a TPM after a session that ran since the Clear (or none ever) still points at the board and the messages
+  assert.match(brief({ olderNote: 1 }), /may be out of date: HQ's ticket list above and the last messages are newer\.\n## In flight/)
+  assert.match(brief({ olderNote: null, clearedSince: false }), /The previous TPM's handoff note \(HQ's ticket list above is the truth for statuses\):/)
+  assert.doesNotMatch(brief({ olderNote: 1 }), /board was cleared/)
 })
 
 test('Bug 163: the TPM\'s briefing says whether auto mode is on either way, and that history from the other mode no longer holds', () => {
@@ -347,4 +381,18 @@ test('Bug 126: what the TPM hears HQ ran on a ticket before it merged', async ()
   assert.equal(testedWords(pass, 'main'), "HQ's tests passed on main first (`uv run pytest -q`: 410 passed, 6 skipped, 1 min 21 s).")
   assert.equal(testedWords({ ...pass, counts: null, ms: 900 }, 'trunk'), "HQ's tests passed on trunk first (`uv run pytest -q`, 1 s).")
   assert.match(testedWords({ ...pass, test: `npm test -- ${'x'.repeat(300)}` }, 'main'), /^HQ's tests passed on main first \(`npm test -- x{105}\.\.\.`: 410/, 'a long command is cut')
+})
+
+test("Bug 457: a resume tells the TPM why the last engineer ended, from what HQ kept, not \"after a fresh start\" every time", () => {
+  const w = (ended_why: string | null) => tookOverFrom({ ended_why })
+  assert.equal(w('fresh_start'), 'after a fresh start')
+  assert.equal(w('user'), 'after the user stopped the last engineer') // the Stop button
+  assert.equal(w('parked'), 'after its work was parked') // a switch away, or auto mode parking it
+  assert.equal(w('replaced by auto mode'), 'from the last engineer, which auto mode stopped')
+  assert.equal(w('finished'), 'after the last engineer was stopped as the ticket was finished')
+  assert.equal(w('lost'), "after the last engineer's process ended without HQ stopping it")
+  assert.equal(w('session:prompt_input_exit'), "after the last engineer's session ended by itself")
+  // what it must not say: a fresh start for a reason it doesn't know, or one older rows never kept
+  for (const why of [null, 'something new']) assert.equal(w(why), 'from the last engineer, which has ended')
+  assert.equal(tookOverFrom(undefined), 'the ticket', 'no engineer before it')
 })

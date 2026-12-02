@@ -110,6 +110,20 @@ test("Bug 148: an engineer interrupted on a finished ticket isn't stopped as fin
   await waitFor(`${eng.id} to stop`, async () => (await agentOf(eng.id)).status === 'exited', 8000)
 })
 
+test('Bug 451: an agent that ends while interrupted loses the interrupt: Stop, SessionEnd, gone by itself, gone over a restart', async () => {
+  const stopped = await tpmOf('b451stop'), ended = await tpmOf('b451end'), lost = await tpmOf('b451lost'), away = await tpmOf('b451away')
+  for (const a of [stopped, ended, lost, away]) { await escape(a.id); assert.deepEqual(await seen(a.id), ['idle', null, true]) }
+  const kept = () => db<{ id: string }>('SELECT id FROM agents WHERE status = ? AND interrupted_at IS NOT NULL', 'exited').map((r) => r.id)
+  assert.equal((await hq.api(`agents/${stopped.id}/stop`, {})).status, 200)
+  await hq.hook(ended.id, { hook_event_name: 'SessionEnd', reason: 'other' })
+  hq.tmux('kill-session', '-t', lost.tmux_session)
+  await waitFor('the lost one', async () => (await agentOf(lost.id)).status === 'exited', 15_000)
+  for (const a of [stopped, ended, lost]) assert.deepEqual(await seen(a.id), ['exited', null, false], a.id)
+  await hq.down(); hq.tmux('kill-session', '-t', away.tmux_session); await hq.up() // gone while HQ was down: start-up finds it lost
+  assert.deepEqual(await seen(away.id), ['exited', null, false])
+  assert.deepEqual(kept(), [])
+})
+
 test("Bug 148: an interrupted engineer's idle time starts at the interrupt, not at its last hook", async () => {
   const { eng, t } = await engineerOf('escape-idle')
   await hq.hook(eng.id, { hook_event_name: 'PreToolUse', tool_name: 'Bash', tool_use_id: 'toolu_p', tool_input: { command: "perl -e 'sleep 75'" } })

@@ -2,6 +2,7 @@ import type { TestRun } from './testruns.ts'
 import { hqAnswersPlan, slotEngineers, workingEngineers, type Question } from './needs.ts'
 import { planCheckOf } from '../../backend/src/checks.ts'
 import { LIMIT_REACHED } from '../../backend/src/readiness.ts'
+import { interrupted, pauseStopped, stopWord } from '../../backend/src/stopword.ts'
 import { sendHere } from './atend.ts'
 export type Agent = Record<string, any> & { id: string; role: string; status: string }
 /** A project's feature map as the page gets it (backend mapstore.ts MapView). */
@@ -100,18 +101,14 @@ export const pausedBy = (a: any, s: Pick<State, 'agents' | 'settings'>): string 
   const role = a.kind === 'model_fallback' ? s.agents.find((x) => x.id === a.agent_id)?.role : null
   return role && (s.settings.paused_roles ?? []).includes(role) ? role : null
 }
-/** Bug 195: idle because HQ cut its turn short for the pause (the backend's `pause_stopped_at`, cleared at Resume): not "interrupted" by a person. */
-export const pauseStopped = (a: Agent): boolean => a.status === 'idle' && !!a.pause_stopped_at
 /** Bug 72: blocked because its turn ended with an API error. No dialog: it sits at its prompt (the backend's `blocked_why`, agents.ts). */
 export const apiErrored = (a: Agent): boolean => a.status === 'blocked' && a.blocked_why === 'api_error'
 /** A dialog or menu is on its terminal (or must be assumed): the backend's onDialog. */
 export const onDialog = (a: Agent): boolean => a.status === 'paused' || (a.status === 'blocked' && !apiErrored(a))
+/** Bugs 148, 195, 437: interrupted (Escape), stopped by the pause, and the stopWord for either: the backend's rule (stopword.ts), which the TPM's
+ *  list_tickets reads too (Bug 452). Its ticket's pill, its own pill and the top bar's busy count read it, so none of them says "building", "idle" or busy. */
+export { interrupted, pauseStopped, stopWord }
 /** What an agent is doing, in words. */
-/** Bug 148: idle because its turn was stopped by Escape in its terminal (no turn has ended normally since): the backend's `interrupted_at`. */
-export const interrupted = (a: Agent): boolean => a.status === 'idle' && !!a.interrupted_at
-/** Bug 437: at its prompt because its turn was cut short, by the pause (Bug 195) or by a person's Escape (Bug 148), in the words its box uses; null otherwise.
- *  Its ticket's pill, its own pill and the top bar's busy count read it, so none of them says "building", "idle" or busy meanwhile. */
-export const stopWord = (a: Agent): 'stopped by the pause' | 'interrupted' | null => pauseStopped(a) ? 'stopped by the pause' : interrupted(a) ? 'interrupted' : null
 export const agentWord = (a: Agent): string => apiErrored(a) ? 'stopped by an API error' : stopWord(a) ?? ({ working: 'working', idle: 'idle', plan_review: 'at the plan gate',
   blocked: 'waiting on a dialog', paused: 'paused', launching: 'starting', exited: 'stopped' } as Record<string, string>)[a.status] ?? a.status
 /** Bug 179: the hooks' activity line ("Thinking", "Running: …") while it means something. On a dialog, a usage pause or at the plan gate (Bug 216) it is

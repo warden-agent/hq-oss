@@ -34,6 +34,7 @@ import { findingTools } from './findings.ts'
 import { suiteProblem } from './suiteran.ts'
 import { changeAsksReplan, replanAsk, replanDue, replanRefusal } from './replan.ts'
 import { planWords } from './planwords.ts'
+import { engineerWord, NO_ENGINEER } from './stopword.ts'
 
 type ToolResult = { content: { type: 'text'; text: string }[]; isError?: boolean }
 const text = (s: string): ToolResult => ({ content: [{ type: 'text', text: s }] })
@@ -68,11 +69,15 @@ function registerTools(s: McpServer, agent: Agent): void {
     const away = a.to === 'tpm' && (!to || getAgent(to)?.status === 'exited') // Bug 52: the TPM starts on the user's message, not on an engineer's
     if (away && (a.reason === 'blocker' || a.reason === 'question')) attention('tpm_away', `${displayName(agent.id)}'s ${a.reason} is waiting for the TPM, which isn't`
       + ` running: send the TPM a message to start it. "${a.body.slice(0, 300)}"`, { agentId: agent.id, ticketId: agent.ticket_id })
-    const done = !to || to === a.to ? finishedAndStopped(a.to) : undefined // a finished ticket's engineer that HQ has stopped: say so, plainly
+    const done = !to || to === a.to ? finishedAndStopped(a.to) : undefined // a finished (merged, cancelled) ticket's engineer that HQ has stopped: say so, plainly
     if (done && getFeature(done.feature_id)?.repo_id === agent.repo_id) {
-      const next = agent.role === 'tpm' ? `To change ${done.key}, call update_ticket_spec (user_asked: true when the user asked for it): HQ starts an engineer to build the change.`
-        : `Its work is on branch ${done.branch}; ask the TPM for anything else.`
-      return fail(`${done.key} is finished and its engineer (${a.to}) has stopped, so nobody would read this. Nothing was sent. ${next}`)
+      const tpm = agent.role === 'tpm', k = done.key
+      const [is, next] = done.status === 'merged' ? ['is merged', tpm ? `To change what ${k} built, create a new ticket (create_ticket): a merged ticket can't be changed.`
+        : `Its work is in ${main} now; ask the TPM for anything else.`] // Bug 465
+        : done.status === 'cancelled' ? ['was cancelled', tpm ? `To build it after all, create a new ticket (create_ticket).` : 'Ask the TPM for anything else.']
+        : ['is finished', tpm ? `To change ${k}, call update_ticket_spec (user_asked: true when the user asked for it): HQ starts an engineer to build the change.`
+          : `Its work is on branch ${done.branch}; ask the TPM for anything else.`]
+      return fail(`${k} ${is} and its engineer (${a.to}) has stopped, so nobody would read this. Nothing was sent. ${next}`)
     }
     if (!to) return fail(a.to === 'tpm' ? 'The project\'s TPM isn\'t running. HQ showed your message to the user instead; stop and wait for a message.' : `Unknown recipient '${a.to}'.`)
     if (to !== 'user' && to !== 'team') {
@@ -120,11 +125,19 @@ function registerTools(s: McpServer, agent: Agent): void {
     }
     const changed = (f: Feature) => writeFeatureMd(getFeature(f.id)!)
     const plansOf = (t: Ticket) => { const p = planWords(t, repoId); return p ? { plans: p } : {} } // Bug 387: the user answers them on the board
-    s.registerTool('list_tickets', { description: 'The project\'s features (by handle, F-1…) and their tickets.', inputSchema: {} }, async () => {
+    /** Bug 452: a ticket at work whose engineer isn't (its turn cut short, or none running), in its pill's words (stopword.ts); nothing while it works. */
+    const engineerOf = (t: Ticket) => {
+      const id = liveEngineerOf(t), word = engineerWord(t, id ? getAgent(id) : null) // not exited: Bug 451
+      return word ? { engineer: word } : {}
+    }
+    s.registerTool('list_tickets', { description: 'The project\'s features (by handle, F-1…) and their tickets. `engineer`, on a ticket at work, says when its'
+      + ' engineer isn\'t working on it: "interrupted" (its turn was cut short; a message to it sets it going again), "stopped by the pause" (the user\'s'
+      + ` Resume sets it going again) or "${NO_ENGINEER}".`, inputSchema: {} }, async () => {
       logCall('list_tickets', {})
       const all = features().filter((f) => f.repo_id === repoId && f.status !== 'cancelled').reverse().map((f) => ({ feature: f.handle, title: f.title,
         done: featureDone(f.id), merge_order: j(f.merge_order, []), tickets: tickets(f.id).filter((t) => t.status !== 'cancelled').map((t) => ({ key: t.key, title: t.title, size: t.size,
-          status: t.status, ...(t.status === 'queued' && t.go_ahead ? { go_ahead: GO_AHEAD } : {}), // Bug 127: started (by the user, or auto); not "ready to start" any more
+          status: t.status, ...engineerOf(t),
+          ...(t.status === 'queued' && t.go_ahead ? { go_ahead: GO_AHEAD } : {}), // Bug 127: started (by the user, or auto); not "ready to start" any more
           assignee: t.assignee_agent_id, expected_files: j(t.expected_files, []), depends_on: j(t.deps, []), branch: t.branch, pr: t.pr_url,
           ...plansOf(t) })) }))
       return text(JSON.stringify(all, null, 1))

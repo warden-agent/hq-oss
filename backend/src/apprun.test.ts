@@ -6,7 +6,7 @@ import os from 'node:os'
 import net from 'node:net'
 import path from 'node:path'
 import { spawn } from 'node:child_process'
-import { commandWarning, EPHEMERAL_FROM, installsPackages, listsPackages, onPath, ownInstall, packageManager, installLeftovers, installOutputs, portBusy, portBusyWith, strayPorts,
+import { commandWarning, EPHEMERAL_FROM, installsPackages, listsPackages, npmWorkspace, onPath, ownInstall, packageManager, installLeftovers, installOutputs, portBusy, portBusyWith, strayPorts,
   testPorts } from './apprun.ts'
 import { assignPorts, portRange, checkRecipe, commandRecipe, detectCommand, frameBlocked, installMark, installStep, lockfileProblem, needsInstall, NO_LOCK_INSTALL, npmLock, parseRunMark, printedPorts,
   recipeProblem, refusedWords, runMark, runScript, RUN_MARK, sameCommands, supervisorSpec, type Recipe } from './apprun.ts'
@@ -773,6 +773,26 @@ test('Bug 400: a workspace member follows its workspace root\'s lockfile and pac
   assert.deepEqual(ownInstall(path.join(above, 'app'), all), { install: NO_LOCK_INSTALL })
   const loose = repo({ 'package.json': bare(), 'pnpm-workspace.yaml': 'packages:\n  - web\n', 'pnpm-lock.yaml': '', 'web/package.json': deps })
   assert.equal(fs.existsSync(path.join(loose, '.git')), false); assert.deepEqual(ownInstall(path.join(loose, 'web'), all), { install: NO_LOCK_INSTALL })
+})
+
+test('Bug 456: an npm workspace member with no lockfile looks for its packages and npm\'s record at its root, where npm puts them', () => {
+  const root = JSON.stringify({ name: 'b456ws', private: true, workspaces: ['web'] })
+  const ws = (files: Record<string, string>) => path.join(repo({ '.git': 'gitdir: x', 'package.json': root, 'web/package.json': deps, ...files }), 'web')
+  const web = ws({ 'node_modules/.package-lock.json': '{}' }), top = path.dirname(web)
+  assert.equal(npmWorkspace(web, top), top); assert.equal(npmWorkspace(top, top), null)
+  age(web, 'package.json', 120); age(top, 'node_modules/.package-lock.json', 60); assert.equal(installStep(web), null) // it was NO_LOCK_INSTALL every start
+  age(web, 'package.json', 30); assert.equal(installStep(web), NO_LOCK_INSTALL) // the member's package.json changed since
+  assert.equal(installStep(ws({})), NO_LOCK_INSTALL) // nothing installed yet
+  assert.equal(installStep(ws({ 'web/node_modules/.package-lock.json': '{}' })), NO_LOCK_INSTALL) // not where npm puts a member's packages
+  // what it must not catch: a folder its root doesn't list, a root above the checkout, a lockfile (the root's, the member's own), a loose package
+  const unlisted = path.join(repo({ '.git': 'gitdir: x', 'package.json': root.replace('web', 'api'), 'node_modules/.package-lock.json': '{}', 'web/package.json': deps }), 'web')
+  assert.equal(npmWorkspace(unlisted, path.dirname(unlisted)), null); assert.equal(installStep(unlisted), NO_LOCK_INSTALL)
+  const above = repo({ 'package.json': root.replace('web', 'app'), 'node_modules/.package-lock.json': '{}', 'app/.git': 'gitdir: x', 'app/package.json': deps })
+  assert.equal(installStep(path.join(above, 'app')), NO_LOCK_INSTALL)
+  const locked = ws({ 'package-lock.json': '{}', 'node_modules/.package-lock.json': '{}' }); age(path.dirname(locked), 'package-lock.json', 60)
+  assert.equal(installStep(locked), null); assert.equal(installStep(ws({ 'web/package-lock.json': '{}', 'node_modules/.package-lock.json': '{}' })), 'npm ci')
+  const loose = repo({ 'package.json': deps, 'node_modules/.package-lock.json': '{}' }); age(loose, 'package.json', 120); age(loose, 'node_modules/.package-lock.json', 60)
+  assert.equal(installStep(loose), null); assert.equal(installStep(repo({ 'package.json': deps })), NO_LOCK_INSTALL)
 })
 
 test('Bug 446: a workspace member that lists no packages of its own installs by its root\'s rule, where the root\'s packages are', () => {

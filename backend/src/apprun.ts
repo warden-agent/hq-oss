@@ -63,9 +63,11 @@ export function installStep(repoPath: string, root: string = checkoutOf(repoPath
   const at = (f: string) => { try { return fs.statSync(path.resolve(repoPath, f)).mtimeMs } catch { return null } }
   const pkg = at('package.json')
   if (pkg === null || !installsPackages(repoPath, root)) return null
-  // npm ci follows either lockfile (Bug 343), its own or its npm workspace root's (Bug 400), where npm keeps its record too
-  const file = npmLock(repoPath, root), lock = file ? at(file) : null, record = at(path.join(file ? path.dirname(file) : repoPath, 'node_modules/.package-lock.json'))
-  if (lock === null) return at('node_modules') === null || (record !== null && record < pkg) ? NO_LOCK_INSTALL : null
+  // npm ci follows either lockfile (Bug 343), its own or its npm workspace root's (Bug 400), where npm keeps its record too. Bug 456: with none, a
+  // workspace member's packages and record are at its root all the same (npm installs there from the member's folder)
+  const file = npmLock(repoPath, root), home = file ? path.dirname(file) : npmWorkspace(repoPath, root) ?? repoPath
+  const lock = file ? at(file) : null, record = at(path.join(home, 'node_modules/.package-lock.json'))
+  if (lock === null) return at(path.join(home, 'node_modules')) === null || (record !== null && record < pkg) ? NO_LOCK_INSTALL : null
   return record === null || record < lock ? 'npm ci' : null
 }
 
@@ -212,6 +214,9 @@ function lockOf(tool: keyof typeof LOCKS, dirPath: string, root: string): { lock
 }
 /** The package-lock.json an npm install in `dirPath` follows (Bug 156). Null: none applies, and an `npm install` would write one. */
 export const npmLock = (dirPath: string, root: string): string | null => lockOf('npm', dirPath, root).lock
+/** Bug 456: the npm workspace root inside the checkout `root` that lists the folder `dirPath` as a member, else null. npm puts a member's packages
+ *  in that root's node_modules (and writes its package-lock.json there) whichever of the two folders it runs in (checked on npm 11.7.0). */
+export const npmWorkspace = (dirPath: string, root: string): string | null => upTo(dirPath, root).slice(1).find((d) => lists(d, dirPath)) ?? null
 /** An install that would rewrite the lockfile instead of following it, which would leave changes behind in a worktree (Try
  *  it) and drift from what the repo pins, or that would write a lockfile into a project that has none (Bugs 156, 239).
  *  `dirPath`: the part's folder in the checkout `root`. Null when fine. */

@@ -20,6 +20,7 @@ import { placePop } from './fit'
 import { openDone } from './donefold'
 import { byKind, criteriaOf, KIND_HEADING } from '../../backend/src/criteria.ts'
 import { hostProblem, ownHosts, refusedHosts } from '../../backend/src/downloads.ts'
+import { mergedWith } from '../../backend/src/trialwords.ts'
 import { allSteps, canSend, changedWords, checkButton, checkFacts, checkHeadline, checkOf, checksOf, checkTone, fixBack, outOfDate, roundOf, STEP_NAME, unseenOnly,
   type HqCheck, type Tone as CheckTone } from '../../backend/src/hqcheckrules.ts'
 
@@ -155,7 +156,7 @@ export function FixAct({ t, why, base }: { t: any; why?: FixWhy; base: string })
     title={'Its spec changed after it was finished, and its engineer stopped before building the change. HQ sends the instructions again;'
       + ' if that engineer has stopped, a new one starts on the same branch.'} />
   if (why === 'tests') return <ActBtn primary label="Fix tests" busyLabel="Starting…" run={() => api(`tickets/${t.id}/fix-conflicts`, {})}
-    title={`Its tests failed or never finished on ${base}, and its engineer stopped before fixing them. HQ sends it what the tests printed again;`
+    title={`Its tests failed or never finished when HQ tested it ${mergedWith(base)}, and its engineer stopped before fixing them. HQ sends it what the tests printed again;`
       + ' if that engineer has stopped, a new one starts on the same branch.'} />
   return <ActBtn primary label="Fix conflicts" busyLabel="Starting…" run={() => api(`tickets/${t.id}/fix-conflicts`, {})}
     title={`HQ checks the branch against ${base} again. If it still conflicts, its engineer merges ${base} in, keeps both sides, runs the tests and commits;`
@@ -351,7 +352,7 @@ export function TicketNode({ id, data }: NodeProps<Node<{ view: TicketView }>>) 
     <div className="flex h-4 items-center gap-1"><span className="min-w-0 truncate font-semibold" title={t.key}>{t.key}</span><span className="shrink-0 text-zinc-500">{t.size}</span><span className="grow" />
       <AttChip id={id} items={v.att} /><FreshBtn a={v.eng} />
       {t.status !== 'merged' && t.status !== 'cancelled' && !v.clearing && <CancelBtn tip={`Remove ${t.key}…`} title={`Remove ${t.key}?`} go="Remove" path={`tickets/${t.id}/cancel`}
-        body={removeText(t, v.eng, waitingOn(b.state, t))} />}<Pill s={ticketTone(t, v.eng)} label={ticketLabel(t, v.hqPlan, v.clearing, v.back, v.eng)}
+        body={removeText(t, v.eng, waitingOn(b.state, t))} />}<Pill s={ticketTone(t, v.eng, v.gap)} label={ticketLabel(t, v.hqPlan, v.clearing, v.back, v.eng, v.gap)}
           className="py-0! text-[10px]! leading-4!" /></div>
     <div className={v.titleRows === 2 ? 'line-clamp-2 h-8 break-words' : 'h-4 truncate'} title={t.title}>{t.title}</div>
     {v.crit && <button className="nopan block h-4 max-w-full truncate text-left text-indigo-300 hover:underline" title={`${v.crit}. Click to read them: they say what "done" means for ${t.key}.`}

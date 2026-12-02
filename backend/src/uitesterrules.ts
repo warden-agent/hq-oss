@@ -94,10 +94,12 @@ export const PLAN_SCHEMA = JSON.stringify({ type: 'object', required: ['scenario
   required: ['kind', 'title', 'goal', 'about'], properties: { kind: { enum: ['basic', 'weird', 'complex'] }, title: { type: 'string' }, goal: { type: 'string' },
   about: { type: 'array', items: { type: 'string' }, description: 'The ids of the what\'s-new items this scenario is about (for example "T-03 A2"); empty if none.' },
 } } } } })
-/** `onlyNew`: one ticket's check, which tries what the ticket adds to the screen and leaves the rest of the app to the run's end (Bug 453). */
+/** `onlyNew`: one ticket's check, which tries what the ticket adds to the screen and leaves the rest of the app to the run's end (Bug 453). Bug 462: its
+ *  goals wished for more than the line ("the cleared message no longer misleads", 4 runs of 5), and the tester held the ticket to the wish. */
 export function planPrompt(map: string, news: string[], n: number, onlyNew = false): string {
   const ask = onlyNew ? `Write about ${n} scenarios, every one about an item in what's new: the everyday way to use it, the weird ways, and a few steps that pass `
-    + 'through it. Nothing about the rest of the app. Fewer is fine: an item that needs an outside service gets one scenario, not its share.'
+    + 'through it. Nothing about the rest of the app. Fewer is fine: an item that needs an outside service gets one scenario, not its share. A goal '
+    + 'checks only what the item\'s line says: it expects nothing new of the rest of the app (what other controls show or leave behind on the way).'
     : `Write about ${n} scenarios: about half basic, a third weird, the rest complex.`
   return `## Feature map\n${map.trim() || '(There is no map yet: plan from what\'s new, and include scenarios that find their way around the app from its start page.)'}\n\n`
     + `## What's new\n${news.join('\n') || '(Nothing listed: test the app as a whole.)'}\n\n${ask}\n`
@@ -168,14 +170,21 @@ Rules:
 
 /** `onlyNew`: one ticket's check (Bug 453). A finding counts against the ticket only when it names one of its criteria (uiStep, below), so the
  *  tester is told when a finding names one, and what a finding with no [id] is taken for. On the real tester a looser line ("a finding about one of its
- *  items names that item's [id]") had it name the criterion for how the same screen took an empty box, which the ticket never touched. */
+ *  items names that item's [id]") had it name the criterion for how the same screen took an empty box, which the ticket never touched. Bug 462: it also
+ *  named it for an old message another control showed when used after the ticket's (Add after Clear all), red in 4 checks of 5; the lines on another
+ *  control and on a goal's wishes took that to 0 of 5, with the item's own result not lasting still the item's. Bug 470: a red finding still told of that
+ *  old message in the same sentence as the real fault (4 checks of 5), and it went to the engineer (uiStep's report): the last sentence keeps it out. */
 export function testerPrompt(o: { map: string; news: string[]; scenarios: Scenario[]; budget: typeof BUDGET; onlyNew?: boolean }): string {
   const one = (s: Scenario) => `### ${s.id} (${s.kind}): ${s.title}\n${s.goal}${s.criteria?.length ? `\nAbout: ${s.criteria.join(', ')}` : ''}`
   return `## Feature map\n${o.map.trim() || '(There is no map yet: find your way from the start page.)'}\n\n## What's new\n${o.news.join('\n') || '(Nothing listed.)'}\n\n`
     + `## Your scenarios\n${o.scenarios.map(one).join('\n\n')}\n\nEach scenario's budget: ${o.budget.actions} actions, ${o.budget.looks} looks, `
     + `${o.budget.screenshots} screenshots.\n`
     + (o.onlyNew ? 'Only what\'s new is under test. A finding names an item\'s [id] only when what that item\'s line says doesn\'t hold; anything else you notice, '
-      + 'even on the same screen, gets no [id] and is taken as being about the rest of the app, which this test leaves alone.\n' : '')
+      + 'even on the same screen, gets no [id] and is taken as being about the rest of the app, which this test leaves alone. So is how another control '
+      + 'behaves when you use it after the item (its own messages and leftovers), and anything a scenario\'s goal hopes for that the item\'s line doesn\'t '
+      + 'say. But when the item\'s own result doesn\'t last (a reload or the next step undoes it), that is the item\'s. A finding with an [id] speaks only of '
+      + 'how that item\'s line doesn\'t hold: what another control showed on the way (its own message, say) stays out of its words, even in the same steps, '
+      + 'and goes in your notes.\n' : '')
 }
 
 // --- Steps, from the Playwright code the browser tools ran -----------------------------------------------------------------------------------------------

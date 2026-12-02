@@ -14,10 +14,10 @@ import { attention, resolveKind } from './attention.ts'
 import { agentDir, getAgent, liveAgents, onDialog, stopAgent, type Agent } from './agents.ts'
 import { autoOn, features, getFeature, getRepo, repoOfAgent, setTicket, tickets, type Feature, type Repo, type Ticket } from './records.ts'
 import { fallbackNote, freshStart, freshStartBlocker, inRepo, retarget } from './freshstart.ts'
-import { agentNote, noteScope, readNote, saveNote } from './notes.ts'
+import { agentNote, HQ_NOTE_HEAD, lastNote, noteScope, readNote, saveNote } from './notes.ts'
 import { launching } from './tickets.ts'
 import { builtLines, dropFeatureMd, featureState, keepBuilt, tpmWorkspace, writeFeatureMd, writeProjectMd } from './projectmd.ts'
-import { restartTpm, tpmStarting } from './tpm.ts'
+import { keepLastTpm, keptLastTpm, restartTpm, tpmStarting } from './tpm.ts'
 import { stopPreview } from './preview.ts'
 import { stopFirstMap } from './firstmap.ts'
 import { git } from './repos.ts'
@@ -194,6 +194,21 @@ function newDir(base: string, name: string): string {
   }
 }
 const safe = (s: string): string => s.replace(/[^\w.-]+/g, '-').replace(/^-+|-+$/g, '') || 'repo'
+/** A note as the archive keeps it. `older`: it isn't the last session's (Bug 458): whose session left it, and the last session's id. */
+type Archived = { text: string; hq: boolean; older: { by: string; last: string } | null }
+/** Bug 458: lastNote's rule (Bug 442) for the archive. When the last of `sessions` (agents rows) took over from the note and ended without its own
+ *  (a plain Stop, a crash, a Clear it couldn't write one for), the note says where things stood before that session's work: it is kept (Bug 73),
+ *  under a first line that says whose session left it and when. `newer`: what the archive's reader should trust over it. `kept`: the last session
+ *  when none of `sessions` is left (the TPM's, kept by an earlier Clear: Bug 468). */
+function archivedNote(scope: string, newer: string, sessions: string, arg: string, kept?: Pick<Agent, 'id' | 'started_at'>): Archived | null {
+  const of = (extra: string, ...p: (string | number)[]) => one<Agent>(`SELECT * FROM agents WHERE ${sessions} ${extra} ORDER BY started_at DESC`, arg, ...p)
+  const last = of('') ?? kept, n = lastNote(scope, last); if (!n) return null
+  const hq = n.text.startsWith(HQ_NOTE_HEAD); if (n.own || !last) return { text: n.text, hq, older: null }
+  const w = of('AND started_at <= ?', n.at), by = w ? `${w.id}'s session` : 'an earlier session' // ids: all of a ticket's sessions share one name (eng T-01)
+  const head = `(Archived by HQ: ${by} left this note on ${new Date(n.at).toLocaleString('en-GB')}. The last session, ${last.id}, worked after it`
+    + ` and ended without writing one, so what this says is in flight or next may be out of date: ${newer} newer.)`
+  return { text: `${head}\n\n${n.text}`, hq, older: { by, last: last.id } }
+}
 /** ~/.hq/archive/<repo>/<time>/: each feature's workspace (FEATURE.md brought up to date, CONTEXT.md, the handoff notes), any
  *  note, update_handoff log or plan not in it yet, and SUMMARY.md: the requests, tickets, branches and where their code is. */
 export function archive(repo: Repo, fs0: Feature[], tks: Ticket[], saved: Map<string, Saved>, how: 'cleared' | 'removed' = 'cleared'): string {
@@ -207,7 +222,8 @@ export function archive(repo: Repo, fs0: Feature[], tks: Ticket[], saved: Map<st
       + " (the request, tickets, decisions and specs) and the engineers' handoff notes (HANDOFF.md); tpm/HANDOFF.md is the TPM's note at the time.",
     how === 'cleared' ? 'No code was deleted: changes that were not committed are in a "WIP (HQ clear)" commit on the ticket\'s branch, and every branch is kept.'
       : `Nothing in ${repo.path} was touched: worktrees, branches and uncommitted work are where they were, and HQ has forgotten them.`, '']
-  put(path.join(dir, 'tpm', 'HANDOFF.md'), readNote(`resume:repo:${repo.id}`)) // copied: the TPM keeps it (Bug 52)
+  put(path.join(dir, 'tpm', 'HANDOFF.md'), archivedNote(`resume:repo:${repo.id}`, 'SUMMARY.md and each FEATURE.md are', // a copy: the TPM keeps it (Bug 52)
+    "role = 'tpm' AND repo_id = ? AND feature_id IS NULL", repo.id, keptLastTpm(repo.id))?.text)
   if (how === 'removed') { // nothing keeps these any more, and start steps cost tokens to work out again
     for (const f of ['PROJECT.md', 'CONTEXT.md']) { const from = path.join(tpmWorkspace(repo.id), f); if (fs.existsSync(from)) fs.copyFileSync(from, path.join(dir, f)) }
     const p = one<{ command: string | null; recipe: string | null }>('SELECT command, recipe FROM previews WHERE id = ?', repo.id)
@@ -220,9 +236,11 @@ export function archive(repo: Repo, fs0: Feature[], tks: Ticket[], saved: Map<st
     try { fs.copyFileSync(writeFeatureMd(f), path.join(fdir, 'FEATURE.md')) } catch {} // the ticket table as it stands now
     put(path.join(fdir, 'tpm', 'HANDOFF.md'), readNote(`resume:feature:${f.id}`)) // a feature's own TPM, from before Bug 52
     const mine = tks.filter((t) => t.feature_id === f.id)
+    const notes = new Map(mine.map((t) => [t.id, archivedNote(`resume:ticket:${t.id}`, 'the commits on its branch are', "role = 'engineer' AND ticket_id = ?", t.id)]))
     for (const t of mine) {
-      const tdir = path.join(fdir, 'tickets', t.key)
-      put(path.join(tdir, 'HANDOFF.md'), readNote(`resume:ticket:${t.id}`))
+      const tdir = path.join(fdir, 'tickets', t.key), note = notes.get(t.id)
+      // the workspace's copy came along above: written again with its first line when an earlier session's (Bug 458)
+      if (note?.older) fs.writeFileSync(path.join(tdir, 'HANDOFF.md'), `${note.text}\n`); else put(path.join(tdir, 'HANDOFF.md'), note?.text)
       put(path.join(tdir, 'LOG.md'), one<{ text: string }>("SELECT text FROM docs WHERE scope = ? AND key = 'handoff'", `ticket:${t.id}`)?.text)
       const plan = one<{ plan_text: string; edited_plan_text: string | null }>(
         'SELECT plan_text, edited_plan_text FROM plan_revisions WHERE ticket_id = ? ORDER BY round DESC, submitted_at DESC', t.id)
@@ -232,10 +250,11 @@ export function archive(repo: Repo, fs0: Feature[], tks: Ticket[], saved: Map<st
     if (!mine.length) { lines.push('No tickets.', ''); continue }
     lines.push('| Ticket | Status | Branch | Code | PR | Note |', '|---|---|---|---|---|---|')
     for (const t of mine) {
-      const s = saved.get(t.id), note = readNote(`resume:ticket:${t.id}`)
+      const s = saved.get(t.id), note = notes.get(t.id)
       const code = !s ? (how === 'removed' && t.worktree_path && fs.existsSync(t.worktree_path) ? `in its worktree (${t.worktree_path})` : t.branch ? 'on its branch' : 'never started')
         : s.failed ? `worktree kept: ${s.failed}` : `${s.head}${s.wip ? ' (WIP commit)' : ''}`
-      const noted = !note ? '' : note.startsWith('(Written by HQ') ? "HQ's (the engineer couldn't)" : 'yes'
+      const noted = !note ? '' : note.older ? `${note.hq ? "HQ's, " : ''}from ${note.older.by}; ${note.older.last} left none`
+        : note.hq ? "HQ's (the engineer couldn't)" : 'yes'
       const branch = s?.branch && s.branch !== t.branch ? `${t.branch ?? ''} (folder was on ${s.branch})` : t.branch ?? ''
       lines.push(`| ${t.key} ${t.title.replace(/\|/g, '/')} | ${t.status} | ${branch} | ${code} | ${t.pr_url ?? ''} | ${noted} |`)
     }
@@ -261,6 +280,8 @@ export function deleteRows(repoId: string, F: string[], T: string[], A: string[]
   del('asks', 'repo_id = ?', repoId)
   const scopes = [...F.flatMap((f) => [`feature:${f}`, `resume:feature:${f}`]), ...T.flatMap((t) => [`ticket:${t}`, `resume:ticket:${t}`])]
   del('docs', inList('scope', scopes), ...scopes)
+  const tpm = one<Agent>(`SELECT * FROM agents WHERE ${inList('id', A)} AND role = 'tpm' AND repo_id = ? AND feature_id IS NULL ORDER BY started_at DESC`, ...A, repoId)
+  if (tpm) keepLastTpm(repoId, tpm) // Bug 468: the next TPM's lastNote still knows which session ran last
   const slots = [...A, ...T.map((t) => `pending-${t}`)]
   run(`UPDATE worker_slots SET agent_id = NULL WHERE ${inList('agent_id', slots)}`, ...slots)
   del('agents', inList('id', A), ...A)
