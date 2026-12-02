@@ -507,7 +507,7 @@ async function testAndMerge(repo0: Repo, t0: Ticket): Promise<void> {
     if (why.length && getSetting('diff_check', DEFAULTS.diff_check) !== 'off') {
       if (await branchMoved(repo, t, head) || !still()) return // Bug 208: a commit came during the test: none of this merges, so nothing is read
       const work = autoWork(repo.path, gen), page = showing({ repoId: repo.id, ticketId: t.id, what: 'review' })
-      const d = await readDiff({ repoPath: repo.path, base: base.ref, branch: head, criteria: criteriaOf(t), why, test: r.test, output: r.output, signal: work.signal })
+      const d = await readDiff({ repoId: repo.id, repoPath: repo.path, base: base.ref, branch: head, criteria: criteriaOf(t), why, test: r.test, output: r.output, signal: work.signal })
         .finally(() => { work.done(); page.over() })
       if (d === 'stopped' || !still()) return
       setTicket(t.id, { diff_check: JSON.stringify({ ...d, sha: head }) })

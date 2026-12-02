@@ -16,7 +16,7 @@ const { diffCheckLine, diffCheckOf, diffCheckWords, findingLines, planCheckLine,
 
 const calls = (): any[] => { try { return fs.readFileSync(path.join(home, 'fake-checks.jsonl'), 'utf8').trim().split('\n').map((l) => JSON.parse(l)) } catch { return [] } }
 const say = (answer: unknown) => `What the reader reads.\nFAKE-CHECK: ${typeof answer === 'string' ? answer : JSON.stringify(answer)}\n`
-const q = (prompt: string, signal?: AbortSignal) => ask({ system: 'You are a second reader.', prompt, ids: ['A1', 'A2'], other: 'extra', signal })
+const q = (prompt: string, signal?: AbortSignal) => ask({ repoId: null, system: 'You are a second reader.', prompt, ids: ['A1', 'A2'], other: 'extra', signal })
 const gone = (pid: number) => { try { process.kill(pid, 0); return false } catch { return true } }
 
 test('a finding is kept only if it is about a criterion of the ticket or the check\'s own kind, says something, and is one of the first three', () => {

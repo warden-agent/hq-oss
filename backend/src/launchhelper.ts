@@ -111,7 +111,7 @@ async function withPorts(repo: Repo, why: 'first' | 'fix', cur: ReturnType<typeo
   resolveKind(notice(repoId), null)
   let a: Agent
   try {
-    a = await launchAgent({ role: 'launcher', repoId, model: modelFor('launcher'), cwd: repo.path, displayName: `launch ${repo.name}`, worktreeName: name,
+    a = await launchAgent({ role: 'launcher', repoId, model: modelFor('launcher', repoId), cwd: repo.path, displayName: `launch ${repo.name}`, worktreeName: name,
       launchPrompt: prompt(repo, why, parse(cur?.recipe ?? null) ?? (cur?.command ? commandRecipe(cur.command, repo.path) : null), output, ports, tk, reason),
       repoAllowlist: j<string[]>(repo.network_allowlist, []), extraEnv: { PORT: String(ports[0]), HQ_TRY_PORTS: ports.join(' ') } })
   } catch (e) { await removeWorktree(repo.path, wt); throw e }

@@ -67,7 +67,7 @@ export function checkPlan(reviewId: string): void {
   const c = new AbortController(); checking.set(reviewId, c)
   record(rev.id, reviewId, { state: 'checking', since: now() })
   emit({ agentId: rev.agent_id, source: 'system', kind: 'plan_check.started', payload: { review: reviewId, ticket: t.key, round: review.round } })
-  void ask({ system: PLAN_SYSTEM, prompt: planPrompt(criteriaLines(criteria), rev.plan_text), ids: criteria.map((x) => x.id), other: 'extra', signal: c.signal }).then((a) => {
+  void ask({ repoId, system: PLAN_SYSTEM, prompt: planPrompt(criteriaLines(criteria), rev.plan_text), ids: criteria.map((x) => x.id), other: 'extra', signal: c.signal }).then((a) => {
     checking.delete(reviewId)
     // Read again: the call took seconds. The user may have answered it, a newer plan replaced it, the ticket was cancelled, or auto mode went off.
     const cur = getReview(reviewId); if (!cur || cur.status !== 'open') return

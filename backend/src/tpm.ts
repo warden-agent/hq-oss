@@ -75,7 +75,7 @@ async function launch(repoId: string, o: { message?: string | null; cleared?: bo
       // Bug 480: the first session after a Clear is told of it however it starts (HQ's restart, the user's message, Start TPM again)
       board: board(repoId), messages: prev ? lastTalk(repoId) : [], message: o.message, cleared: o.cleared || !!kept, clearedSince: !!kept,
       context: fs.existsSync(path.join(ws, 'CONTEXT.md')), localOnly: localOnly(repo) })
-    const a = await launchAgent({ role: 'tpm', repoId, model: modelFor('tpm'), cwd: ws, displayName: `TPM ${repo.name}`, launchPrompt: prompt, extraFlags: ['--add-dir', repo.path] })
+    const a = await launchAgent({ role: 'tpm', repoId, model: modelFor('tpm', repoId), cwd: ws, displayName: `TPM ${repo.name}`, launchPrompt: prompt, extraFlags: ['--add-dir', repo.path] })
     return took(repoId, a, prev, { why: o.why })
   } finally { starting.delete(repoId) }
 }

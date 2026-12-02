@@ -2,8 +2,8 @@
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { PATHS, PORTS, DEFAULTS, ENGINEER_CACHE, GH_CONFIG_DIR, TURN_WAIT_S, HQ_AWAY_WAIT_S } from './config.ts'
-import { getSetting } from './db.ts'
+import { PATHS, PORTS, DEFAULTS, MODES, modeOr, ENGINEER_CACHE, GH_CONFIG_DIR, TURN_WAIT_S, HQ_AWAY_WAIT_S, type Mode, type ModelKey } from './config.ts'
+import { getSetting, one } from './db.ts'
 import { real, shq } from './util.ts'
 import { BROWSER_TOOLS } from './uitesterrules.ts'
 import { hostProblem } from './downloads.ts'
@@ -122,13 +122,24 @@ export const PLANNER_DISALLOWED = ['Edit', 'Write', 'NotebookEdit', 'Bash', 'Mon
  *  get the rule too, in case that flag ever goes. Checked on the real 2.1.300 and 2.1.322, 2026-11-15. */
 export const STAY_IN_FOLDER = 'Cd(//dev/null/hq-keeps-agents-in-their-own-folder)'
 
-export function modelFor(role: Role, size?: string): string {
-  const m = getSetting('models', DEFAULTS.models)
-  if (role === 'tpm') return m.tpm
-  if (role === 'architect') return m.architect
-  if (role === 'launcher') return (m as Partial<typeof m>).launcher ?? m.engineer_s // saved before the helper existed: the S engineer's
-  if (role === 'tester') return (m as Partial<typeof m>).tester ?? DEFAULTS.models.tester // saved before the tester existed
-  return size === 'S' ? m.engineer_s : m.engineer_ml
+/** This project's mode (the Models menu; migration 49). No project (a call that belongs to none), or one saved before modes: Default. */
+export const modeOf = (repoId: string | null | undefined): Mode =>
+  modeOr(repoId ? one<{ model_mode: string }>('SELECT model_mode FROM repos WHERE id = ?', repoId)?.model_mode : null)
+/** The models HQ's jobs in this project run on: its mode's whole table (config.ts MODES). On Default it is the user's saved `models` setting, as before
+ *  modes: a job that setting doesn't name falls back at the place that asks, as it always did. */
+export function modelsOf(repoId: string | null | undefined): Partial<Record<ModelKey, string>> {
+  const mode = modeOf(repoId)
+  return mode === 'default' ? getSetting('models', DEFAULTS.models) : MODES[mode]
+}
+/** The model a new session of `role` starts on in this project (an engineer's by its ticket's size). Read at each start: a session keeps the model it
+ *  started on, so a change of mode reaches a running agent only through a fresh start (the Models menu offers it). */
+export function modelFor(role: Role, repoId: string | null | undefined, size?: string): string {
+  const m = modelsOf(repoId), d = DEFAULTS.models
+  if (role === 'tpm') return m.tpm ?? d.tpm
+  if (role === 'architect') return m.architect ?? d.architect
+  if (role === 'launcher') return m.launcher ?? m.engineer_s ?? d.engineer_s // saved before the helper existed: the S engineer's
+  if (role === 'tester') return m.tester ?? d.tester // saved before the tester existed
+  return (size === 'S' ? m.engineer_s : m.engineer_ml) ?? (size === 'S' ? d.engineer_s : d.engineer_ml)
 }
 
 const NODE = (): string => fs.existsSync(process.execPath) ? process.execPath : 'node'

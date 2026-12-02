@@ -81,8 +81,8 @@ export const PLAIN = ['--setting-sources', '', '--disable-slash-commands', '--no
 /** Asks a reader once. `system`: who the reader is and its rules. `prompt`: what it reads. `ids`: the ticket's criterion ids, and `other` the one more thing a
  *  finding may be about. An answer is the findings that keep to the rules (keepFindings); `error` is anything else, with why, in words for the user: the
  *  call failed, ran out of time, or answered with something that isn't the answer asked for. `stopped`: `signal` ended it; nothing follows. */
-export async function ask(o: { system: string; prompt: string; ids: string[]; other: string; signal?: AbortSignal }): Promise<Asked> {
-  const model = modelFor('architect')
+export async function ask(o: { repoId: string | null | undefined; system: string; prompt: string; ids: string[]; other: string; signal?: AbortSignal }): Promise<Asked> {
+  const model = modelFor('architect', o.repoId) // the reader's model is its project's mode's (config.ts MODES)
   const c = await call({ args: ['--model', model, '--tools', '', '--strict-mcp-config', '--mcp-config', '{"mcpServers":{}}', ...PLAIN, '--json-schema', SCHEMA, '--system-prompt', o.system],
     prompt: o.prompt, signal: o.signal })
   if (c.kind !== 'result') return c

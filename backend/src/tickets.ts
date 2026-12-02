@@ -174,7 +174,7 @@ async function startEngineer(t: Ticket, opts: { synced?: boolean; quiet?: boolea
   const tests = told && !t.repairs_main ? `\n\n${testCmdNote(told)}` : '' // a repair's spec has the command: it's the one that failed
   const ports = `\n\n${portsNote(slot.env)}` // Bug 259: its own, not another HQ's
   const a = await launchAgent({
-    role: 'engineer', repoId: f.repo_id, featureId: f.id, ticketId: t.id, model: modelFor('engineer', opts.fix || (opts.resume && sentBack(t)) ? 'S' : t.size), cwd: repo.path, displayName: `eng ${t.key}`, launchPrompt: prompt + tests + ports,
+    role: 'engineer', repoId: f.repo_id, featureId: f.id, ticketId: t.id, model: modelFor('engineer', f.repo_id, opts.fix || (opts.resume && sentBack(t)) ? 'S' : t.size), cwd: repo.path, displayName: `eng ${t.key}`, launchPrompt: prompt + tests + ports,
     worktreeName: wtName, size: t.size, repoAllowlist: j<string[]>(repo.network_allowlist, []), editOverrides: j<string[]>(t.edit_overrides, []), extraEnv: slot.env,
     permissionMode: opts.fix ? 'acceptEdits' : opts.resume?.mode ?? 'plan',
   }).catch((e) => { releaseSlot(`pending-${t.id}`); throw e })

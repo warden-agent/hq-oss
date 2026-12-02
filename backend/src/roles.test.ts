@@ -64,7 +64,7 @@ test('the Launch helper: the engineer sandbox, Go and npm caches out of home, no
   assert.deepEqual(flags.slice(0, 5), ['--worktree', 'launch-x', '--restricted', '--tools', 'Bash,Read,Glob,Grep,ToolSearch'])
   for (const t of ['Edit', 'Write', 'Agent', 'WebFetch']) assert.ok(flags.includes(t), t)
   assert.deepEqual(flags.slice(-4), ['--permission-mode', 'default', '--model', 'sonnet'])
-  assert.equal(modelFor('launcher'), 'sonnet')
+  assert.equal(modelFor('launcher', null), 'sonnet')
 })
 
 test('Bug 78: an agent\'s hq server is HQ\'s relay, run by a node that exists, and its config holds the token\'s file, not the token', async () => {

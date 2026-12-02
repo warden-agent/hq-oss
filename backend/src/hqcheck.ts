@@ -242,7 +242,7 @@ async function runCheck(t0: Ticket, repo: Repo, c: HqCheck, own: { stop: AbortCo
       let d = read && !readAgain(read, c.sha) && read.sha === c.sha ? read : null // read already, this very commit: its answer stands, and costs nothing
       if (!d) {
         at('read'); const page = showing(show('review'))
-        const got = await readDiff({ repoPath: repo.path, base: c.base_sha, branch: c.sha, criteria: criteriaOf(cur), why, test: ranTests?.test ?? '(no tests ran)',
+        const got = await readDiff({ repoId: repo.id, repoPath: repo.path, base: c.base_sha, branch: c.sha, criteria: criteriaOf(cur), why, test: ranTests?.test ?? '(no tests ran)',
           output: ranTests?.output ?? '', signal }).finally(() => page.over())
         if (got === 'stopped' || signal.aborted) return stopped()
         d = { ...got, sha: c.sha }; setTicket(t0.id, { diff_check: JSON.stringify(d) })

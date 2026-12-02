@@ -5,7 +5,8 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { WebSocketServer, type WebSocket } from 'ws'
 import { noFiveHourFigure, NO_FIVE_HOUR } from './scheduler.ts'
-import { BIND, PATHS, PORTS, DEFAULTS, CHOICES, ENGINEER_LIMIT, NOTE_CAP, GITHUB_ACCOUNT, uiToken, validSetting } from './config.ts'
+import { BIND, PATHS, PORTS, DEFAULTS, CHOICES, MODES, ENGINEER_LIMIT, NOTE_CAP, GITHUB_ACCOUNT, uiToken, validSetting } from './config.ts'
+import { setMode } from './modes.ts'
 import { homeShort } from './projectname.ts'
 import { q, getSetting, setSetting, now, one } from './db.ts'
 import { bus, emit, patch, type Patch, type HqEvent } from './events.ts'
@@ -94,7 +95,7 @@ function snapshot() {
   const agents = allAgents(); for (const id of extras.keys()) if (!agents.some((a) => a.id === id)) extras.delete(id) // agents too old to show
   return { autoRuns: autoRuns(), repos: repos(), features: features(), tickets: tickets(), agents: agents.map(agentView), messages: messagesForFeature(null, 300), reviews: pageReviews(),
     attention: openAttention(), asks: openAsks(), questions: openQuestions(), settings: Object.fromEntries(q<{ key: string; value: string }>('SELECT key, value FROM settings').map((r) => [r.key,
-      JSON.parse(r.value)])), defaults: { ...DEFAULTS, github_account: GITHUB_ACCOUNT, choices: CHOICES, engineer_limit: ENGINEER_LIMIT, note_cap: NOTE_CAP }, held: heldCount(),
+      JSON.parse(r.value)])), defaults: { ...DEFAULTS, github_account: GITHUB_ACCOUNT, choices: CHOICES, engineer_limit: ENGINEER_LIMIT, note_cap: NOTE_CAP, modes: MODES }, held: heldCount(),
         ports: PORTS, previews: previews(), build: build(), claude: claudeInfo(), testRuns: testRunViews(), maps: mapViews(repos().map((r) => r.id)),
         findings: allFindings(), archive: homeShort(PATHS.archive, process.env.HOME) } // Bug 224: where Clear and Remove put HQ's notes
 }
@@ -135,6 +136,7 @@ async function api(req: http.IncomingMessage, url: URL, res: http.ServerResponse
       try { const r = await messageTpm(r1, String(body.body ?? '')); return json(res, 200, { agent: agentView(r.agent), message: r.message }) } catch (e) { return json(res, 409, { error: (e as Error).message }) }
     }
     if (r0 === 'repos' && r1 && r2 === 'restart-tpm' && req.method === 'POST') { try { return json(res, 200, agentView(await restartTpm(r1, { why: 'ui' }))) } catch (e) { return json(res, 409, { error: (e as Error).message }) } }
+    if (r0 === 'repos' && r1 && r2 === 'mode' && req.method === 'POST') { try { return json(res, 200, setMode(r1, body.mode)) } catch (e) { return json(res, 409, { error: (e as Error).message }) } }
     if (r0 === 'repos' && r1 && r2 === 'auto' && req.method === 'POST') { try { return json(res, 200, await setAuto(r1, !!body.on)) } catch (e) { return json(res, 409,
       { error: (e as Error).message }) } }
     if (r0 === 'repos' && r1 && r2 === 'around' && req.method === 'POST') { try { return json(res, 200, { around: await repoAroundProject(r1) }) }

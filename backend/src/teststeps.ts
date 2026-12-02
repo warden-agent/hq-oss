@@ -7,8 +7,8 @@
 // (teststepsstore.ts). The user's own test command always comes first and never starts a helper.
 import fs from 'node:fs'
 import path from 'node:path'
-import { DEFAULTS } from './config.ts'
-import { getSetting, q } from './db.ts'
+import { q } from './db.ts'
+import { modelsOf } from './roles.ts'
 import { emit } from './events.ts'
 import { attention, resolveKind } from './attention.ts'
 import { getRepo, getTicket, notClearing, type Repo } from './records.ts'
@@ -33,8 +33,9 @@ const notice = (repoId: string, good = false) => `${good ? 'repo_teststeps_ok' :
 /** One notice about a project's test steps at a time. Steps that were checked and saved are good news, so they have a kind of their own. */
 const tell = (repoId: string, detail: string, good = false): void => { resolveKind(notice(repoId, !good), null); attention(notice(repoId, good), detail) }
 const untell = (repoId: string): void => { resolveKind(notice(repoId), null); resolveKind(notice(repoId, true), null) }
-/** The helper's model: Sonnet, unless the user has set one for it (six layouts on real sessions, 2026-11-25: Sonnet's steps passed HQ's check). */
-const model = (): string => (getSetting('models', DEFAULTS.models) as Record<string, string>).test_steps ?? 'sonnet'
+/** The helper's model: Sonnet in every mode, unless on Default the user has set one for it (six layouts on real sessions, 2026-11-25: Sonnet's steps
+ *  passed HQ's check). */
+const model = (repoId: string): string => modelsOf(repoId).test_steps ?? 'sonnet'
 const live = (agentId: string | null | undefined): Agent | undefined => { const a = agentId ? getAgent(agentId) : undefined; return a && a.status !== 'exited' ? a : undefined }
 /** The project whose test steps this agent works on. */
 function repoOfAgent(agentId: string): string | null {
@@ -117,7 +118,7 @@ async function startOne(repoId: string, o: Start): Promise<StepsFile> {
   untell(repoId)
   let a: Agent
   try {
-    a = await launchAgent({ role: 'launcher', repoId, model: model(), cwd: repo.path, displayName: `test steps ${repo.name}`, worktreeName: name,
+    a = await launchAgent({ role: 'launcher', repoId, model: model(repoId), cwd: repo.path, displayName: `test steps ${repo.name}`, worktreeName: name,
       launchPrompt: prompt(repo, why, gap, f.steps, o.ticketId ? getTicket(o.ticketId)?.key ?? null : null, o.install), repoAllowlist: j<string[]>(repo.network_allowlist, []) }) // it tries installs
   } catch (e) { await removeWorktree(repo.path, wt); throw e }
   const next = update(repoId, (x) => ({ ...x, job: { agent_id: a.id, worktree: wt, saves: 0, state: 'working', started_at: Date.now(), sha, why, ticket_id: o.ticketId ?? null,

@@ -27,6 +27,8 @@ export type Repo = {
   /** Bug 389: coming back to it is still picking up its parked agents (since then); a restart finishes it. */
   resuming_at: number | null
   /** Auto mode: on or off, why it stopped, why it's waiting, and the user's own test command. */
+  /** Which models its agents and HQ's checks run on (config.ts MODES): base, default or pro. */
+  model_mode: string
   auto_mode: number; auto_stopped_why: string | null; auto_waiting: string | null; test_cmd: string | null; test_cmd_proposed: string | null
   /** Bug 107: the saved test command Claude Code refused in an engineer's session, as JSON (auto.ts Refused). It goes when the command changes. */
   test_cmd_refused: string | null

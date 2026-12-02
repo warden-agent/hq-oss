@@ -285,6 +285,15 @@ export function freshConfirm(s: State, who: string[]): Promise<boolean> {
     body: `${many ? 'Each one stops' : 'It stops'} what ${many ? 'it is' : 'it\'s'} doing now, writes a short handoff note, and its session ends. `
       + (wait ? 'The work then waits until you press Resume.' : 'A new session picks up from the note right away, with a clean context.') })
 }
+/** HQ's confirm before the Models menu moves running agents onto the project's mode (Mode.tsx): each has a fresh start now, and a new session takes over
+ *  at once whatever the "After Fresh start" setting says, since the user asked for the switch, not for a pause. `cant`: the ones left as they are, with why. */
+export function modeConfirm(who: string[], cant: string[], mode: string): Promise<boolean> {
+  const many = who.length > 1
+  return ask({ title: `Switch ${many ? `${who.length} agents` : who[0]} to ${mode}'s model${many ? 's' : ''} now?`, go: many ? `Switch ${who.length} now` : 'Switch now', apps: [],
+    parks: many ? who : [], stays: cant, staysHead: `${cant.length > 1 ? 'These stay' : 'This one stays'} on the model ${cant.length > 1 ? 'they' : 'it'} started with for now:`, leaving: null,
+    body: `${many ? 'Each one stops' : 'It stops'} what ${many ? 'it is' : 'it\'s'} doing now, writes a short handoff note, and its session ends. `
+      + `A new session picks up from the note right away, on the new model. That usually takes under a minute, and the step ${many ? 'each' : 'it'} was in the middle of is done again.` })
+}
 
 /** The box's link to GitHub's own "open a pull request" form; HQ's words for a refused PR name it (mergewatch.ts makePr). */
 export const CREATE_PR = 'Create PR ↗'

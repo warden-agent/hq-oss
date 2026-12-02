@@ -9,7 +9,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { createRequire } from 'node:module'
 import { DEFAULTS, PATHS } from './config.ts'
-import { getSetting } from './db.ts'
+import { modelsOf } from './roles.ts'
 import { call, PLAIN } from './checker.ts'
 import { appSpec, blocked, browsersPrefix, prepareApp, startWhy, type LookPlan } from './smoke.ts'
 import { cleanEnv, inCheckout, ownTmp, runSandboxed, sandboxCommand } from './testrun.ts'
@@ -25,8 +25,8 @@ const require = createRequire(import.meta.url)
 /** HQ's own MCP SDK and zod, for the sandboxed server to import by path (the checkout it runs in has neither). */
 const sdk = (): string => { const p = require.resolve('@modelcontextprotocol/sdk/server/mcp.js'), at = '@modelcontextprotocol/sdk'; return p.slice(0, p.indexOf(at) + at.length) }
 const zod = (): string => path.dirname(require.resolve('zod'))
-/** The tester's model: the small engineer's, unless the user has set one for it. */
-export const testerModel = (): string => { const m = getSetting('models', DEFAULTS.models) as typeof DEFAULTS.models & { tester?: string }; return m.tester ?? m.engineer_s }
+/** The tester's model in this project: its mode's; on Default the small engineer's, unless the user has set one for it. */
+export const testerModel = (repoId: string): string => { const m = modelsOf(repoId); return m.tester ?? m.engineer_s ?? DEFAULTS.models.engineer_s }
 
 type Out = { started: boolean | null; why: string | null; actions: { tool: string; ok: boolean }[]; report: unknown }
 /** The command Claude Code starts the browser tools with: HQ's test sandbox around the MCP server, in `wt`, with the clean environment a test run gets
@@ -50,7 +50,7 @@ export function tryFeature(o: { repoPath: string; repoId: string; sha: string; p
     const out = path.join(wt, '.hq-tester.json'), own = ownTmp()
     try {
       const servers = { mcpServers: { browse: { type: 'stdio', ...serverCommand(wt, plan, out, own.tmp) } } }
-      const m = testerModel(), today = new Date().toISOString().slice(0, 10)
+      const m = testerModel(o.repoId), today = new Date().toISOString().slice(0, 10)
       const c = await call({ args: ['--model', m, '--tools', '', '--strict-mcp-config', '--mcp-config', JSON.stringify(servers), '--allowedTools', TOOLS, ...PLAIN, '--system-prompt', TESTER_SYSTEM],
         prompt: testerPrompt(f, TESTER_ACTIONS, today), signal, timeoutMs: TIMEOUT_MS, env: { HQ_TESTER_OUT: out } }) // HQ_TESTER_OUT: for the e2e's stand-in, which has no MCP
       if (c.kind === 'stopped') return 'stopped'

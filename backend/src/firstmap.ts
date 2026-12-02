@@ -105,7 +105,7 @@ async function writeFirst(repoId: string, p: LookPlan, stop: AbortSignal): Promi
     try {
       const more = { mode: 'map', rules: RULES, cap: MAP_ACTIONS, pageMax: PAGE_MAX }
       const servers = { mcpServers: { browse: { type: 'stdio', ...serverCommand(wt, got.plan, out, own.tmp, more) } } }
-      const c = await call({ args: ['--model', testerModel(), '--tools', '', '--strict-mcp-config', '--mcp-config', JSON.stringify(servers), '--allowedTools', TOOLS, ...PLAIN,
+      const c = await call({ args: ['--model', testerModel(repoId), '--tools', '', '--strict-mcp-config', '--mcp-config', JSON.stringify(servers), '--allowedTools', TOOLS, ...PLAIN,
         '--system-prompt', MAPPER_SYSTEM], prompt: mapperPrompt(MAP_ACTIONS, new Date().toISOString().slice(0, 10)), signal, timeoutMs: TIMEOUT_MS, env: { HQ_TESTER_OUT: out } })
       if (c.kind === 'stopped' || stop.aborted) return 'stopped'
       let seen: Out | null = null; try { seen = JSON.parse(fs.readFileSync(out, 'utf8')) as Out } catch { /* the server never wrote one */ }

@@ -237,6 +237,10 @@ UPDATE repos SET clear_tpm_was_on = 1 WHERE clearing_at IS NOT NULL AND EXISTS (
 // Migration 48 (Bug 195): when HQ cut one of this agent's own turns short because its role is paused (pause.ts stopForPause). It is owed HQ's "carry on"
 // when the role is resumed, which clears it; an agent that was idle when the pause came is owed nothing. NULL: not stopped by a pause.
 `ALTER TABLE agents ADD COLUMN pause_stopped_at INTEGER;`,
+// Migration 49 (modes): which models a project's agents and HQ's checks run on (config.ts MODES: base, default, pro), the user's pick in the Models menu.
+// Every project from before is on Default, which is what HQ ran until now. An agent keeps the mode its session started under, so the page can tell which
+// running agents a later change of mode hasn't reached (NULL: started before modes, so on Default's models).
+`ALTER TABLE repos ADD COLUMN model_mode TEXT NOT NULL DEFAULT 'default'; ALTER TABLE agents ADD COLUMN model_mode TEXT;`,
 ]
 
 /** Applies the migrations not applied yet, up to `until` (all of them by default; tests replay one on its own). */

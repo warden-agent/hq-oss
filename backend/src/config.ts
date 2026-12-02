@@ -72,6 +72,9 @@ export const DEFAULTS = {
   takeover_lock_s: 120,
   batch_receive_s: 30, // a batch the mod hasn't reported getting by then is handed out again
   opusplan_switch_window_s: 15,
+  // The mode a new project starts on: the one the user picked last, for any project (modes.ts). So someone who works on Base isn't handed an Opus TPM by
+  // the next project they add. `models` above is Default's table; on Default, a saved `models` setting still comes first, as before modes
+  model_mode: 'default',
   test_timeout_min: 15, // auto mode's test of a finished ticket on main
   heavy_at_once: 1, // builds and full test runs at the same time on this machine, engineers' and HQ's own together (Bug 76)
   app_look: 'on', // auto mode opens the app in a headless browser before each merge (smoke.ts); 'off': it merges on the tests alone
@@ -97,8 +100,29 @@ export function bashLimitMs(timeout: unknown): number {
   return Math.min(Math.max(Number(timeout) || def, 1000), max)
 }
 
+/** A project's mode: which Claude models its agents and HQ's own checks run on. The user picks one per project (the Models menu); nothing else differs. */
+export type Mode = 'base' | 'default' | 'pro'
+export const MODE_NAMES: readonly Mode[] = ['base', 'default', 'pro']
+/** Every job HQ picks a model for. `architect` is the reader of the plan check and the change check (checker.ts), `checker` the backend checker's,
+ *  `launcher` the Launch helper's, `test_steps` and `test_setup` the two test helpers', `tester` the ticket check's and the UI tester's. */
+export type ModelKey = 'tpm' | 'architect' | 'engineer_s' | 'engineer_ml' | 'launcher' | 'tester' | 'test_steps' | 'test_setup' | 'checker'
+/** Each mode's models, the owner's picks (2026-12-02). Default is what HQ ran before there were modes. Base has no Opus anywhere, for a small Claude plan:
+ *  an M/L engineer still plans first, on Sonnet. Pro plans on Fable and builds on Opus: Claude Code 2.1.322 has no setting that plans on one and builds on
+ *  the other besides `opusplan` (Opus, then Sonnet), so a Pro engineer plans and builds on Opus. No Haiku in any mode: not good enough to build with. The
+ *  small helpers stay on Sonnet (the test steps helper's steps were checked on Sonnet only). */
+export const MODES: Record<Mode, Record<ModelKey, string>> = {
+  base: { tpm: 'sonnet', architect: 'sonnet', engineer_s: 'sonnet', engineer_ml: 'sonnet', launcher: 'sonnet', tester: 'sonnet', test_steps: 'sonnet',
+    test_setup: 'sonnet', checker: 'sonnet' },
+  default: { ...DEFAULTS.models, test_steps: 'sonnet', test_setup: 'opus', checker: 'opus' },
+  pro: { tpm: 'fable', architect: 'fable', engineer_s: 'opus', engineer_ml: 'opus', launcher: 'sonnet', tester: 'sonnet', test_steps: 'sonnet',
+    test_setup: 'opus', checker: 'opus' },
+}
+/** The mode in `v`, or Default for anything else (a project saved before modes, a value nobody should have stored). */
+export const modeOr = (v: unknown): Mode => MODE_NAMES.find((m) => m === v) ?? 'default'
+
 /** Settings the user picks from a short list (the UI offers only these, and the API takes nothing else). */
 export const CHOICES: Record<string, readonly (string | number)[]> = {
+  model_mode: MODE_NAMES,
   context_limit: [100_000, 150_000, 200_000], context_action: ['warn', 'auto'], after_fresh_start: ['continue', 'wait'], app_look: ['on', 'off'],
   plan_check: ['on', 'off'], diff_check: ['on', 'off'], tester: ['on', 'off'], replan_on_change: ['on', 'off'], sandbox_system_certs: ['off', 'on'],
 }

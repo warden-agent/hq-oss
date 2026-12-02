@@ -2,12 +2,12 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import { execFile } from 'node:child_process'
-import { GH_CONFIG_DIR, GITHUB_ACCOUNT } from './config.ts'
+import { DEFAULTS, GH_CONFIG_DIR, GITHUB_ACCOUNT, modeOr } from './config.ts'
 import { attention, resolveKind } from './attention.ts'
 import { findRepos, repoAround, repoRoot, syncCheckout, type RepoCandidate } from './reposync.ts'
 import { canPush } from './github.ts'
 import { pickFolder } from './picker.ts'
-import { one, run, now } from './db.ts'
+import { getSetting, one, run, now } from './db.ts'
 import { bus, emit, patch } from './events.ts'
 import { id } from './util.ts'
 import { getRepo, localOnly, repos, syncBlocks, type Repo } from './records.ts'
@@ -35,8 +35,9 @@ export async function addRepo(p: string, name?: string): Promise<Repo> {
   const existing = repoAt(root); if (existing) return syncRepo(existing.id)
   if (!(await git(root, 'rev-parse', '--verify', '--quiet', 'HEAD').catch(() => ''))) await startCommit(root, 'Start') // worktrees need a commit
   const r = { id: id('repo'), name: name ?? path.basename(root), path: root, default_branch: 'main' }
-  run('INSERT INTO repos(id, name, path, remote, default_branch, context_doc_path, network_allowlist, ignore_patterns, created_at, next_ticket) VALUES (?,?,?,?,?,?,?,?,?,?)',
-    r.id, r.name, r.path, null, 'main', null, '[]', '[]', now(), await nextFree(root))
+  // it starts on the mode the user picked last, for any project (modes.ts): someone on Base isn't handed an Opus TPM by the next project they add
+  run('INSERT INTO repos(id, name, path, remote, default_branch, context_doc_path, network_allowlist, ignore_patterns, created_at, next_ticket, model_mode) VALUES (?,?,?,?,?,?,?,?,?,?,?)',
+    r.id, r.name, r.path, null, 'main', null, '[]', '[]', now(), await nextFree(root), modeOr(getSetting('model_mode', DEFAULTS.model_mode)))
   patch('repo', r.id, getRepo(r.id) as unknown as Record<string, unknown>)
   return syncRepo(r.id)
 }

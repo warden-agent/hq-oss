@@ -68,14 +68,14 @@ export const readReport = (findings: Finding[]): string => `What the reader foun
 
 /** Asks the reader about a ticket's changes, once. The record HQ keeps: nothing found, the findings that send it back, or why nobody could be asked.
  *  `stopped`: `signal` ended it (auto mode went off or stopped): nothing follows. */
-export async function readDiff(o: { repoPath: string; base: string; branch: string; criteria: Criterion[]; why: string[]; test: string; output: string; signal: AbortSignal }):
+export async function readDiff(o: { repoId: string; repoPath: string; base: string; branch: string; criteria: Criterion[]; why: string[]; test: string; output: string; signal: AbortSignal }):
   Promise<DiffCheck | 'stopped'> {
   let diff: string
   try { diff = await diffFor(o.repoPath, o.base, o.branch) } catch (e) {
     return { state: 'unchecked', at: now(), why: o.why, error: `HQ couldn't work out its changes (${(e as Error).message.split('\n')[0]})` }
   }
   if (o.signal.aborted) return 'stopped'
-  const a = await ask({ system: DIFF_SYSTEM, prompt: diffPrompt({ criteria: o.criteria, diff, test: o.test, output: o.output }), ids: o.criteria.map((c) => c.id), other: 'bug', signal: o.signal })
+  const a = await ask({ repoId: o.repoId, system: DIFF_SYSTEM, prompt: diffPrompt({ criteria: o.criteria, diff, test: o.test, output: o.output }), ids: o.criteria.map((c) => c.id), other: 'bug', signal: o.signal })
   if (a.kind === 'stopped') return 'stopped'
   if (a.kind === 'error') return { state: 'unchecked', at: now(), why: o.why, error: `the reader couldn't be asked (${a.why})` }
   const cost = { at: now(), ms: a.ms, tokens: a.tokens, model: a.model }

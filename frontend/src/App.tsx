@@ -25,6 +25,7 @@ import { useAlerts } from './alerts'
 import { AlertsLine } from './AlertsLine'
 import { askedWho, claudeLine, clearingPlan, goodNews, hqAnswersPlan, keysText, splitNeeds, ticketQuestion, turnQuestionText, uncountedQuestions, yourTurn, type Need } from './needs.ts'
 import { AutoBanner, AutoDialog, AutoSwitch, DoRestBtn, LastRunBtn } from './Auto'
+import { ModeMenu } from './Mode'
 import { Events } from './Events'
 import { MapBtn } from './FeatureMap'
 import { eventLog } from './eventlog.ts'
@@ -199,6 +200,7 @@ export default function App() {
         <ParallelLimit state={all!} /* the limit counts engineers in every repo */ />
         <TestLimit state={all!} />
         {repo && <AutoSwitch all={all!} repo={repo} />}
+        {repo && <ModeMenu state={state} repo={repo} />}
         {repo && <LastRunBtn all={all!} repo={repo} />}
         {repo && <MapBtn all={all!} repo={repo} />}
         <TestingNow state={state} />

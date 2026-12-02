@@ -7,8 +7,8 @@
 // recording folders added and nothing else in reach.
 // Spike on the real 2.1.322, 2026-11-17: with `--tools Read,Grep,Glob` there is no Bash, Edit or Write; Read inside the working folder works, and Read of
 // ~/.hq/ui-token or any other file outside it is refused ("Claude requested permissions to read …") as a permission denial; structured output still works.
-import { DEFAULTS } from './config.ts'
-import { getSetting, q } from './db.ts'
+import { q } from './db.ts'
+import { modelsOf } from './roles.ts'
 import { call, PLAIN } from './checker.ts'
 import { criteriaOf } from './criteria.ts'
 import { features, tickets, type Repo, type Ticket } from './records.ts'
@@ -21,8 +21,8 @@ import type { Fresh, Source } from './findingrules.ts'
 export const BATCH = Number(process.env.HQ_CHECK_BATCH) || 8
 const TIMEOUT_MS = (Number(process.env.HQ_BACKEND_CHECK_TIMEOUT_S) || 900) * 1000
 const MAX_CRITERIA = 80, MAX_ROWS = 120, MAX_PER_SCENARIO = 3
-/** The checker's model: Opus, unless the user has set one for it. */
-const model = (): string => (getSetting('models', DEFAULTS.models) as Record<string, string>).checker ?? 'opus'
+/** The checker's model in this project: its mode's; on Default Opus, unless the user has set one for it. */
+const model = (repoId: string): string => modelsOf(repoId).checker ?? 'opus'
 
 const repoTickets = (repoId: string): Ticket[] => features().filter((f) => f.repo_id === repoId && f.status !== 'cancelled').flatMap((f) => tickets(f.id))
 /** Main as the run leaves it. */
@@ -112,7 +112,7 @@ export async function checkRun(repo: Repo, runId: string, scenarios: ScenarioRun
   const criteria = backendCriteria(repo.id), names = criteria.map((c) => c.name), dec = decisions(repo.id), endpoints = inputs().endpoints(repo.id), sha = await ref(repo)
   const r = await inCheckout(repo.path, sha, 'checker', gen, { repoId: repo.id, ticketId: null, what: 'checker' }, async (wt, signal) => {
     for (let i = 0; i < have.length; i += BATCH) {
-      const batch = have.slice(i, i + BATCH), m = model()
+      const batch = have.slice(i, i + BATCH), m = model(repo.id)
       const c = await call({ cwd: wt, signal, timeoutMs: TIMEOUT_MS, prompt: checkerPrompt({ criteria, decisions: dec, endpoints, batch }),
         args: ['--model', m, '--tools', 'Read,Grep,Glob', '--strict-mcp-config', '--mcp-config', '{"mcpServers":{}}', ...batch.flatMap((b) => ['--add-dir', b.rec.dir]),
           ...PLAIN, '--json-schema', SCHEMA, '--system-prompt', CHECKER_SYSTEM] })
@@ -140,7 +140,7 @@ export async function checkReplay(repo: Repo, o: { criterion: Named | null; what
     goal: `Before the fix: ${o.what}. Should be: ${o.expected}` }, steps: o.steps, findings: [], recording: o.rec.id, outcome: 'ok' }
   const c = await call({ signal, timeoutMs: TIMEOUT_MS, prompt: checkerPrompt({ criteria: o.criterion ? [o.criterion] : [{ name: 'RULE', text: o.expected }], decisions: [],
     endpoints: inputs().endpoints(repo.id),
-    batch: [{ run: s, rec: o.rec }] }), args: ['--model', model(), '--tools', 'Read,Grep,Glob', '--strict-mcp-config', '--mcp-config', '{"mcpServers":{}}', '--add-dir', o.rec.dir,
+    batch: [{ run: s, rec: o.rec }] }), args: ['--model', model(repo.id), '--tools', 'Read,Grep,Glob', '--strict-mcp-config', '--mcp-config', '{"mcpServers":{}}', '--add-dir', o.rec.dir,
     ...PLAIN, '--json-schema', SCHEMA, '--system-prompt', CHECKER_SYSTEM] })
   if (c.kind === 'stopped') return 'stopped'
   if (c.kind === 'error') return { result: 'unknown', why: `the checker couldn't judge the replay (${c.why})` }

@@ -7,7 +7,7 @@ import { db, one, q, run, now } from './db.ts'
 import { bus, emit, patch, type Patch } from './events.ts'
 import { id, sha, shq } from './util.ts'
 import * as tmux from './tmux.ts'
-import { buildMcp, buildSettings, roleFlags, rolePromptPath, HOOK_HEADER_FILE, hookHeaderLine, type Role } from './roles.ts'
+import { buildMcp, buildSettings, modeOf, roleFlags, rolePromptPath, HOOK_HEADER_FILE, hookHeaderLine, type Role } from './roles.ts'
 import { ensureTrusted } from './trust.ts'
 import { resolveEndedAgent, resolveKind } from './attention.ts'
 import { settleEnded } from './allowhosts.ts'
@@ -16,6 +16,8 @@ import { agentChanged } from './wake.ts'
 
 export type Agent = {
   id: string; role: Role; repo_id: string | null; feature_id: string | null; ticket_id: string | null; review_request_id: string | null; model_alias: string; model_live: string | null
+  /** The project's mode as this session started (its model is that mode's): base, default or pro. NULL: started before modes. */
+  model_mode: string | null
   claude_session_id: string | null; transcript_path: string | null; tmux_session: string; cwd: string; token_hash: string; token_revoked_at: number | null
   status: string; in_plan_mode: number; last_event_at: number | null; takeover_locked_until: number | null; mod_seen_at: number | null; last_gate_allow_at: number | null
   paused_reason: string | null; started_at: number; ended_at: number | null; exit_code: number | null; launch_prompt: string | null; display_name: string | null
@@ -102,8 +104,9 @@ export async function launchAgent(spec: LaunchSpec): Promise<Agent> {
   const script = ['#!/bin/bash', ...Object.entries(env).map(([k, v]) => `export ${k}=${shq(v)}`), `cd ${shq(spec.cwd)}`, `exec ${shq(CLAUDE_BIN)} ${flags.map(shq).join(' ')}`].join('\n') + '\n'
   const scriptPath = path.join(dir, 'launch.sh'); fs.writeFileSync(scriptPath, script, { mode: 0o700 })
   const t = now()
-  run(`INSERT INTO agents(id, role, repo_id, feature_id, ticket_id, review_request_id, model_alias, claude_session_id, tmux_session, cwd, token_hash, status, in_plan_mode, started_at, launch_prompt, display_name)
-       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`, agentId, spec.role, spec.repoId ?? null, spec.featureId ?? null, spec.ticketId ?? null, spec.reviewRequestId ?? null, spec.model, sessionId, tmuxName(agentId), spec.cwd, sha(token), 'launching',
+  run(`INSERT INTO agents(id, role, repo_id, feature_id, ticket_id, review_request_id, model_alias, model_mode, claude_session_id, tmux_session, cwd, token_hash, status, in_plan_mode, started_at,
+       launch_prompt, display_name) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`, agentId, spec.role, spec.repoId ?? null, spec.featureId ?? null, spec.ticketId ?? null,
+       spec.reviewRequestId ?? null, spec.model, modeOf(spec.repoId), sessionId, tmuxName(agentId), spec.cwd, sha(token), 'launching',
        spec.role === 'engineer' && spec.permissionMode !== 'acceptEdits' ? 1 : 0, t, spec.launchPrompt, spec.displayName)
   run('INSERT INTO sessions(id, agent_id, claude_session_id, started_at) VALUES (?,?,?,?)', id('ses'), agentId, sessionId, t)
   run('INSERT INTO batches(id, agent_id, text, created_at, method) VALUES (?,?,?,?,?)', id('B'), agentId, spec.launchPrompt, t, 'launch')

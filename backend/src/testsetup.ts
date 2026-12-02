@@ -6,8 +6,7 @@
 // Engineers change it with update_test_setup when a ticket changes the backend; HQ applies that when the ticket merges, and checks it again.
 import fs from 'node:fs'
 import path from 'node:path'
-import { DEFAULTS } from './config.ts'
-import { getSetting } from './db.ts'
+import { modelsOf } from './roles.ts'
 import { emit, type HqEvent } from './events.ts'
 import { attention, resolveKind } from './attention.ts'
 import { getFeature, getRepo, getTicket, notClearing, type Repo } from './records.ts'
@@ -27,8 +26,8 @@ const notice = (repoId: string, good = false) => `${good ? 'repo_testsetup_ok' :
 /** One notice about a project's test setup at a time. A checked, saved setup is good news (green, Bug 251), so it has a kind of its own. */
 const tell = (repoId: string, detail: string, good = false): void => { resolveKind(notice(repoId, !good), null); attention(notice(repoId, good), detail) }
 const untell = (repoId: string): void => { resolveKind(notice(repoId), null); resolveKind(notice(repoId, true), null) }
-/** The setup helper's model: Opus, unless the user has set one for it. */
-const model = (): string => (getSetting('models', DEFAULTS.models) as Record<string, string>).test_setup ?? 'opus'
+/** The setup helper's model in this project: its mode's; on Default Opus, unless the user has set one for it. */
+const model = (repoId: string): string => modelsOf(repoId).test_setup ?? 'opus'
 const live = (agentId: string | null | undefined): Agent | undefined => { const a = agentId ? getAgent(agentId) : undefined; return a && a.status !== 'exited' ? a : undefined }
 /** The project whose setup this agent works on. */
 function repoOfAgent(agentId: string): string | null {
@@ -64,7 +63,7 @@ async function startOne(repoId: string): Promise<ReturnType<typeof setupState>> 
   untell(repoId)
   let a: Agent
   try {
-    a = await launchAgent({ role: 'launcher', repoId, model: model(), cwd: repo.path, displayName: `test setup ${repo.name}`, worktreeName: name,
+    a = await launchAgent({ role: 'launcher', repoId, model: model(repoId), cwd: repo.path, displayName: `test setup ${repo.name}`, worktreeName: name,
       launchPrompt: prompt(repo, f.setup ? 'again' : 'first', f.setup), localOnly: true }) // localhost only: it reads code and tries commands, it downloads nothing
   } catch (e) { await removeWorktree(repo.path, wt); throw e }
   update(repoId, (x) => ({ ...x, job: { agent_id: a.id, worktree: wt, saves: 0, state: 'working', started_at: Date.now() }, ended: null }))

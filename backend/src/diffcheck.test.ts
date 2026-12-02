@@ -78,7 +78,7 @@ const C = [{ id: 'A1', kind: 'backend' as const, text: 'add(2, 3) gives 5.' }]
 /** A read of the ticket branch after one more commit of `text` (the stand-in answers what a `FAKE-CHECK:` line in the diff says). */
 async function read(text: string, criteria = C, signal = new AbortController().signal) {
   sh('checkout', '-q', 'ticket'); write('notes.txt', `${text}\n`); sh('add', '.'); sh('commit', '-qm', 'notes'); sh('checkout', '-q', 'main')
-  return readDiff({ repoPath: dir, base: 'refs/heads/main', branch: 'refs/heads/ticket', criteria, why: ['it is a size M ticket'], test: 'npm test', output: 'ℹ pass 2', signal })
+  return readDiff({ repoId: 'repo-x', repoPath: dir, base: 'refs/heads/main', branch: 'refs/heads/ticket', criteria, why: ['it is a size M ticket'], test: 'npm test', output: 'ℹ pass 2', signal })
 }
 const say = (verdict: string, ...f: [string, string][]) => `FAKE-CHECK: ${JSON.stringify({ verdict, findings: f.map(([about, problem]) => ({ about, problem })) })}`
 test('a read ends one of four ways: nothing found, findings that send it back, nobody could be asked, or stopped', async () => {
@@ -95,7 +95,7 @@ test('a read ends one of four ways: nothing found, findings that send it back, n
   const stop = new AbortController(), n = calls().length, going = read('FAKE-CHECK: hang', C, stop.signal)
   for (const end = Date.now() + 3000; calls().length === n && Date.now() < end;) await new Promise((r) => setTimeout(r, 50))
   stop.abort(); assert.equal(await going, 'stopped')
-  const none = await readDiff({ repoPath: dir, base: 'refs/heads/main', branch: 'refs/heads/gone', criteria: C, why: [], test: 'npm test', output: '', signal: new AbortController().signal })
+  const none = await readDiff({ repoId: 'repo-x', repoPath: dir, base: 'refs/heads/main', branch: 'refs/heads/gone', criteria: C, why: [], test: 'npm test', output: '', signal: new AbortController().signal })
   assert.ok(none !== 'stopped' && none.state === 'unchecked'); assert.match(none.error, /^HQ couldn't work out its changes \(/); assert.equal(calls().length, n + 1) // nobody was asked
 })
 test.after(() => fs.rmSync(dir, { recursive: true, force: true }))

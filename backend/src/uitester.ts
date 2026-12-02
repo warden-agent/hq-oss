@@ -81,7 +81,7 @@ function pruneRecordings(repoId: string): void {
  *  the host with the app under it, each session with its browser) ends with it, however it ends. */
 export async function runUiTest(o: RunInput): Promise<UiTest | 'stopped'> {
   if (process.platform !== 'darwin') return skipped('the UI tester runs on macOS only for now: its browser\'s sandbox is macOS\'s')
-  const model = modelFor('tester'), began = Date.now(), map = featureMap(o.repoId), news = whatsNew(o.tickets)
+  const model = modelFor('tester', o.repoId), began = Date.now(), map = featureMap(o.repoId), news = whatsNew(o.tickets)
   const onlyNew = !!o.onlyNew, count = scenariosFor(news.ids.length, onlyNew)
   let tokens = 0, cost = 0
   // A step that ends untried once the plan was paid for keeps what it cost (Bug 380), for the check's results and the run's summary
