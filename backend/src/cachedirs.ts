@@ -6,6 +6,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { createHash } from 'node:crypto'
 import { ENGINEER_CACHE } from './config.ts'
+import { HQ_FOLDERS } from './names.ts'
 import { real } from './util.ts'
 
 const myUid = (): number => process.getuid?.() ?? 0
@@ -52,15 +53,21 @@ export function projectCache(repoPath: string, part: '' | 'off' = ''): string {
   if (why) throw new Error(words(d, why))
   return d
 }
-/** The project a sandboxed run belongs to, from the folder HQ starts it in: a test checkout HQ made in the project (`<repo>/.claude/worktrees/hq-test-*`,
- *  testrun.ts testWorktree), or a folder inside one (a workspace member's install). null for any other folder: such a run gets no shared cache. */
-export function runProject(cwd: string): string | null {
-  for (let d = path.resolve(cwd); d !== path.dirname(d); d = path.dirname(d)) {
-    const up = path.dirname(d)
-    if (path.basename(d).startsWith('hq-test-') && path.basename(up) === 'worktrees' && path.basename(path.dirname(up)) === '.claude') return path.dirname(path.dirname(up))
+/** The test checkout HQ made that a sandboxed run is in (`<repo>/.claude/worktrees/hq-test-*`, testrun.ts testWorktree), at its top or in any folder under it
+ *  (a workspace member's install, `<top>/web`), and the project's main checkout (`repo`), from the path alone. Bug 540: the outermost such folder on the
+ *  path: below the checkout's top every name is the branch's (a part's folder could be `x/.claude/worktrees/hq-test-y`), and the rules built on this hide
+ *  the main checkout. null for any other folder, and for a main checkout that would be the root folder. */
+export function testCheckoutOf(cwd: string): { top: string; repo: string } | null {
+  const parts = path.resolve(cwd).split(path.sep)
+  for (let i = 2; i + 2 < parts.length; i++) {
+    if (parts[i] === '.claude' && parts[i + 1] === 'worktrees' && parts[i + 2]!.startsWith(HQ_FOLDERS.test)) {
+      return { top: parts.slice(0, i + 3).join(path.sep), repo: parts.slice(0, i).join(path.sep) }
+    }
   }
   return null
 }
+/** The project a sandboxed run belongs to, from the folder HQ starts it in (testCheckoutOf): null for any other folder: such a run gets no shared cache. */
+export const runProject = (cwd: string): string | null => testCheckoutOf(cwd)?.repo ?? null
 /** Removes a cache folder, in the background: it can be large, and Go makes what it downloads read-only, which a plain rm can't remove. Each folder in it is
  *  made writable first, by itself (lstat: never through a link). */
 async function removeCache(d: string): Promise<void> {

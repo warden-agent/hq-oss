@@ -13,6 +13,7 @@ import readline from 'node:readline'
 import { createRequire } from 'node:module'
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js'
+import { hostProof } from './hostcall.mjs'
 
 const RELAY = path.join(import.meta.dirname, 'uitestbrowser.mjs'), TOOLS = path.join(import.meta.dirname, 'uitestmcp.mjs')
 const require = createRequire(import.meta.url)
@@ -120,19 +121,24 @@ test('the relay ends with its tester, and the browser tools with it', async () =
   fs.rmSync(r.dir, { recursive: true, force: true })
 })
 
-/** The tester's host, stood in for: what it was asked, in order, and what `seen()` said as each ask came. */
+/** The tester's host, stood in for: what it was asked, in order, and what `seen()` said as each ask came. It proves itself as the host does (Bug 551), under
+ *  a token in the file `header`, which the scenario tools are given. */
 async function hostStandIn(seen: () => unknown = () => null) {
-  const asked: { what: string; body: any; seen: unknown }[] = []
+  const asked: { what: string; body: any; seen: unknown }[] = [], token = 'cd'.repeat(32), dir = folder(), header = path.join(dir, 'control-header')
+  fs.writeFileSync(header, `x-hq-control: ${token}\n`)
   const server = http.createServer((q, s) => { let b = ''; q.on('data', (c) => { b += c }); q.on('end', () => {
+    if (q.url!.startsWith('/hello?n=')) return s.end(JSON.stringify({ proof: hostProof(token, q.url!.slice(9)) }))
     asked.push({ what: q.url!.slice(1), body: JSON.parse(b || '{}'), seen: seen() })
     s.end(JSON.stringify(q.url === '/start' ? { ok: true, url: 'http://localhost:1/' } : { ok: false, why: 'x' })) }) })
   await new Promise<void>((r) => server.listen(0, '127.0.0.1', r))
-  return { asked, ctrl: (server.address() as net.AddressInfo).port, end: () => new Promise((r) => server.close(r)) }
+  return { asked, header, ctrl: (server.address() as net.AddressInfo).port,
+    end: () => new Promise((r) => { server.closeAllConnections(); fs.rmSync(dir, { recursive: true, force: true }); server.close(r) }) }
 }
-/** HQ's scenario tools, started as Claude Code starts them. */
-async function tools(spec: Record<string, unknown>) {
+/** HQ's scenario tools, started as Claude Code starts them, for the stand-in `host`. */
+async function tools(host: { ctrl: number; header: string }, spec: Record<string, unknown> = {}) {
   const client = new Client({ name: 'hq-test', version: '0.0.1' })
-  await client.connect(new StdioClientTransport({ command: process.execPath, args: [TOOLS, JSON.stringify({ sdk: sdk(), zod: zod(), ...spec })], stderr: 'pipe' }))
+  await client.connect(new StdioClientTransport({ command: process.execPath, args: [TOOLS, JSON.stringify({ sdk: sdk(), zod: zod(), ctrl: host.ctrl, header: host.header, ...spec })],
+    stderr: 'pipe' }))
   const start = async (id: string) => { const r = await client.callTool({ name: 'start_scenario', arguments: { id } }) as { content: { text?: string }[]; isError?: boolean }
     return { text: r.content.map((c) => c.text).join('\n'), isError: !!r.isError } }
   return { start, end: () => client.close() }
@@ -140,28 +146,28 @@ async function tools(spec: Record<string, unknown>) {
 
 test('start_scenario has the browser closed first, then the app reset; with no relay to ask (no socket given) it resets the app as before', async () => {
   const r = relay(); await listening(r)
-  const host = await hostStandIn(() => r.log().filter((l) => l === 'close-out').length), t = await tools({ ctrl: host.ctrl, ask: r.sock })
+  const host = await hostStandIn(() => r.log().filter((l) => l === 'close-out').length), t = await tools(host, { ask: r.sock })
   try {
     assert.deepEqual(await t.start('s-01'), { text: 'The app is reset. Its address is http://localhost:1/ — open it with browser_navigate.', isError: false })
     r.send(call(1, 'browser_navigate')); await r.next() // the tester uses the browser in s-01
     assert.equal((await t.start('s-02')).isError, false)
     assert.deepEqual(host.asked, [{ what: 'start', body: { id: 's-01' }, seen: 0 }, { what: 'start', body: { id: 's-02' }, seen: 1 }]) // closed before the reset began
   } finally { await t.end(); await r.end(); await host.end() }
-  const plain = await hostStandIn(), bare = await tools({ ctrl: plain.ctrl })
+  const plain = await hostStandIn(), bare = await tools(plain)
   try { assert.equal((await bare.start('s-03')).isError, false); assert.deepEqual(plain.asked, [{ what: 'start', body: { id: 's-03' }, seen: null }]) } finally { await bare.end(); await plain.end() }
 })
 
 test('a browser that can\'t be closed is a reset that failed: the tester is told to stop, the host is told why, and the app is not reset for it', async () => {
   const dir = folder(), host = await hostStandIn()
   // nobody to ask: the browser tools never started, or are gone
-  const none = await tools({ ctrl: host.ctrl, ask: path.join(dir, 'fresh.sock'), askMs: 300 })
+  const none = await tools(host, { ask: path.join(dir, 'fresh.sock'), askMs: 300 })
   try {
     const why = "the tester's browser couldn't be closed (its browser tools aren't running)"
     assert.deepEqual(await none.start('s-01'), { text: `HQ couldn't reset the app: ${why}. Stop now.`, isError: true })
     assert.deepEqual(host.asked, [{ what: 'cant', body: { id: 's-01', why }, seen: null }])
   } finally { await none.end(); fs.rmSync(dir, { recursive: true, force: true }) }
   // the browser tools refuse
-  const r = relay('error'); await listening(r); const t = await tools({ ctrl: host.ctrl, ask: r.sock })
+  const r = relay('error'); await listening(r); const t = await tools(host, { ask: r.sock })
   try {
     r.send(call(1, 'browser_navigate')); await r.next()
     assert.match((await t.start('s-02')).text, /^HQ couldn't reset the app: the tester's browser couldn't be closed \(Browser is busy\)\. Stop now\.$/)
@@ -170,7 +176,7 @@ test('a browser that can\'t be closed is a reset that failed: the tester is told
 })
 
 test('the relay may still be starting as a session\'s first scenario begins: start_scenario waits for its socket', async () => {
-  const dir = folder(), host = await hostStandIn(), t = await tools({ ctrl: host.ctrl, ask: path.join(dir, 'fresh.sock'), askMs: 15_000 })
+  const dir = folder(), host = await hostStandIn(), t = await tools(host, { ask: path.join(dir, 'fresh.sock'), askMs: 15_000 })
   let r: Relay | null = null
   try {
     const started = t.start('s-01') // nobody is listening yet

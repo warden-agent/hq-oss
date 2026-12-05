@@ -26,6 +26,7 @@ import { scrubStoredEvents } from './secrets.ts'
 import { finishFreshNexts, finishMoves, startFreshStartLoop } from './freshstart.ts'
 import { startAutoLoop } from './auto.ts'
 import { killTestRuns, sweepRunTmp, sweepTestWorktrees } from './testrun.ts'
+import { sweepMarked } from './procs.ts'
 import { killChecks } from './checker.ts'
 import { sweepUiTmp } from './uitester.ts'
 import { plugIn } from './loopinputs.ts'
@@ -35,10 +36,12 @@ import { endLeftChecks, watchChecks } from './hqcheck.ts'
 import { readBackCommands, startLeftoverSweeps, sweepAgentTmp, sweepNow } from './leftovers.ts'
 import { checkClaude, claudeInfo, ensureClaude, startClaudeCheck } from './claudecheck.ts'
 import { saveTestCmds } from './heavy.ts'
-import { listeningOrStop, stopIfPortsTaken, watchOtherAddresses } from './ports.ts'
+import { listeningOrStop, stop as stopForPort, stopIfPortsTaken, watchOtherAddresses } from './ports.ts'
+import { holdHooksPort, keptHooksPort, watchKeeper } from './keeper.ts'
+import { gitAtStart } from './gitversion.ts'
 import { helloKey } from './hello.ts'
 import { prepareSocket, socket } from './tmux.ts'
-import { userNames } from './agentenv.ts'
+import { localNoProxy, userNames } from './agentenv.ts'
 import { tightenHome, writePrivate } from './privatehome.ts'
 import { cacheRootProblem, sweepProjectCaches } from './cachedirs.ts'
 
@@ -82,10 +85,19 @@ function secretsAtStart(): void {
   }
 }
 async function main(): Promise<void> {
-  await stopIfPortsTaken() // Bug 118: a port taken stops HQ here, before it touches the database, agents or leftovers
+  // Bug 557: HQ's own addresses never go through the user's proxy, for whatever HQ starts (its tmux server, one-off Claude Code calls, the tester's
+  // hooks, app previews and recordings) and its own fetch when Node is told to use a proxy. Agents get the same in launch.sh, from their terminal's
+  // values (agentenv.ts cleanStart)
+  Object.assign(process.env, localNoProxy())
+  try { prepareSocket() } catch (e) { console.error((e as Error).message); process.exit(1) } // Bug 242: never the default tmux server by mistake
+  // Bug 543: HQ's own keeper may hold the hooks port from the last backend; if not, one is started at once, so the port is never free for long
+  const keeper = await keptHooksPort()
+  await stopIfPortsTaken(keeper) // Bug 118: a port taken stops HQ here, before it touches the database, agents or leftovers
+  const hooksAt = await holdHooksPort(keeper.kept, () => stopForPort([{ name: 'hooks', port: PORTS.hooks, code: 'EADDRINUSE' }]), (w) => console.log(w))
+  // Bug 567: a git too old for HQ's commands (or none) stops HQ here too, saying which version it needs and how to update; a sync write, as above
+  const git = gitAtStart(); if (git?.stop) { fs.writeSync(2, `${git.text}\n`); process.exit(1) } else if (git) console.log(git.text)
   homePrivate()
   secretsAtStart()
-  try { prepareSocket() } catch (e) { console.error((e as Error).message); process.exit(1) } // Bug 242: never the default tmux server by mistake
   try { slotBasesNow() } catch (e) { console.error(`HQ can't start: ${(e as Error).message}`); process.exit(1) } // Bug 259: engineers' port window
   try { userNames() } catch (e) { console.error(`HQ can't start: ${(e as Error).message}`); process.exit(1) } // Bug 494: names the user passes agents
   const cache = cacheRootProblem(); if (cache) { console.error(`HQ can't start: ${cache}`); process.exit(1) } // Bug 517: a package cache folder not HQ's own
@@ -104,6 +116,8 @@ async function main(): Promise<void> {
   for (const a of liveAgents()) tellIfHqWasAway(a) // Bug 85: told to wait for HQ while it was down; an idle agent sends no hook to remind HQ
   lookAtStart() // Bug 217: a dialog that ended while HQ was down sent its sign to no one
   await sweepWorktrees().catch((e) => emit({ agentId: null, source: 'system', kind: 'worktree.sweep.error', payload: { error: String(e) } }))
+  const marked = sweepMarked() // Bug 547: what a run of a backend that died left running out of its group and its folder, before its checkout goes
+  if (marked) emit({ agentId: null, source: 'system', kind: 'testrun.leftovers_ended', payload: { processes: marked } })
   for (const r of repos()) await sweepTestWorktrees(r.path).catch(() => {}) // a test run the last backend didn't finish
   const caches = sweepProjectCaches(repos().map((r) => r.path)) // Bug 517: package caches of projects removed while HQ was down (in the background)
   if (caches.length) emit({ agentId: null, source: 'system', kind: 'cache.swept', payload: { folders: caches } })
@@ -126,7 +140,8 @@ async function main(): Promise<void> {
   resumeTries() // Bug 351: a Launch helper's first run of its OK'd steps, picked up again or started again (before resumeRestarts: it may take one)
   resumeRestarts() // an app the last backend was restarting starts again, now that the look is done (Bug 215)
   startListeners()
-  await listeningOrStop({ hooks: startHooksServer(), mcp: startMcpServer(), ui: startUiServer() }) // never half-started (Bug 118)
+  await listeningOrStop({ hooks: startHooksServer(hooksAt), mcp: startMcpServer(), ui: startUiServer() }, hooksAt) // never half-started (Bug 118)
+  watchKeeper(hooksAt, (words) => attention('backend_error', words)) // Bug 543: a keeper that ends while HQ runs is started again
   // Bug 296: an urgent message or a fresh start's request the last backend was typing when it went down. Once the servers listen: the prompt it
   // types starts a turn, whose hooks must reach HQ (typed before, they failed with ECONNREFUSED on the screen). In the background: an Escape waits 1.5 s
   void typeCutShort().catch((e) => emit({ agentId: null, source: 'system', kind: 'backend.error', payload: { server: 'typing', error: String(e) } }))

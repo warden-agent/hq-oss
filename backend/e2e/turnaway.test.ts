@@ -6,7 +6,7 @@ import { test, before, after } from 'node:test'
 import assert from 'node:assert/strict'
 import path from 'node:path'
 import { startHq, waitFor, type Hq } from './harness.ts'
-import { startMod, type ModHost } from './modhost.ts'
+import { startMod, type ModHost, type ModState } from './modhost.ts'
 
 let hq: Hq
 const mods: ModHost[] = []
@@ -31,18 +31,25 @@ async function tpmWithMod() {
   const f = (await hq.api('features', { repoId: repo.id, title: name, request: `Build ${name}` })).json
   const tpm = await waitFor('the TPM', async () => (await hq.state()).agents.find((a: any) => a.id === f.tpm_agent_id && a.status === 'working'))
   const prompts: string[] = []
-  const mod = await startMod({ backend: `http://127.0.0.1:${hq.ports.hooks}`, agentId: tpm.id, tokenFile: path.join(hq.hqHome, 'agents', tpm.id, 'token'),
-    submit: async (text) => { prompts.push(text); await hq.hook(tpm.id, { hook_event_name: 'UserPromptSubmit', prompt: text }).catch(() => {}) } })
-  mods.push(mod); mod.tick()
+  const start = async (state?: ModState): Promise<ModHost> => {
+    const m = await startMod({ backend: `http://127.0.0.1:${hq.ports.hooks}`, agentId: tpm.id, tokenFile: path.join(hq.hqHome, 'agents', tpm.id, 'token'), state,
+      submit: async (text) => { prompts.push(text); await hq.hook(tpm.id, { hook_event_name: 'UserPromptSubmit', prompt: text }).catch(() => {}) } })
+    mods.push(m); return m
+  }
+  const mod = await start(); mod.tick()
   await waitFor('the launch prompt', () => prompts.length === 1)
   await hq.hook(tpm.id, { hook_event_name: 'Stop', last_assistant_message: 'Hello.' })
-  return { tpm, mod, prompts }
+  /** Bug 566: Claude Code hot-reloads the mod (a deploy rewrote it): the old copy is dropped, a new one starts with the session's $.state. */
+  const reload = async (old: ModHost): Promise<ModHost> => { old.unload(); return start(old.state) }
+  return { tpm, mod, prompts, reload }
 }
 /** A turn of the agent's own starts with HQ up: its prompt's hook, then the mod's turn.start (the order Claude Code keeps). */
 async function startTurn(t: { tpm: any; mod: ModHost }, turnId: string, prompt = 'Please do a thing.') {
-  await hq.hook(t.tpm.id, { hook_event_name: 'UserPromptSubmit', prompt }); await t.mod.fire('turn.start', { turnId, text: prompt })
+  await hq.hook(t.tpm.id, { hook_event_name: 'UserPromptSubmit', prompt }); await t.mod.fire('turn.start', { turnId, text: prompt }); await msLater()
   assert.equal((await agentNow(t.tpm)).status, 'working')
 }
+/** Bug 578: the mod stamps a turn's start with the clock, in ms; no real turn ends within the ms it started, so a test's doesn't either. */
+async function msLater() { const from = Date.now(); await waitFor('the next ms', () => Date.now() > from) }
 /** The mod's reports that failed while HQ was down go once it is back, at the mod's next tick, before its next ask. */
 async function backAndTick(mod: ModHost) {
   await hq.up(); const asks = mod.asks(); mod.tick(); await waitFor('the mod\'s next ask', () => mod.asks() > asks); await turn()
@@ -65,6 +72,20 @@ test('Bug 297: a reply whose Stop hook went to a downed HQ is recorded once HQ i
   await startTurn(t, 'T2'); await hq.hook(t.tpm.id, { hook_event_name: 'Stop', last_assistant_message: 'Next.' })
   await t.mod.fire('turn.complete', { turnId: 'T2', isAborted: false, reason: 'answer', answer: 'Next.', durationMs: 900 })
   assert.deepEqual(await replies(t.tpm), ['Hello.', long, 'Next.'])
+})
+
+test('Bug 566: a reply whose Stop hook went to a downed HQ is recorded once, when a deploy reloaded the mod before HQ was back', async () => {
+  const t = await tpmWithMod()
+  await startTurn(t, 'T1')
+  await hq.down()
+  await t.mod.step({ turnId: 'T1' }, { toolUses: [] })
+  await t.mod.fire('turn.complete', { turnId: 'T1', isAborted: false, reason: 'answer', answer: 'Answered during the deploy.', durationMs: 900 })
+  const fresh = await t.reload(t.mod) // the old copy's report of the turn's end is in no copy's memory now, only in the session's $.state
+  await backAndTick(fresh)
+  await waitFor('the reply', async () => (await replies(t.tpm)).includes('Answered during the deploy.'), 5000)
+  assert.equal((await agentNow(t.tpm)).status, 'idle')
+  await waitFor('nothing left to send again', () => (fresh.state.get('hq/reports')?.value as unknown[] | undefined)?.length === 0)
+  assert.deepEqual(await replies(t.tpm), ['Hello.', 'Answered during the deploy.'], 'once')
 })
 
 test('Bug 297: a turn that started while HQ was down (typed in its terminal) and ended there is recorded too', async () => {
@@ -101,6 +122,76 @@ test('Bug 297, what it must not catch: a Stop HQ got, an Escape or No on a dialo
   }
   assert.ok((await agentNow(esc.tpm)).interrupted_at, 'the Escape is kept (Bug 298)')
   assert.equal((await agentNow(dialog.tpm)).interrupted_at, null); assert.equal((await agentNow(error.tpm)).interrupted_at, null)
+})
+
+/** Bug 578: the mod's report of this turn's start is in HQ's log. */
+const startLogged = (a: any, turnId: string) => waitFor(`${turnId}'s start in the log`, async () =>
+  (await events(a, 'mod.turn.start')).some((e) => JSON.parse(e.payload).turnId === turnId))
+/** Bug 578: the mod fires an event while HQ is down, and the report it makes of it has failed (it is kept, to go again once HQ is back). */
+async function whileDown(mod: ModHost, event: string, e: object) {
+  const failed = mod.unanswered(); await mod.fire(event, e); await waitFor('the report to fail', () => mod.unanswered() > failed); await turn()
+}
+/** Bug 578: the reply of one turn, its Stop heard and its end reported late by the mod, is on record once, and the late report was heard. */
+async function onceAfterLate(t: { tpm: any }, reply: string) {
+  await waitFor('the late end of the turn', async () => (await events(t.tpm, 'mod.turn.complete')).some((e) => JSON.parse(e.payload).late === true))
+  assert.deepEqual(await replies(t.tpm), ['Hello.', reply], 'once')
+  assert.equal((await agentNow(t.tpm)).status, 'idle')
+}
+
+test('Bug 578: a reply is recorded once when the report of its turn\'s start reached HQ only after the turn\'s Stop, and HQ went down right after', async () => {
+  const t = await tpmWithMod()
+  const go = t.mod.hold('turn.start') // the mod asks HQ's hello before each report, and doesn't wait for it: a short turn's Stop can get there first
+  await hq.hook(t.tpm.id, { hook_event_name: 'UserPromptSubmit', prompt: 'Quick one b578.' }); await t.mod.fire('turn.start', { turnId: 'T1', text: 'Quick one b578.' })
+  await msLater()
+  await hq.hook(t.tpm.id, { hook_event_name: 'Stop', last_assistant_message: 'Quick b578.' })
+  go(); await startLogged(t.tpm, 'T1')
+  const ids = (await events(t.tpm, 'hook.Stop')).map((e) => e.id), start = (await events(t.tpm, 'mod.turn.start'))[0].id
+  assert.ok(ids.every((id) => id < start), 'the start is logged after the Stop')
+  await hq.down()
+  await whileDown(t.mod, 'turn.complete', { turnId: 'T1', isAborted: false, reason: 'answer', answer: 'Quick b578.', durationMs: 300 })
+  await backAndTick(t.mod)
+  await onceAfterLate(t, 'Quick b578.')
+  assert.equal((await events(t.tpm, 'hook.Stop')).length, 2, 'the launch turn\'s and this one\'s: none logged late')
+})
+
+test('Bug 578: a turn that started while HQ was down, whose Stop HQ heard between two restarts, has its reply recorded once', async () => {
+  const t = await tpmWithMod()
+  await hq.down()
+  await whileDown(t.mod, 'turn.start', { turnId: 'T1', text: 'typed b578' }) // its UserPromptSubmit hook failed; the mod keeps the start
+  await hq.up()
+  await hq.hook(t.tpm.id, { hook_event_name: 'Stop', last_assistant_message: 'Between b578.' }) // before the mod's next tick sent the start
+  await hq.down()
+  await whileDown(t.mod, 'turn.complete', { turnId: 'T1', isAborted: false, reason: 'answer', answer: 'Between b578.', durationMs: 4000 })
+  await backAndTick(t.mod) // the start and the end go now, both late, both logged after the Stop
+  await onceAfterLate(t, 'Between b578.')
+})
+
+test('Bug 578: a reply is recorded once when the backend ended between the Stop\'s record of it and its log of the Stop', async () => {
+  const t = await tpmWithMod(); await startTurn(t, 'T1'); await startLogged(t.tpm, 'T1')
+  await hq.hook(t.tpm.id, { hook_event_name: 'Stop', last_assistant_message: 'Cut b578.' })
+  await hq.down()
+  // what the database holds when the backend ends between the Stop's two writes: the reply, and not the Stop itself or the agent's idle after it
+  const db = hq.db()
+  try {
+    db.prepare(`DELETE FROM events WHERE agent_id = ? AND kind = 'hook.Stop' AND id > (SELECT MAX(id) FROM events WHERE agent_id = ? AND kind = 'mod.turn.start')`)
+      .run(t.tpm.id, t.tpm.id)
+    db.prepare(`UPDATE agents SET status = 'working' WHERE id = ?`).run(t.tpm.id)
+  } finally { db.close() }
+  await whileDown(t.mod, 'turn.complete', { turnId: 'T1', isAborted: false, reason: 'answer', answer: 'Cut b578.', durationMs: 900 })
+  await backAndTick(t.mod)
+  await onceAfterLate(t, 'Cut b578.')
+  const stops = await events(t.tpm, 'hook.Stop'); assert.equal(JSON.parse(stops[0].payload).away, true, 'the rest of what the Stop does is done late')
+})
+
+test('Bug 578, what it must not catch: a start with no time (a mod from before) or a time ahead of HQ\'s log is read by the order, as before', async () => {
+  for (const at of [undefined, Date.now() + 3_600_000]) {
+    const t = await tpmWithMod(), reply = `Ahead b578 ${at ?? 'none'}.`
+    await hq.hook(t.tpm.id, { hook_event_name: 'UserPromptSubmit', prompt: 'b578 order' })
+    await hq.modEvent(t.tpm.id, { kind: 'turn.start', turnId: 'T1', agentId: null, at })
+    await hq.hook(t.tpm.id, { hook_event_name: 'Stop', last_assistant_message: reply })
+    await hq.modEvent(t.tpm.id, { kind: 'turn.complete', turnId: 'T1', agentId: null, isAborted: false, reason: 'answer', atTool: false, answer: reply, late: true })
+    await onceAfterLate(t, reply)
+  }
 })
 
 const openAlerts = async (a: any) => (await hq.state()).attention.filter((x: any) => x.kind === 'api_error' && x.agent_id === a.id && !x.resolved_at)

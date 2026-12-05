@@ -24,6 +24,7 @@ import { writeFeatureMd } from './projectmd.ts'
 import { gitFacts, lastNote } from './notes.ts'
 import { suiteCmd } from './suiteran.ts'
 import { stepsOf } from './teststepsstore.ts'
+import { emitBaseMerge, mergeBaseForTicket, type BaseMerge } from './basemerge.ts'
 import { backBy, backWords, changeText, clearConflict, clearStalled, fixConflictsText, fixingFor, fixTestsText, fixWords, forTests, keepTestsFailed, mergeBase, onlyOnBranch,
   sentBack, testsFailed, whoMergedFirst } from './conflicts.ts'
 import { conflictsWith } from './localmerge.ts'
@@ -155,7 +156,8 @@ const worktreesOf = (repo: Repo): string => path.join(repo.path, '.claude', 'wor
 const worktreeOf = (t: Ticket, repo: Repo): string => path.join(worktreesOf(repo), worktreeName(t.key))
 /** `quiet`: the caller tells the TPM itself (fillSlots, Bug 127: one notice for all the engineers one click started). `back` (Bug 373): why HQ's check sent
  *  the ticket back and who sent it, in HQ's words (conflicts.ts backWords, backBy): the TPM is told that, not only "to fix its tests". */
-async function startEngineer(t: Ticket, opts: { synced?: boolean; quiet?: boolean; fix?: (worktree: string) => string; fixing?: Fixing; back?: string; resume?: Resume }): Promise<Agent> {
+async function startEngineer(t: Ticket, opts: { synced?: boolean; quiet?: boolean; fix?: (worktree: string) => string | Promise<string>; fixing?: Fixing; back?: string
+  resume?: Resume }): Promise<Agent> {
   const f = getFeature(t.feature_id)!; notClearing(f.repo_id); const repo = opts.synced ? getRepo(f.repo_id)! : await ensureFresh(f.repo_id)
   const wtPath = worktreeOf(t, repo), wtName = path.basename(wtPath), branch = branchOf(t, f)
   const existed = fs.existsSync(wtPath)
@@ -182,12 +184,12 @@ async function startEngineer(t: Ticket, opts: { synced?: boolean; quiet?: boolea
   try { return await launchIn(t, f, repo, wtPath, wtName, branch, opts) } finally { tryDone() }
 }
 async function launchIn(t: Ticket, f: Feature, repo: Repo, wtPath: string, wtName: string, branch: string,
-  opts: { quiet?: boolean; fix?: (worktree: string) => string; fixing?: Fixing; back?: string; resume?: Resume }): Promise<Agent> {
+  opts: { quiet?: boolean; fix?: (worktree: string) => string | Promise<string>; fixing?: Fixing; back?: string; resume?: Resume }): Promise<Agent> {
   // Installed packages come from the main checkout, so the engineer can run the tests straight away (never blocks the launch)
   await seedPackages(repo.path, wtPath).then((dirs) => { if (dirs.length) emit({ agentId: null, source: 'system', kind: 'worktree.packages', payload: { path: wtPath, dirs } }) },
     (e) => emit({ agentId: null, source: 'system', kind: 'worktree.packages_failed', payload: { path: wtPath, error: String(e) } }))
   const cur = getTicket(t.id) ?? t, spec = cur.spec ?? '' // the TPM may have changed it while this one was starting
-  const prompt = opts.fix ? opts.fix(wtPath) : opts.resume ? await opts.resume.prompt(wtPath)
+  const prompt = opts.fix ? await opts.fix(wtPath) : opts.resume ? await opts.resume.prompt(wtPath)
     : `Ticket ${t.key} (${t.size}): ${t.title}\nFeature: ${f.title}\nBranch: ${branch} (your worktree: ${wtPath})\nExpected files: ${t.expected_files}\nDepends on: ${t.deps}\n\n`
       + `## Spec\n${spec}\n${criteriaBlock(criteriaOf(cur))}\nStart by calling get_ticket, explore the code, write your plan, and call ExitPlanMode.`
   const slot = await nextWorkerSlot(`pending-${t.id}`) // a fix runs on the S model below: no plan, so no opusplan plan→exec switch
@@ -267,17 +269,20 @@ export async function resumeEngineer(ticketId: string, o: { replace?: boolean } 
     const back = sentBack(t), plan = t.status === 'planning' || back ? null : rev ? rev.edited_plan_text ?? rev.plan_text : null
     const replan = !back && replanDue(t, f.repo_id) // Bug 371: its spec changed after that plan: it plans again, for the user
     const mode = t.status === 'planning' || replan ? 'plan' : 'acceptEdits'
+    let hq: BaseMerge = { done: 'none' } // Bug 556: main merged in by HQ first when it changed files the engineer can't write
     const a = await startEngineer(t, { synced: true, resume: { mode, status: t.status, noted: !!note, prompt: async (wt) => {
       let fix: string | null = null
+      if (back && t.fixing !== 'changes') hq = await mergeBaseForTicket(t, repo, wt)
       if (back && t.fixing === 'changes') fix = changeText({ t })
-      else if (back && forTests(t.fixing)) fix = fixTestsText({ t, base: base.name, failed: testsFailed(t, repo.test_cmd) }) // Bug 84
+      else if (back && forTests(t.fixing)) fix = fixTestsText({ t, base: base.name, failed: testsFailed(t, repo.test_cmd), hq }) // Bug 84
       else if (back) {
         const mh = await git(wt, 'rev-parse', '--git-path', 'MERGE_HEAD').catch(() => '')
-        fix = fixConflictsText({ t, base: base.name, files: j<string[]>(t.conflict_files, []), merged: j<string[]>(t.conflict_with, []), inProgress: !!mh && fs.existsSync(path.resolve(wt, mh)) })
+        fix = fixConflictsText({ t, base: base.name, files: j<string[]>(t.conflict_files, []), merged: j<string[]>(t.conflict_with, []), inProgress: !!mh && fs.existsSync(path.resolve(wt, mh)), hq })
       }
       return engineerResumePrompt(t, { feature: f.title, worktree: wt, base: base.name, note, git: await gitFacts(wt, base.ref), plan, fix, replan,
         late: fix || t.status !== 'implementing' ? null : await lateCommits(repo.path, base.ref, t) })
     } } })
+    emitBaseMerge(t, a.id, base.name, hq)
     return resumed(t, a, old, { noted: !!note })
   } finally { starting.delete(t.id) }
 }
@@ -366,19 +371,26 @@ export function finishedAndStopped(agentId: string): Ticket | undefined {
 }
 /** A finished ticket goes back to its engineer with HQ's instructions: as a message when it still runs, else a fresh engineer on
  *  the same worktree and branch starts with them. `why`: what it's fixing, kept on the ticket while it's `resolving` (Bug 84). */
-async function sendBack(t: Ticket, featureId: string, live: Agent | undefined, text: (launch?: { worktree: string }) => string, why: Fixing,
+async function sendBack(t: Ticket, featureId: string, live: Agent | undefined, text: (launch?: { worktree: string }, hq?: BaseMerge) => string, why: Fixing,
   back?: string): Promise<{ via: 'message' | 'launch'; engineer: string }> {
+  // Bug 556: every send-back but a changed spec starts with merging main in: HQ does that itself when main changed files the engineer can't write
+  const repo = getRepo(getFeature(featureId)!.repo_id)!, merges = why !== 'changes'
+  let hq: BaseMerge = { done: 'none' }
   if (live) {
     const tryDone = await leaveTry(t, t.worktree_path, `${t.key} went back to its engineer`) // Bug 518: a live engineer never meets a try's copy
     try {
+      if (merges) hq = await mergeBaseForTicket(t, repo, t.worktree_path)
       setTicket(t.id, { status: 'resolving', prior_status: null, fixing: why })
-      sendMessage({ featureId, channel: 'dm', from: 'hq', to: live.id, reason: 'fyi', body: text() }); return { via: 'message', engineer: live.id }
+      sendMessage({ featureId, channel: 'dm', from: 'hq', to: live.id, reason: 'fyi', body: text(undefined, hq) })
+      emitBaseMerge(t, live.id, mergeBase(repo).name, hq); return { via: 'message', engineer: live.id }
     } finally { tryDone() }
   }
   starting.add(t.id)
   try {
     setTicket(t.id, { fixing: why })
-    const engineer = (await startEngineer(t, { synced: true, fix: (worktree) => text({ worktree }), fixing: why, back })).id
+    const fix = async (worktree: string) => { if (merges) hq = await mergeBaseForTicket(t, repo, worktree); return text({ worktree }, hq) }
+    const engineer = (await startEngineer(t, { synced: true, fix, fixing: why, back })).id
+    emitBaseMerge(t, engineer, mergeBase(repo).name, hq)
     if (t.assignee_agent_id) for (const k of ['engineer_exited', 'agent_exited', 'stuck']) resolveKind(k, t.assignee_agent_id) // the old engineer's notices
     return { via: 'launch', engineer }
   } finally { starting.delete(t.id) }
@@ -404,7 +416,7 @@ export async function fixTests(ticketId: string, failed: Failed): Promise<{ via:
     keepTestsFailed(t, failed); clearStalled(t.id)
     // Bug 373: what came back and why, in HQ's words; Bug 448: and that it's on its branch, not on main
     const why = fixingFor(failed), back = `${backWords(failed, base)}. ${backBy(failed)} ${onlyOnBranch(t, base)}`
-    const r = await sendBack(t, f.id, live, (launch) => fixTestsText({ t, base, failed, launch }), why, back)
+    const r = await sendBack(t, f.id, live, (launch, hq) => fixTestsText({ t, base, failed, launch, hq }), why, back)
     emit({ agentId: r.engineer, source: 'system', kind: 'ticket.fix_tests', payload: { ticket: t.id, key: t.key, via: r.via, test: failed.test, ...backWhy(why, failed) } })
     // a fresh engineer's start tells the TPM (startEngineer); one that still runs got a message, and the TPM used to hear nothing until "fixed its tests"
     if (r.via === 'message') tellTpm(f, `HQ: ${t.key} went back to its engineer (${r.engineer}, still running) because ${back}`)
@@ -481,7 +493,7 @@ export async function fixConflicts(ticketId: string): Promise<{ key: string; cle
     if (tests) { // its tests' instructions again, with what they printed: nothing to check against main first
       const repo = getRepo(f.repo_id)!, base = mergeBase(repo).name, failed = testsFailed(t0, repo.test_cmd)
       const back = `${backWords(failed, base)}. Its last engineer stopped before finishing, so another takes it up. ${onlyOnBranch(t0, base)}`
-      const { via, engineer } = await sendBack(t0, f.id, live, (launch) => fixTestsText({ t: t0, base, failed, launch }), again, back)
+      const { via, engineer } = await sendBack(t0, f.id, live, (launch, hq) => fixTestsText({ t: t0, base, failed, launch, hq }), again, back)
       clearStalled(t0.id)
       emit({ agentId: engineer, source: 'ui', kind: 'ticket.fix_tests', payload: { ticket: t0.id, key: t0.key, via, test: failed.test, ...backWhy(again, failed), again: true } })
       return { key: t0.key, clean: false, via, engineer }
@@ -497,7 +509,8 @@ export async function fixConflicts(ticketId: string): Promise<{ key: string; cle
     }
     const merged = files.length ? await whoMergedFirst(repo, t, files, base.ref) : []
     const mh = t.worktree_path && fs.existsSync(t.worktree_path) ? await git(t.worktree_path, 'rev-parse', '--git-path', 'MERGE_HEAD').catch(() => '') : ''
-    const text = (launch?: { worktree: string }) => fixConflictsText({ t, base: base.name, files, merged, inProgress: !!mh && fs.existsSync(path.resolve(t.worktree_path!, mh)), launch })
+    const inProgress = !!mh && fs.existsSync(path.resolve(t.worktree_path!, mh)) // read before HQ's own merge (Bug 556), which says what it did itself
+    const text = (launch?: { worktree: string }, hq?: BaseMerge) => fixConflictsText({ t, base: base.name, files, merged, inProgress, launch, hq })
     const { via, engineer } = await sendBack(t, f.id, live, text, null)
     for (const k of ['merge_conflict', 'conflicts_fixed']) resolveKindForTicket(k, t.id) // a later conflict gets a fresh notice
     emit({ agentId: engineer, source: 'ui', kind: 'ticket.fix_conflicts', payload: { ticket: t.id, key: t.key, clean: false, via, files, merged } })

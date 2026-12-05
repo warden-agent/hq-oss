@@ -10,7 +10,7 @@ const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'hq-cachedirs-
 after(() => { execFileSync('chmod', ['-R', 'u+w', tmp]); fs.rmSync(tmp, { recursive: true, force: true }) }) // Go's folders below are read-only
 process.env.HQ_HOME = path.join(tmp, 'hq'); process.env.HQ_ENGINEER_CACHE = path.join(tmp, 'cache')
 const { ENGINEER_CACHE } = await import('./config.ts')
-const { cacheRootProblem, folderProblem, projectCache, projectKey, runProject, sweepProjectCaches, dropProjectCache, ownLockDirs } = await import('./cachedirs.ts')
+const { cacheRootProblem, folderProblem, projectCache, projectKey, runProject, sweepProjectCaches, dropProjectCache, ownLockDirs, testCheckoutOf } = await import('./cachedirs.ts')
 const away = path.join(tmp, 'cache-away')
 /** `fn` with ENGINEER_CACHE replaced by `put` (a link, a file), then the folder as it was. */
 const instead = (put: () => void, fn: () => void) => {
@@ -49,6 +49,18 @@ test('Bug 517: a run\'s project is the one whose test checkout it runs in, or a 
   assert.equal(runProject(path.join(r, '.claude', 'worktrees', 'hq-test-T1-main')), r)
   assert.equal(runProject(path.join(r, '.claude', 'worktrees', 'hq-test-T1', 'web', 'app')), r, 'a workspace member\'s install')
   for (const no of [r, path.join(r, '.claude', 'worktrees', 'T-01'), path.join(r, 'hq-test-x'), path.join(r, 'worktrees', 'hq-test-x'), '/', tmp]) assert.equal(runProject(no), null, no)
+})
+// Bug 540: the sandbox's rules hid the main checkout only for a run at a test checkout's top; one in a folder of it (a workspace member's install) hid the
+// home alone. The checkout and its main checkout are now read the same way from any folder in it, and HQ's own folder outermost: below the top, names are
+// the branch's
+test('Bug 540: a run\'s test checkout and main checkout, from its top or any folder in it; the outermost of HQ\'s; none for other folders', () => {
+  const r = path.join(tmp, 'my repo'), top = path.join(r, '.claude', 'worktrees', 'hq-test-B540')
+  for (const at of [top, path.join(top, 'web'), path.join(top, 'apps', 'web', 'src'), `${top}/web/`]) assert.deepEqual(testCheckoutOf(at), { top, repo: r }, at)
+  assert.deepEqual(testCheckoutOf(path.join(top, 'x', '.claude', 'worktrees', 'hq-test-y', 'web')), { top, repo: r }, 'a folder of the branch\'s named like HQ\'s')
+  const ticket = path.join(r, '.claude', 'worktrees', 'T-01'), inner = path.join(ticket, '.claude', 'worktrees', 'hq-test-B540') // a project kept in a ticket's worktree
+  assert.deepEqual(testCheckoutOf(path.join(inner, 'web')), { top: inner, repo: ticket })
+  for (const no of [r, ticket, path.join(r, '.claude', 'worktrees'), path.join(r, 'hq-test-x'), '/.claude/worktrees/hq-test-x', '/.claude/worktrees/hq-test-x/web', '/', tmp])
+    assert.equal(testCheckoutOf(no), null, no)
 })
 test('Bug 517: a removed project\'s caches go (Go\'s read-only ones too), at start-up and when it is removed; the projects HQ has, and anything else there, stay', async () => {
   const keep = path.join(tmp, 'keep'), gone = path.join(tmp, 'gone'), later = path.join(tmp, 'later'); for (const d of [keep, gone, later]) fs.mkdirSync(d)

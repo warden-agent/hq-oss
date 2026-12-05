@@ -4,7 +4,7 @@ import { test, before, after } from 'node:test'
 import assert from 'node:assert/strict'
 import path from 'node:path'
 import { startHq, waitFor, type Hq } from './harness.ts'
-import { startMod, type ModHost } from './modhost.ts'
+import { startMod, type ModHost, type ModState } from './modhost.ts'
 
 let hq: Hq
 const mods: ModHost[] = []
@@ -26,12 +26,17 @@ async function tpmWithMod(name: string) {
   const f = (await hq.api('features', { repoId: repo.id, title: name, request: `Build ${name}` })).json
   const tpm = await waitFor('the TPM', async () => (await hq.state()).agents.find((a: any) => a.id === f.tpm_agent_id && a.status === 'working'))
   const box = { prompts: [] as string[], busy: Promise.resolve() }
-  const mod = await startMod({ backend: `http://127.0.0.1:${hq.ports.hooks}`, agentId: tpm.id, tokenFile: path.join(hq.hqHome, 'agents', tpm.id, 'token'),
-    submit: async (text) => { await box.busy; box.prompts.push(text); await hq.hook(tpm.id, { hook_event_name: 'UserPromptSubmit', prompt: text }).catch(() => {}) } })
-  mods.push(mod)
+  const start = async (state?: ModState): Promise<ModHost> => {
+    const m = await startMod({ backend: `http://127.0.0.1:${hq.ports.hooks}`, agentId: tpm.id, tokenFile: path.join(hq.hqHome, 'agents', tpm.id, 'token'), state,
+      submit: async (text) => { await box.busy; box.prompts.push(text); await hq.hook(tpm.id, { hook_event_name: 'UserPromptSubmit', prompt: text }).catch(() => {}) } })
+    mods.push(m); return m
+  }
+  const mod = await start()
   mod.tick() // the mod's first ask, which brings the launch prompt
   await waitFor('the launch prompt', () => box.prompts.length === 1)
-  return { tpm, mod, box }
+  /** Bug 566: a deploy rewrites the mod and Claude Code hot-reloads it: the old copy is dropped, a new one starts with the session's $.state. */
+  const reload = async (old: ModHost): Promise<ModHost> => { old.unload(); return start(old.state) }
+  return { tpm, mod, box, reload }
 }
 
 test('two messages sent back to back: the second goes in as soon as the first has, with no tick of the mod\'s clock', async () => {
@@ -72,7 +77,7 @@ test('HQ restarts under a waiting mod: one try per tick while it is away, and th
 /** Bug 140: HQ goes away while a message waits in the mod for the agent's turn to end. The turn ends, the prompt goes in with HQ away, so
  *  its UserPromptSubmit hook and the mod's "it's in" both fail. Returns the batch, once both have failed. */
 async function inWhileAway(name: string) {
-  const { tpm, mod, box } = await tpmWithMod(name)
+  const { tpm, mod, box, reload } = await tpmWithMod(name)
   let idle = (): void => {}; box.busy = new Promise((r) => { idle = r }) // the agent is at work
   await say(tpm.id, 'Sent before the restart.')
   const id = (await waitFor('it to be handed to the mod', async () => (await message('Sent before the restart.'))?.batch_id)) as string
@@ -83,7 +88,7 @@ async function inWhileAway(name: string) {
   await waitFor('the prompt', () => box.prompts.includes('Sent before the restart.'))
   // the hellos before the mod's "it's in" and before its next ask (Bug 510: with HQ away neither goes out)
   await waitFor('the report and the ask after it to find no one', () => mod.unanswered() === failed + 2); await turn()
-  return { tpm, mod, box, id }
+  return { tpm, mod, box, id, reload }
 }
 
 test('Bug 140: a prompt that went in while HQ was away is taken as in once HQ is back, and the next message goes at once', async () => {
@@ -127,4 +132,57 @@ test('Bug 140: a late report counts only for the hand-out it names, never for a 
   assert.equal(batch(second.id).acked_at, null); assert.equal(batch(second.id).submitted_at, null)
   await hq.modEvent(tpm.id, { kind: 'batch_submitted', id: second.id, handed: second.handed, late: true })
   assert.ok(batch(second.id).acked_at)
+})
+
+/** Bug 566: what HQ heard about a batch from the mod, by kind. */
+const modEvents = async (agentId: string, kind: string, id: string): Promise<number> =>
+  ((await hq.api(`events?agent=${agentId}&limit=500`)).json as any[]).filter((e) => e.kind === `mod.${kind}` && JSON.parse(e.payload).id === id).length
+
+test('Bug 566: a deploy reloads the mod while HQ is down: the new copy sends the old one\'s "it\'s in", and the next message goes at once, once', async () => {
+  const { tpm, mod, box, id, reload } = await inWhileAway('b566x1') // the prompt went in with HQ away; the old copy holds the late report
+  const fresh = await reload(mod) // the new backend rewrote the mod before it listened: Claude Code reloads it
+  await hq.up()
+  assert.equal(batch(id).acked_at, null, 'nothing has told HQ yet')
+  await say(tpm.id, 'Sent after the reload.')
+  fresh.tick() // the new copy's clock: its late reports go first, then its ask
+  await waitFor('the next message', () => box.prompts.includes('Sent after the reload.'), 5000)
+  assert.deepEqual(box.prompts.slice(1), ['Sent before the restart.', 'Sent after the reload.'], 'each once')
+  const b = batch(id); assert.ok(b.submitted_at && b.acked_at); assert.equal(b.dropped_at, null)
+  assert.ok((await message('Sent before the restart.')).ack_at)
+  mod.tick(); fresh.tick(); await waitFor('another ask', () => fresh.asks() >= 2); await turn()
+  assert.equal(await modEvents(tpm.id, 'batch_submitted', id), 1, 'the late report went once, from the new copy only')
+})
+
+test('Bug 566: a batch HQ hands to the old copy\'s open request after the reload goes to the new copy once it counts as not received', async () => {
+  await hq.api('settings', { key: 'batch_receive_s', value: 2 })
+  try {
+    const { tpm, mod, box, reload } = await tpmWithMod('b566x2')
+    await waitFor('the old copy waiting', () => mod.asks() === 2) // its ask is open at HQ when the reload comes
+    const fresh = await reload(mod) // 2.1.322 leaves that request open; its answer never reaches anyone
+    await say(tpm.id, 'Handed to the old copy.')
+    const first = (await waitFor('it to be handed to the old copy', async () => (await message('Handed to the old copy.'))?.batch_id)) as string
+    fresh.tick()
+    await waitFor('the message', () => box.prompts.includes('Handed to the old copy.'), 10_000)
+    assert.deepEqual(box.prompts.slice(1), ['Handed to the old copy.'], 'once')
+    const b = batch(first); assert.ok(b.dropped_at); assert.equal(b.received_at, null)
+    const requeued = ((await hq.api(`events?agent=${tpm.id}&limit=500`)).json as any[]).filter((e) => e.kind === 'batch.requeued').map((e) => JSON.parse(e.payload))
+    assert.deepEqual(requeued.map((p) => [p.id, p.why]), [[first, 'not_received']])
+    assert.ok((await message('Handed to the old copy.')).ack_at)
+  } finally { await hq.api('settings', { key: 'batch_receive_s', value: 30 }) }
+})
+
+test('Bug 566, what it must not catch: a reload with HQ up sends nothing again that HQ already had', async () => {
+  const { tpm, mod, box, reload } = await tpmWithMod('b566x3')
+  await say(tpm.id, 'Before the reload.')
+  await waitFor('it to go in', () => box.prompts.includes('Before the reload.'), 5000)
+  const id = (await message('Before the reload.')).batch_id
+  await waitFor('HQ to hear it is in', async () => (await modEvents(tpm.id, 'batch_submitted', id)) === 1)
+  await waitFor('the old copy waiting again', () => mod.asks() === 3)
+  const fresh = await reload(mod)
+  fresh.tick(); await waitFor('the new copy\'s first ask', () => fresh.asks() === 1); await turn()
+  assert.equal(await modEvents(tpm.id, 'batch_submitted', id), 1)
+  assert.equal(await modEvents(tpm.id, 'batch_received', id), 1)
+  const late = ((await hq.api(`events?agent=${tpm.id}&limit=500`)).json as any[]).filter((e) => JSON.parse(e.payload).late === true)
+  assert.deepEqual(late, [], 'the new copy had nothing to send again')
+  assert.deepEqual(box.prompts.slice(1), ['Before the reload.'])
 })

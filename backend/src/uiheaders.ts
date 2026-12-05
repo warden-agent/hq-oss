@@ -59,3 +59,18 @@ export function pageFile(dist: string, pathname: string): string | null {
   const file = path.join(dist, pathname === '/' ? 'index.html' : pathname)
   return file.startsWith(dist + path.sep) ? file : null
 }
+
+/** Bug 544: the sign-in cookie goes only with requests under `/api` (the API and the page's socket, `/api/ws`), never with a page load. A browser
+ *  sends a cookie with every request to its host and path, whatever server answers: with `Path=/`, a reload while HQ was down handed it to any
+ *  program on HQ's port (and so does a visit to `/` on any other port of 127.0.0.1). The page and its files need no sign-in; the page's own
+ *  calls check that HQ is HQ before they go out again after HQ was away (Bug 491). Checked in a real browser in e2e/pagecookie.test.ts. */
+export const COOKIE_PATH = '/api'
+/** The paths of the page's socket: `/api/ws`, which the cookie goes with; `/ws` for tools that send the token themselves and a tab from before. */
+export const WS_PATHS = ['/api/ws', '/ws']
+const cookie = (value: string, p: string, gone = false) => `hq=${value}; Path=${p};${gone ? ' Max-Age=0;' : ''} SameSite=Strict; HttpOnly`
+/** What drops a cookie on `/`: the one HQ set before Bug 544 (a session cookie, which a browser that brings its tabs back keeps). */
+const dropOld = cookie('', '/', true)
+/** The Set-Cookie headers that sign a browser in: the cookie on COOKIE_PATH, and the old one on `/` dropped. */
+export const signInCookies = (token: string): string[] => [cookie(encodeURIComponent(token), COOKIE_PATH), dropOld]
+/** The Set-Cookie headers that drop the sign-in, the old one on `/` too. */
+export const signOutCookies = (): string[] => [cookie('', COOKIE_PATH, true), dropOld]

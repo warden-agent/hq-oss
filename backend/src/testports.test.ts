@@ -2,7 +2,7 @@
 // and the move itself against a real git checkout: the copy's files and start commands get the new port, the user's own folder is never touched, and a port
 // HQ can't be sure about is left where it is, with words that say who has it and what to do. The sandbox's side is in testrun.test.ts; a real app, a real
 // browser and a server holding the port, in smoke.test.ts.
-import { test } from 'node:test'
+import { after, test } from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import net from 'node:net'
@@ -12,15 +12,26 @@ import { execFileSync } from 'node:child_process'
 import type { HqEvent } from './events.ts'
 import type { LookPlan } from './smoke.ts'
 
-process.env.HQ_HOME = fs.mkdtempSync(path.join(os.tmpdir(), 'hq-testports-'))
+// Bug 570: everything this file makes is in one folder, removed at its end, so a run without scripts/own-tmp.mjs (which removes its own) leaves nothing behind
+const TMP = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'hq-testports-'))), tmp = (name: string) => fs.realpathSync(fs.mkdtempSync(path.join(TMP, name)))
+after(() => fs.rmSync(TMP, { recursive: true, force: true }))
+// Bug 570: a run with no --test-timeout (bare `node --test`) waits forever on anything that never answers (one hung for 4 minutes). The file takes seconds:
+// past this limit it stops itself, saying what it still waited on (`.unref()`: a run that is done ends at once, as before)
+const LIMIT_MS = 90_000
+setTimeout(() => {
+  console.error(`testports.test.ts was still running after ${LIMIT_MS / 1000} s, waiting on: ${process.getActiveResourcesInfo().join(', ') || 'nothing node can name'}. Stopped.`)
+  fs.rmSync(TMP, { recursive: true, force: true }); process.exit(1)
+}, LIMIT_MS).unref()
+process.env.HQ_HOME = tmp('home-')
 const { migrate, run } = await import('./db.ts'); migrate()
 const { PATHS } = await import('./config.ts')
 const { bus } = await import('./events.ts')
 const { blocked, dotenv, heldBy, mentions, moveAddresses, moveLine, ownPort, placePorts, portTaken, scanned, scriptsOf, unsureWords } = await import('./testports.ts')
 const { copyPorts, handing, releaseCopy } = await import('./copyports.ts')
 
-const sh = (cwd: string, ...args: string[]): string => execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', '-c', 'core.hooksPath=/dev/null', ...args], { cwd,
-  encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim()
+// Bug 570: no signing step that could wait for a passphrase, and a limit on each call
+const sh = (cwd: string, ...args: string[]): string => execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', '-c', 'core.hooksPath=/dev/null',
+  '-c', 'commit.gpgsign=false', ...args], { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 30_000 }).trim()
 const VITE = 'export default defineConfig({\n  server: {\n    proxy: {\n      "/api": "http://127.0.0.1:8000",\n    },\n  },\n});\n'
 const FILES: Record<string, string> = {
   'frontend/vite.config.ts': VITE,
@@ -31,7 +42,7 @@ const FILES: Record<string, string> = {
 }
 /** A git checkout with `files` committed, as a test run's throwaway one is, and the start steps of a two-part app whose api part hard-wires 8000. */
 function checkout(files: Record<string, string> = FILES) {
-  const wt = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'hq-testports-wt-'))); sh(wt, 'init', '-q')
+  const wt = tmp('wt-'); sh(wt, 'init', '-q')
   for (const [f, text] of Object.entries(files)) { fs.mkdirSync(path.dirname(path.join(wt, f)), { recursive: true }); fs.writeFileSync(path.join(wt, f), text) }
   sh(wt, 'add', '-A'); sh(wt, 'commit', '-qm', 'app')
   const recipe = { parts: [{ name: 'api', dir: 'backend', run: 'uv run --locked uvicorn app.main:app --host 127.0.0.1 --port 8000', port: 8000 as number | 'auto' },
@@ -40,6 +51,9 @@ function checkout(files: Record<string, string> = FILES) {
   const plan: LookPlan = { recipe, repoPath: '/nowhere/the-users-own-folder', how: 'x' }
   return { wt, plan }
 }
+/** A port the OS just gave out on 127.0.0.1, free again: nothing on the machine holds it (Bug 570: never a fixed one, another HQ may hold that) */
+const free = (): Promise<number> => new Promise((ok, no) => { const s = net.createServer().on('error', no).listen(0, '127.0.0.1', () => {
+  const p = (s.address() as net.AddressInfo).port; s.close(() => ok(p)) }) })
 const read = (wt: string, f: string): string => fs.readFileSync(path.join(wt, f), 'utf8')
 const mac = { platform: 'darwin', busy: async (p: number) => p === 8000 || p === 3001, who: async () => ({ who: "HQ's preview of shop", fix: 'Stop the app in the preview, then test again' }) }
 
@@ -240,21 +254,21 @@ test('nothing to do: a free port, a part HQ gives its port, and Linux (a run the
 })
 
 test('only real files inside the checkout are read or changed: a link out of it is left alone, and a folder that is no checkout is not guessed at', async () => {
-  const { wt, plan } = checkout(), outside = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'hq-testports-out-')), 'shared.env')
+  const { wt, plan } = checkout(), outside = path.join(tmp('out-'), 'shared.env')
   fs.writeFileSync(outside, 'API=http://localhost:8000\n'); fs.symlinkSync(outside, path.join(wt, 'backend', '.env'))
   fs.mkdirSync(path.join(wt, 'data')); fs.writeFileSync(path.join(wt, 'data', 'settings.json'), '{ "api": "http://localhost:8000" }\n'); fs.writeFileSync(path.join(wt, 'data', 'app.db'), 'a\0b 8000')
   const got = await placePorts(wt, plan, ['backend/.env', 'data', '../outside'], mac); assert.ok('plan' in got, JSON.stringify(got))
   assert.equal(fs.readFileSync(outside, 'utf8'), 'API=http://localhost:8000\n')
   assert.equal(read(wt, 'data/settings.json'), `{ "api": "http://localhost:${got.plan.moved![0]!.to}" }\n`) // a copied folder's own files are read
   assert.equal(read(wt, 'data/app.db'), 'a\0b 8000') // not a database
-  const bare = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'hq-testports-bare-'))), not = await placePorts(bare, plan, [], mac)
+  const bare = tmp('bare-'), not = await placePorts(bare, plan, [], mac)
   assert.ok('skip' in not && /couldn't run its own copy on another port: it couldn't search the code \(not a git repository/.test(not.skip), JSON.stringify(not))
 })
 
 // Bug 509: a folder on the way (not only the file itself) may be a link a branch committed or a run made: what it leads to is never read or rewritten,
 // and a checkout replaced by a link is not touched at all
 test('Bug 509: no port is rewritten through a linked folder, nor in a checkout that was replaced by a link', async () => {
-  const { wt, plan } = checkout(), dummy = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'hq-testports-dummy-')))
+  const { wt, plan } = checkout(), dummy = tmp('dummy-')
   fs.writeFileSync(path.join(dummy, '.env'), 'API=http://localhost:8000\n'); fs.writeFileSync(path.join(dummy, 'vite.config.ts'), VITE)
   fs.mkdirSync(path.join(wt, 'server')); fs.writeFileSync(path.join(wt, 'server', 'x'), ''); sh(wt, 'add', '-A'); sh(wt, 'commit', '-qm', 'server') // tracked
   fs.rmSync(path.join(wt, 'server'), { recursive: true }); fs.symlinkSync(dummy, path.join(wt, 'server'))
@@ -267,25 +281,34 @@ test('Bug 509: no port is rewritten through a linked folder, nor in a checkout t
   assert.equal(fs.readFileSync(path.join(`${two.wt}-real`, 'frontend/vite.config.ts'), 'utf8'), VITE); assert.equal(copyPorts().size, claims, 'its ports are given back')
 })
 
+// Bug 570: every port here is one the OS just gave out, never a fixed one: another HQ on the Mac (a fixer's isolated one was on 9000) held the old fixed
+// port, and the last check named it instead of "another program"
 test('heldBy: this HQ\'s own preview is named, of this project or another, by any of its parts\' ports', async () => {
+  const got = new Set<number>(); while (got.size < 4) got.add(await free()) // four different ones
+  const [api, page, other, stale] = [...got] as [number, number, number, number]
   run("INSERT INTO repos(id, name, path, kind, created_at) VALUES ('r1', 'shop', '/tmp/hq-testports-shop', 'local', 1), ('r2', 'garden', '/tmp/hq-testports-garden', 'local', 1)")
-  run("INSERT INTO previews(id, status, port, updated_at) VALUES ('r1', 'running', 3090, 1), ('r2', 'stopped', 3091, 1)")
-  for (const [id, port] of [['r1', 8000], ['r2', 9000]] as const) {
+  run("INSERT INTO previews(id, status, port, updated_at) VALUES ('r1', 'running', ?, 1), ('r2', 'stopped', ?, 1)", page, stale)
+  for (const [id, port] of [['r1', api], ['r2', other]] as const) {
     fs.mkdirSync(path.join(PATHS.home, 'previews', id), { recursive: true })
-    fs.writeFileSync(path.join(PATHS.home, 'previews', id, 'spec.json'), JSON.stringify({ parts: [{ env: { PORT: String(port) } }, { env: { PORT: '3090' } }] }))
+    fs.writeFileSync(path.join(PATHS.home, 'previews', id, 'spec.json'), JSON.stringify({ parts: [{ env: { PORT: String(port) } }, { env: { PORT: String(page) } }] }))
   }
-  assert.deepEqual(await heldBy(8000, 'r1'), { who: "HQ's preview of shop", fix: 'Stop the app in the preview, then test again' })
-  assert.deepEqual(await heldBy(3090, 'r1'), { who: "HQ's preview of shop", fix: 'Stop the app in the preview, then test again' })
-  assert.deepEqual(await heldBy(8000, 'r2'), { who: "HQ's preview of shop", fix: "Stop shop's app, then test again" })
-  // a stopped preview holds nothing: whoever lsof names has it, and with nobody listening, "another program"
-  assert.deepEqual(await heldBy(9000, 'r2'), { who: 'another program', fix: 'Stop it, then test again' })
+  assert.deepEqual(await heldBy(api, 'r1'), { who: "HQ's preview of shop", fix: 'Stop the app in the preview, then test again' })
+  assert.deepEqual(await heldBy(page, 'r1'), { who: "HQ's preview of shop", fix: 'Stop the app in the preview, then test again' })
+  assert.deepEqual(await heldBy(api, 'r2'), { who: "HQ's preview of shop", fix: "Stop shop's app, then test again" })
+  // a stopped preview holds nothing: whoever lsof names has it (here this test, listening there), and with nobody listening, "another program"
+  const s = await new Promise<net.Server>((ok, no) => { const x = net.createServer().on('error', no).listen(other, '127.0.0.1', () => ok(x)) })
+  try {
+    const by = await heldBy(other, 'r2'); assert.ok(by.who.endsWith(`(pid ${process.pid})`) && !/preview/.test(by.who), by.who); assert.equal(by.fix, 'Stop it, then test again')
+  } finally { await new Promise((ok) => s.close(ok)) }
+  assert.deepEqual(await heldBy(await free(), 'r2'), { who: 'another program', fix: 'Stop it, then test again' })
+
+  run("DELETE FROM previews WHERE id IN ('r1', 'r2')") // its ports are the OS's again: a later test's free one may be one of them
 })
 
 // Bug 381: after a merge HQ restarts the preview (preview.ts restartAfterMerge): it ends the app, then starts it on main. A look that started in those seconds
 // found the fixed port free and ran its copy there, and the preview's start was then refused ("Can't start shop: port N (api) is being used by node in
 // …hq-test-T-02/backend") and stayed stopped. A port one of this HQ's previews was given counts as taken whether or not its app listens there yet.
 test('Bug 381: a port HQ\'s preview was given is taken while its app isn\'t listening (restarting, installing); a stopped or crashed one\'s is free', async () => {
-  const free = (): Promise<number> => new Promise((ok) => { const s = net.createServer().listen(0, '127.0.0.1', () => { const p = (s.address() as net.AddressInfo).port; s.close(() => ok(p)) }) })
   const api = await free(), page = await free(), other = await free()
   run("INSERT INTO repos(id, name, path, kind, created_at) VALUES ('b381', 'b381shop', '/tmp/hq-testports-b381', 'local', 1)")
   fs.mkdirSync(path.join(PATHS.home, 'previews', 'b381'), { recursive: true })
@@ -316,7 +339,6 @@ test('Bug 381: a port HQ\'s preview was given is taken while its app isn\'t list
 // same fixed port was started on it, then read "running" off the copy's page. What a copy was given is HQ's own record now, from the moment its ports are
 // settled until its checkout goes: taken for the previews (preview.ts choosePorts, e2e/test-copy-ports.test.ts) and for another copy, which moves off it.
 test('Bug 410: a test copy\'s fixed port is taken, and named as HQ\'s test, from its settling until its checkout is gone; a preview start on its way too', async () => {
-  const free = (): Promise<number> => new Promise((ok) => { const s = net.createServer().listen(0, '127.0.0.1', () => { const p = (s.address() as net.AddressInfo).port; s.close(() => ok(p)) }) })
   const api = await free(), darwin = { platform: 'darwin' }
   run("INSERT INTO repos(id, name, path, kind, created_at) VALUES ('b410', 'b410shop', '/tmp/hq-testports-b410', 'local', 1)")
   const copy = () => {

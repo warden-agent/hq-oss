@@ -7,6 +7,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { spawn } from 'node:child_process'
+import { outputBlock } from './fence.ts'
 import { createRequire } from 'node:module'
 import { gitExec, gitExecSync } from './gitsafe.ts'
 import { DEFAULTS, ENGINEER_CACHE, PATHS, PORTS } from './config.ts'
@@ -15,10 +16,10 @@ import { getSetting, now } from './db.ts'
 import { emit, patch } from './events.ts'
 import { withTurn } from './heavy.ts'
 import { combinedCommit } from './localmerge.ts'
-import { killUnder } from './procs.ts'
+import { endMarked, killUnder, newRunMark, RUN_MARK, sweepMarked } from './procs.ts'
 import { runPorts } from './runports.ts'
-import { cacheEnv, checkoutReads, HOME_SECRETS, installCaches, rustReads, toolReads } from './roles.ts'
-import { ownLockDirs, projectCache, runProject } from './cachedirs.ts'
+import { cacheEnv, checkoutReads, goTelemetryDir, HOME_SECRETS, installCaches, rustReads, toolReads } from './roles.ts'
+import { ownLockDirs, projectCache, runProject, testCheckoutOf } from './cachedirs.ts'
 import { git } from './reposync.ts'
 import { asPort, id, real } from './util.ts'
 import { ownFolder, plainFolder, readPlain, writePlain } from './safefs.mjs'
@@ -34,6 +35,7 @@ import { CONTROL, folderWords, oddName, partCmd } from './cmdfolder.ts'
 import type { Seen } from './smokerules.ts'
 import { releaseCopy } from './copyports.ts'
 import { socketPath } from './tmux.ts'
+import { runProxy } from './runproxy.ts'
 import { HQ_FOLDERS, plainName, quoted } from './names.ts'
 
 /** `stop`: HQ can't install the packages the project's own way (its package manager isn't installed, say), in words for the user: nothing runs (Bug 392).
@@ -184,8 +186,10 @@ const q = (s: string): string => {
 /** What a test run can't read: HQ's and Claude's own files and the user's credentials. The install step has the network on, so a
  *  package's install script could send what it reads. */
 const hiddenPaths = (): string[] => [PATHS.home, ...ghFolders(), ...HOME_SECRETS.map((p) => path.join(os.homedir(), p))].map(real)
-/** The project's main checkout, for a run in a test checkout of it (`<repo>/.claude/worktrees/<name>`, as testWorktree makes them), from the path alone. */
-const repoOf = (wt: string): string | null => /^(.+)\/\.claude\/worktrees\/[^/]+$/.exec(wt)?.[1] ?? null
+/** The project's main checkout, for a run in a test checkout of it (`<repo>/.claude/worktrees/hq-test-*`, as testWorktree makes them), from the path alone.
+ *  Bug 540: at the checkout's top or in any folder under it (a workspace member's install runs in `<checkout>/web`): such a run hid only the home, so for a
+ *  project kept outside it, an install with the network on could read the main checkout's .env. */
+const repoOf = (wt: string): string | null => testCheckoutOf(wt)?.repo ?? null
 const within = (p: string, d: string): boolean => p === d || p.startsWith(d + path.sep)
 /** Bug 485: what no run reads beyond readsBack: the home (other logins, browser data, shell history, other projects' .env files), and the project's main
  *  checkout when it is outside the home (its .env and data). No home when it is the root folder or not a full path: hiding it would hide everything. */
@@ -222,36 +226,91 @@ const gitDirOf = (repo: string): string[] => {
  *  tracked in it whole: what a run may not read there. The rest is the project's code, which the run has anyway, and tools read it as they look in the
  *  folders above the one they run in: npm and Yarn a workspace root's package.json and then its members', Yarn 4 each .yarnrc.yml, cargo a workspace
  *  root's Cargo.toml and its targets, pytest and uv their settings; one they can't read stops them ("EPERM", "Parse error when loading", "no targets").
- *  Null when git can't say, or there are too many to list (then the whole main checkout stays hidden). Read as the run starts: a file made later isn't on it. */
+ *  Read as the run starts: a file made later isn't on it. `hide`: their paths. Bug 559: past MAX_UNTRACKED (macOS takes ever longer to read its rules: 0.1 s
+ *  for 500, 1.7 s for 2,000, 12 s for 5,000, and refuses 10,000) the whole main checkout was hidden, and a tool that reads its files from the test checkout
+ *  inside it (Yarn 4's workspaces: "EPERM ... .yarnrc.yml") failed with no word why. Now folders that hold many of them are hidden whole instead (foldUntracked;
+ *  `whole`: those, which hold files git tracks too), and a run they make fail says so (hidWords). `hide: null`: the whole main checkout stays hidden, `why`. */
 const MAX_UNTRACKED = 500
-export function untrackedIn(repo: string): string[] | null {
+export type MainHidden = { hide: string[]; whole: string[]; odd: string[] } | { hide: null; why: 'many' | 'name' | 'git' }
+export function untrackedIn(repo: string): MainHidden {
+  let got: string[]
   try {
-    const got = gitExecSync(['--no-optional-locks', 'ls-files', '-z', '--others', '--directory'], { cwd: repo, timeout: 10_000, maxBuffer: 16 << 20 })
-      .split('\0').filter(Boolean).map((f) => path.join(repo, f.replace(/\/$/, '')))
-    return got.length <= MAX_UNTRACKED && !got.some((f) => CONTROL.test(f)) ? got : null // Bug 502: one the rules can't name hides it all (q)
-  } catch { return null }
+    got = gitExecSync(['--no-optional-locks', 'ls-files', '-z', '--others', '--directory'], { cwd: repo, timeout: 10_000, maxBuffer: 64 << 20 })
+      .split('\0').filter(Boolean).map((f) => f.replace(/\/$/, ''))
+  } catch { return { hide: null, why: 'git' } }
+  if (CONTROL.test(repo)) return { hide: null, why: 'name' }
+  const f = foldUntracked(got, MAX_UNTRACKED)
+  const at = (ps: string[]): string[] => ps.map((p) => path.join(repo, p))
+  return 'why' in f ? { hide: null, why: f.why } : { hide: at(f.hide), whole: at(f.whole), odd: at(f.odd) }
+}
+const reEsc = (s: string): string => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+/** Bug 559: HQ's words, after what failed, when it hid more of the main checkout (`repo`) than what git doesn't track (untrackedIn) and what the run printed
+ *  (`output`) names a path in that: what it hid, why, and what the user can do. '' otherwise: most failures have nothing to do with it. */
+export function hidWords(repo: string, main: MainHidden, output: string): string {
+  const spell = [...new Set([repo, real(repo)])], name = (p: string) => `\`${path.relative(repo, p).replace(/`/g, "'").slice(0, 80)}\``
+  const named = (p: string, not?: string) => spell.some((r) => new RegExp(`${reEsc(path.join(r, path.relative(repo, p)))}(?=$|[/'"\\s:,;)\\]])${not ? `(?!/${reEsc(not)})` : ''}`, 'm').test(output))
+  const at = `the project's main checkout (\`${repo.replace(/`/g, "'")}\`)`, hides = 'HQ hides what git doesn\'t track there from its test runs (.env files, data)'
+  const clean = ' Remove what git doesn\'t track there that the project doesn\'t need (build leftovers, logs), then test again.'
+  if (main.hide === null) {
+    if (!named(repo, '.claude/worktrees/')) return ''
+    return ` HQ hid ${at} whole from this run, the files git tracks too, and what failed reads it. ${main.why === 'git' ? 'Git couldn\'t say what it doesn\'t track there.'
+      : `${hides}, and ${main.why === 'many' ? `there are more of those at its top than HQ's sandbox rules can name one by one (over ${MAX_UNTRACKED}).${clean}`
+        : 'one of those at its top has a name HQ\'s sandbox rules can\'t hold (a control character). Rename or remove it, then test again.'}`}`
+  }
+  const hit = main.whole.filter((w) => named(w)); if (!hit.length) return ''
+  const list = hit.slice(0, 3).map(name).join(', ') + (hit.length > 3 ? ` and ${hit.length - 3} more` : ''), one = hit.length === 1, odd = hit.some((h) => main.odd.includes(h))
+  return ` HQ hid ${one ? 'the folder' : 'the folders'} ${list} of ${at} whole from this run, the files git tracks in ${one ? 'it' : 'them'} too, and what failed reads`
+    + ` ${one ? 'it' : 'them'}. ${hides}, and ${one ? 'that folder holds' : 'those folders hold'} ${odd ? 'a name HQ\'s sandbox rules can\'t hold (a control character) or '
+      : ''}more of those than ${odd ? 'they' : 'its sandbox rules'} can name one by one (over ${MAX_UNTRACKED} in all).${clean}`
+}
+/** Bug 559: what git doesn't track (`rel`: paths in the main checkout, '/' between folders) in at most `max` rules: a name the rules can't hold (Bug 502:
+ *  a control character, q) is hidden by the folder above it; then, from the deepest folders up, the folders holding the most of them are hidden whole in
+ *  their place, as few as it takes (`whole`), never the checkout's top: the files tools look for there stay readable. `why` when the top itself has too
+ *  many, or such a name. */
+export function foldUntracked(rel: string[], max: number): { hide: string[]; whole: string[]; odd: string[] } | { why: 'many' | 'name' } {
+  const whole = new Set<string>(), odd = new Set<string>(), all = new Set<string>()
+  for (const p of rel) {
+    const parts = p.split('/'), i = parts.findIndex((s) => CONTROL.test(s))
+    if (i === 0) return { why: 'name' }
+    if (i > 0) { whole.add(parts.slice(0, i).join('/')); odd.add(parts.slice(0, i).join('/')) }
+    all.add(i > 0 ? parts.slice(0, i).join('/') : p)
+  }
+  const under = (p: string): boolean => { for (let i = p.indexOf('/'); i > 0; i = p.indexOf('/', i + 1)) if (all.has(p.slice(0, i))) return true; return false }
+  let hide = [...all].filter((p) => !under(p))
+  const depth = (p: string): number => p.split('/').length
+  for (let level = Math.max(1, ...hide.map(depth)) - 1; hide.length > max && level >= 1; level--) {
+    const groups = new Map<string, number>()
+    for (const p of hide) if (depth(p) > level) { const a = p.split('/').slice(0, level).join('/'); groups.set(a, (groups.get(a) ?? 0) + 1) }
+    const fold = new Set<string>(); let left = hide.length
+    for (const [a, n] of [...groups].sort((x, y) => y[1] - x[1])) { if (left <= max || n < 2) break; fold.add(a); left -= n - 1 }
+    if (!fold.size) continue
+    hide = [...hide.filter((p) => !(depth(p) > level && fold.has(p.split('/').slice(0, level).join('/')))), ...fold]; for (const a of fold) whole.add(a)
+  }
+  if (hide.length > max) return { why: 'many' }
+  const kept = new Set(hide); return { hide, whole: [...whole].filter((w) => kept.has(w)), odd: [...odd].filter((w) => kept.has(w)) }
 }
 /** The scripts HQ's own tests run in place of the browser runners (HQ_LOOK_RUNNER, HQ_SCENARIO_RUNNER: e2e/fake-look.mjs, fake-scenario.mjs), which are
  *  not beside this file: with HQ's code in the home they were unreadable, and every scenario in those tests "ended with no result". */
 const standIns = (): string[] => [process.env.HQ_LOOK_RUNNER, process.env.HQ_SCENARIO_RUNNER].filter((p): p is string => !!p && path.isAbsolute(p))
 /** Go's own usage counters on a Mac (~/Library/Application Support/go/telemetry): unreadable, every `go` command printed "error acquiring upload token"
  *  first, which HQ then took for the failure of a Go test run. Counts of Go's own commands, nothing of the user's. */
-const goTelemetry = (): string[] => process.platform === 'darwin' ? [path.join(os.homedir(), 'Library', 'Application Support', 'go', 'telemetry')] : []
-/** Bug 485: what a run may read of hiddenRoots: the checkout, what it may write (the package caches, its temp folder), the main checkout's git folder and
+const goTelemetry = (): string[] => process.platform === 'darwin' ? [goTelemetryDir('darwin')] : [] // engineers' too: roles.ts goReads (Bug 562)
+/** Bug 485: what a run may read of hiddenRoots: the checkout (Bug 540: all of it, for a run in a folder of it: npm, Yarn and cargo read the workspace root's
+ *  files above a member; it writes only its own folder), what it may write (the package caches, its temp folder), the main checkout's git folder and
  *  the config files tools look for above it (Bug 423: for when the main checkout stays hidden whole), the package tools and runtimes installed in the
  *  home (Bugs 71, 413: what an engineer's sandbox opens), the Node HQ runs, HQ's own scripts and packages, and HQ's browser. Both spellings of a linked
  *  path; only those in `roots`. */
 export function readsBack(wt: string, roots: string[], writes: string[] = []): string[] {
   const repo = repoOf(wt), node = path.dirname(process.execPath)
   const PATH = [process.env.PATH ?? '', node, path.dirname(real(process.execPath))].join(path.delimiter)
-  const all = [wt, ...writes, ...(repo ? gitDirOf(repo) : []), ...checkoutReads(repo ?? undefined), ...toolReads(PATH, os.homedir()), ...rustReads(),
+  const all = [testCheckoutOf(wt)?.top ?? wt, wt, ...writes, ...(repo ? gitDirOf(repo) : []), ...checkoutReads(repo ?? undefined), ...toolReads(PATH, os.homedir()), ...rustReads(),
     ...hqCode(), ...standIns(), browsersDir(), ...goTelemetry()]
   return [...new Set(all.flatMap((p) => [p, real(p)]))].filter((p) => roots.some((r) => within(p, r)) && !CONTROL.test(p)) // Bug 502: not given back (q)
 }
 /** The rules that give a run in a test checkout the main checkout's code back (untrackedIn): all of it, then what git doesn't track hidden again. On Linux
  *  an untracked link is left as it is: a mount over it would land on what it points to, which the rest of the rules already decide. */
-function code(wt: string): { mac: string; linux: string[] }[] {
-  const repo = repoOf(wt), others = repo ? untrackedIn(repo) : null; if (!repo || !others) return []
+function code(wt: string, main?: MainHidden): { mac: string; linux: string[] }[] {
+  const repo = repoOf(wt), others = repo ? (main ?? untrackedIn(repo)).hide : null; if (!repo || !others) return []
   const r = real(repo), sub = (p: string) => `(subpath ${q(p)})`, kind = (p: string) => { try { return fs.lstatSync(p) } catch { return null } }
   return [{ mac: `(allow file-read* ${sub(r)})`, linux: ['--ro-bind', r, r] }, ...others.map((o) => path.join(r, path.relative(repo, o))).flatMap((o) => {
     const k = kind(o); if (!k) return []
@@ -265,6 +324,12 @@ function code(wt: string): { mac: string; linux: string[] }[] {
 export const MACH_DENIED = '(deny mach-lookup (global-name "com.apple.coreservices.launchservicesd" "com.apple.coreservices.quarantine-resolver" '
   + '"com.apple.pasteboard.1" "com.apple.pboard" "com.apple.SecurityServer" "com.apple.security.agent" "com.apple.security.keychain" '
   + '"com.apple.keychainsharingmessagingd" "com.apple.coreservices.appleevents") (global-name-prefix "com.apple.lsd") (global-name-prefix "com.apple.securityd"))'
+/** Bug 560: a run may open terminals of its own (tmux, `script`, node-pty: macOS's /dev/ptmx), and no other: the terminals the user's shells and HQ's agents
+ *  are in (/dev/ttys*) are neither read (what is typed there) nor written. macOS marks the one a program opened through /dev/ptmx as that program's
+ *  ("com.apple.sandbox.pty", as Apple's own app profile does). Later rules win, so the allow for its own comes after the deny. */
+export const TERMINALS = ['(allow pseudo-tty)', '(allow file-read* file-write* file-ioctl (literal "/dev/ptmx"))',
+  '(deny file-read* file-write* (regex #"^/dev/ttys[0-9]+$"))',
+  '(allow file-read* file-write* file-ioctl (require-all (regex #"^/dev/ttys[0-9]+$") (extension "com.apple.sandbox.pty")))']
 /** Bug 498: what a run may write on a Mac: its checkout and its own temp folder (`tmp`), and its package caches (cacheWrites). Never the rest of /tmp or the
  *  user's temp folders, where other programs keep what they trust: HQ's tmux socket, its agents' folders, the UI tester's browser folder. */
 const runWrites = (wt: string, tmp: string | null | undefined): string[] => [wt, ...(tmp ? [real(tmp)] : [])]
@@ -295,18 +360,19 @@ const hqPorts = (): number[] => [PORTS.ui, PORTS.hooks, PORTS.mcp].filter((p) =>
  *  that still names one fails there; it never reaches that server. Later rules win, so these come last. `tmp`: the run's own temp folder (runWrites).
  *  Listening: macOS's rules can't tell a server on 127.0.0.1 from one on every address ("localhost" in a rule for the run's own address matches any address
  *  of the machine, 0.0.0.0 too; spike 2026-12-03, macOS 15.6), and most dev servers listen on every address, so the run may listen on any port but HQ's. */
-export function sandboxProfile(wt: string, o: { network: boolean; block?: number[]; tmp?: string | null; cache?: RunCache }): string {
+export function sandboxProfile(wt: string, o: { network: boolean; block?: number[]; tmp?: string | null; cache?: RunCache; main?: MainHidden }): string {
   const block = (o.block ?? []).filter((p) => Number.isInteger(p) && p > 0 && p < 65536), cache = o.cache ?? runCache(wt, o.tmp, o.network)
   const writable = runWrites(wt, o.tmp), sub = (p: string) => `(subpath ${q(p)})`
   const kept = cacheWrites(cache), writes = [...writable, ...kept].map(sub).join(' ')
   const hidden = hiddenPaths().map(sub).join(' '), roots = hiddenRoots(wt)
   return ['(version 1)', '(allow default)', '(deny file-write*)',
-    `(allow file-write* ${writes} (literal "/dev/null") (literal "/dev/zero") (literal "/dev/stdout") (literal "/dev/stderr") (literal "/dev/tty") (regex #"^/dev/ttys[0-9]+$") (regex #"^/dev/fd/"))`,
+    `(allow file-write* ${writes} (literal "/dev/null") (literal "/dev/zero") (literal "/dev/stdout") (literal "/dev/stderr") (literal "/dev/tty") (regex #"^/dev/fd/"))`,
     ...unlinkKept(kept),
+    ...TERMINALS,
     // Bug 485: nothing of the home but readsBack and the main checkout's code, whichever step: a test could leave what it read in the checkout for the next
     // install to send. A folder's details (not its list of files) stay readable, as in an engineer's sandbox: a program that finds its own path (Node) checks
     // each folder on it
-    ...(roots.length ? [`(deny file-read* ${roots.map(sub).join(' ')})`, '(allow file-read-metadata (vnode-type DIRECTORY))', ...code(wt).map((c) => c.mac),
+    ...(roots.length ? [`(deny file-read* ${roots.map(sub).join(' ')})`, '(allow file-read-metadata (vnode-type DIRECTORY))', ...code(wt, o.main).map((c) => c.mac),
       `(allow file-read* ${readsBack(wt, roots, [...writable, ...(cache.shared ? [cache.dir, ...kept] : [])]).map(sub).join(' ')})`] : []),
     // Bug 517: no project's caches but the run's own project's (the folder itself may be looked at: a program that finds its own path checks each folder)
     `(deny file-read* ${sub(ENGINEER_CACHE)})`, `(allow file-read-metadata (literal ${q(ENGINEER_CACHE)}))`,
@@ -341,16 +407,22 @@ function tmuxFolder(wt: string, roots: string[]): string[] {
   const own = ['/tmp', '/run', ...roots].flatMap((p) => [p, real(p)])
   return [...new Set([dir, real(dir)])].filter((d) => !own.some((o) => within(d, o)) && !within(wt, d) && !within(ENGINEER_CACHE, d) && d !== '/')
 }
+/** Bug 548: where a Linux install step finds HQ's proxy (runproxy.ts), its one way out of a network of its own, and what offers it there (netbridge.mjs). */
+export const NET_SOCK = '/run/hq-net.sock'
+const NET_BRIDGE = path.join(import.meta.dirname, 'netbridge.mjs')
 /** Linux's sandbox for a test run, the same rules with bubblewrap: the whole machine read-only, then what's writable, then what's hidden.
- *  /tmp and /run are the run's own, which takes tmux's, Docker's and ssh-agent's sockets out of reach; a read-only mount alone doesn't. */
-export function bwrapArgs(wt: string, o: { network: boolean; gitConfig?: string | null; cache?: RunCache }): string[] {
+ *  /tmp and /run are the run's own, which takes tmux's, Docker's and ssh-agent's sockets out of reach; a read-only mount alone doesn't.
+ *  Every run has a network of its own (Bug 548: never the machine's, whose 127.0.0.1 has HQ's ports and whose abstract sockets are reachable from any
+ *  folder). `network` with `proxy` (runSandboxed's runProxy socket): the install step reaches the internet through it, mounted at NET_SOCK; with no
+ *  proxy it reaches nothing. */
+export function bwrapArgs(wt: string, o: { network: boolean; gitConfig?: string | null; cache?: RunCache; main?: MainHidden; proxy?: string | null }): string[] {
   const roots = hiddenRoots(wt), repo = repoOf(wt), back = readsBack(wt, roots).filter((p) => fs.existsSync(p)), cache = o.cache ?? runCache(wt, null, o.network)
   // Bug 489: the repo's history for a test that runs git, when its own /tmp hides it (a repo under /tmp, or the main checkout a linked worktree of one there);
   // in the home or the main checkout readsBack has it already. gitDirOf: from the main checkout's path, never from the checkout's .git, which the run can write
   const git = (repo ? gitDirOf(repo) : []).filter((p) => !back.includes(p))
   return ['--ro-bind', '/', '/', '--dev', '/dev', '--proc', '/proc', '--tmpfs', '/tmp', '--tmpfs', '/run', '--ro-bind-try', '/run/systemd/resolve', '/run/systemd/resolve',
     // Bug 485: an empty home, with the main checkout's code and readsBack in it read-only
-    ...roots.flatMap((r) => ['--tmpfs', r]), ...code(wt).flatMap((c) => c.linux), ...back.flatMap((p) => ['--ro-bind-try', p, p]),
+    ...roots.flatMap((r) => ['--tmpfs', r]), ...code(wt, o.main).flatMap((c) => c.linux), ...back.flatMap((p) => ['--ro-bind-try', p, p]),
     ...git.flatMap((p) => ['--ro-bind', p, p]),
     '--bind', wt, wt, ...(o.gitConfig ? ['--ro-bind', o.gitConfig, o.gitConfig] : []), // gitIdentity's
     // Bug 517: no project's caches but the run's own project's, which only an install may write; a run with no project keeps its downloads in its own /tmp
@@ -360,7 +432,8 @@ export function bwrapArgs(wt: string, o: { network: boolean; gitConfig?: string 
     ...tmuxFolder(wt, roots).flatMap((d) => ['--perms', '0000', '--tmpfs', d]),
     // the home stays read-only, as the machine's was, and as on a Mac: what is mounted in it (the checkout, the caches) keeps its own (not recursive)
     ...roots.flatMap((r) => ['--remount-ro', r]),
-    '--unshare-all', ...(o.network ? ['--share-net'] : []), '--die-with-parent', '--new-session', '--chdir', wt]
+    ...(o.network && o.proxy ? ['--ro-bind', o.proxy, NET_SOCK] : []), // a connect works through a read-only mount (Bug 529)
+    '--unshare-all', '--die-with-parent', '--new-session', '--chdir', wt]
 }
 /** The folder a run is in, by the path HQ made it at: the folder above it by its real path (the sandbox compares those), the folder itself never followed.
  *  A run on a Mac may write its checkout and so swap the folder itself for a link: followed, the next run's rules would name where it points (the home) as the
@@ -370,15 +443,21 @@ export function runFolder(cwd: string): string | null {
 }
 const sandboxBin = (): string => process.env.HQ_SANDBOX_BIN ?? (process.platform === 'darwin' ? '/usr/bin/sandbox-exec' : 'bwrap')
 /** How to run `cmd` sandboxed on this machine. `block`: see sandboxProfile (Linux gives the run a network of its own, with nothing of the machine's in it).
+ *  `proxy`: on Linux, the install step's way out (bwrapArgs), which netbridge.mjs offers the command.
  *  `gitConfig`: the run's own git settings (gitIdentity), which Linux's sandbox mounts read-only (on a Mac it is in the run's temp folder already). `tmp`:
  *  the run's own temp folder on a Mac (ownTmp), the one temp folder it may write (Linux gives it a /tmp of its own). */
-export function sandboxCommand(cwd: string, cmd: string, o: { network: boolean; block?: number[]; gitConfig?: string | null; tmp?: string | null; cache?: RunCache }):
+export function sandboxCommand(cwd: string, cmd: string, o: { network: boolean; block?: number[]; gitConfig?: string | null; tmp?: string | null; cache?: RunCache
+  main?: MainHidden; proxy?: string | null }):
   { bin: string; args: string[] } {
   const wt = runFolder(cwd), sh = ['/bin/sh', '-c', cmd]
   if (!wt) throw new Error(`the test checkout isn't the folder HQ made any more (something run in it replaced it with a link, or removed it), so HQ ran nothing more there`)
   o = { ...o, cache: o.cache ?? runCache(wt, o.tmp, o.network) } // Bug 517: checked here, as it goes into the rules
-  return { bin: sandboxBin(), args: [...(process.platform === 'darwin' ? ['-p', sandboxProfile(wt, o)] : bwrapArgs(wt, o)), ...sh] }
+  if (process.platform === 'darwin') return { bin: sandboxBin(), args: ['-p', sandboxProfile(wt, o), ...sh] }
+  return { bin: sandboxBin(), args: [...bwrapArgs(wt, o), ...bridged(sh, o)] }
 }
+/** Bug 548: the command of a Linux run, behind netbridge.mjs when it has HQ's proxy to offer. */
+export const bridged = (sh: string[], o: { network: boolean; proxy?: string | null }): string[] =>
+  o.network && o.proxy ? [process.execPath, NET_BRIDGE, NET_SOCK, ...sh] : sh
 let worked: string | null = null // the sandbox last seen working; a failure is looked at again each time, the user may have just fixed it
 /** Why this machine can't run auto mode, in words for the user with the fix, or null when it can. It runs the sandbox for real: a Linux
  *  can have bubblewrap and still refuse it (Ubuntu can block what it needs). Engineers' sandbox on Linux needs bubblewrap and socat too. */
@@ -397,7 +476,8 @@ export async function sandboxProblem(): Promise<string | null> {
 /** `output`: the last TAIL characters. `earlier`: the lines before those that named a failure or an error, '' when none did (Bug 82). `summary`: the test runners'
  *  summary lines from anywhere in the output, null when there were too many to keep (testcounts.ts, Bug 126). */
 export type RunResult = { code: number | null; output: string; earlier: string; timedOut: boolean; sandboxFailed: boolean; summary?: string[] | null; names?: Watched
-  cmd?: string; ran?: PartRan[] } // cmd (Bug 411): of a command run part by part, the part this result is of (the one that failed or was stopped); ran: when all passed, each part
+  cmd?: string; ran?: PartRan[]; hid?: string } // cmd (Bug 411): of a command run part by part, the part this result is of (the one that failed or was stopped); ran: when all passed, each part
+// hid (Bug 559): of a failed run, hidWords
 /** One part of a run that passed: its folder, its command, and the count its runner's summary gave (null: none HQ could read). */
 export type PartRan = { dir: string; cmd: string; counts: Counts | null }
 const TAIL = 8000, EARLIER = 4000
@@ -434,7 +514,7 @@ export function failureLines(): { take: (chunk: string) => void; before: (at: nu
 }
 const running = new Map<number, string>() // the process groups of the runs under way, and the folder each runs in
 /** The backend is going down. A run's time limit is a timer in this process, so a run left behind would never end (Bug 69). */
-export function killTestRuns(): void { for (const g of running.keys()) { try { process.kill(-g, 'SIGKILL') } catch { /* gone */ } } }
+export function killTestRuns(): void { for (const g of running.keys()) { try { process.kill(-g, 'SIGKILL') } catch { /* gone */ } } sweepMarked({ all: true }) }
 /** The folders test runs are under way in: their servers are the run's, not leftovers (Bug 75). */
 export const testRunDirs = (): string[] => [...running.values()]
 /** A run's own temp folder on a Mac, gone when the run ends, however it ends: a run that's killed never deletes its own temp files, and
@@ -475,6 +555,8 @@ export function sweepRunTmp(): string[] {
   }
   return gone
 }
+/** Bug 547: a mark for every process of one sandboxed run (procs.ts RUN_MARK), on a Mac; null on Linux, where bubblewrap ends them all with the run. */
+export const runMark = (): string | null => process.platform === 'darwin' ? newRunMark() : null
 /** Runs `cmd` in `cwd` in the sandbox with a clean environment: no tokens, no agent ids, nothing of the backend's but PATH and HOME.
  *  With no sandbox nothing runs: HQ never runs this code bare. `env`: added to that (a test run's own ports, Bug 273). `folders`: where the command starts
  *  its runners, when the caller knows (a part of a command run part by part); else read from the command (testFolders). */
@@ -489,12 +571,18 @@ export function runSandboxed(cwd: string, cmd: string, o: { network: boolean; ti
   return new Promise((resolve) => {
     if (o.signal?.aborted) return resolve({ code: null, output: '', earlier: '', timedOut: false, sandboxFailed: false }) // stopped before it began: nothing runs
     const own = runTmp(), tmp = process.platform === 'darwin' ? own : null, gitConfig = gitIdentity(own) // on Linux `own` holds only the git settings
-    let box: { bin: string; args: string[] }, env: Record<string, string>
+    const mark = runMark() // Bug 547: what every process of this run carries, found and ended when it ends
+    let box: { bin: string; args: string[] }, env: Record<string, string>, main: MainHidden | undefined, proxy: ReturnType<typeof runProxy> | null = null
+    // Bug 559: what of the main checkout it hides, read once: the rules are made from it, and a failure that reads more of it than git doesn't track says so
+    const repo = repoOf(runFolder(cwd) ?? cwd)
     try { // Bug 489: nothing runs in a folder that isn't the one HQ made any more (runFolder); Bug 517: nor with a cache folder that isn't HQ's own
-      const cache = runCache(runFolder(cwd) ?? cwd, tmp, o.network)
-      box = sandboxCommand(cwd, cmd, { ...o, gitConfig, tmp, cache })
-      env = { ...cleanEnv(tmp, gitConfig, cache, cmd), ...(o.network ? {} : NO_NETWORK_ENV), ...o.env }
+      const cache = runCache(runFolder(cwd) ?? cwd, tmp, o.network); main = repo ? untrackedIn(repo) : undefined
+      // Bug 548: a Linux install step's one way out, which ends with the run (on a Mac the sandbox's rules keep it off this machine's servers)
+      if (o.network && process.platform !== 'darwin') proxy = runProxy(path.join(own, 'net.sock'))
+      box = sandboxCommand(cwd, cmd, { ...o, gitConfig, tmp, cache, main, proxy: proxy?.sock })
+      env = { ...cleanEnv(tmp, gitConfig, cache, cmd), ...(o.network ? {} : NO_NETWORK_ENV), ...o.env, ...(mark ? { [RUN_MARK]: mark } : {}) }
     } catch (e) {
+      void proxy?.close()
       void fs.promises.rm(own, { recursive: true, force: true }).catch(() => {}).then(() => resolve({ code: null, output: (e as Error).message, earlier: '', timedOut: false,
         sandboxFailed: true })); return
     }
@@ -512,12 +600,15 @@ export function runSandboxed(cwd: string, cmd: string, o: { network: boolean; ti
     o.signal?.addEventListener('abort', kill) // nobody will read what it says, so no grace for its last words (Bug 89)
     let result: RunResult | null = null // the first word wins: a program that won't start sends 'error' and then 'close'
     const done = (r: RunResult) => { clearTimeout(timer); clearTimeout(hard); o.signal?.removeEventListener('abort', kill); if (result) return; result = r
-      void fs.promises.rm(own, { recursive: true, force: true }).catch(() => {}).then(() => resolve(r)) }
+      void Promise.resolve(proxy?.close()).then(() => fs.promises.rm(own, { recursive: true, force: true })).catch(() => {}).then(() => resolve(r)) }
     p.on('error', (e) => done({ code: null, output: `${bin} wouldn't start, and HQ won't run the tests without it: ${(e as Error).message}`, earlier: '', timedOut,
       sandboxFailed: true }))
-    p.on('close', (code) => { kill(); running.delete(p.pid!)
-      done({ code, output: output.trim(), earlier: fails.before(total - output.length), timedOut, sandboxFailed: /^(sandbox-exec|bwrap): /m.test(output), summary: sums.lines(),
-        names: names.seen() }) })
+    // Bug 547: and on a Mac whatever it started that left its process group, before anyone reads what the run left: such a program could still write there
+    p.on('close', (code) => { kill(); running.delete(p.pid!); clearTimeout(timer); clearTimeout(hard)
+      const earlier = fails.before(total - output.length), hid = code !== 0 && !timedOut && repo && main ? hidWords(repo, main, `${earlier}\n${output}`) : ''
+      const r: RunResult = { code, output: output.trim(), earlier, timedOut, sandboxFailed: /^(sandbox-exec|bwrap): /m.test(output), summary: sums.lines(),
+        names: names.seen(), ...(hid ? { hid } : {}) }
+      void (mark ? endMarked(mark).catch(() => 0) : Promise.resolve(0)).then(() => done(r)) })
   })
 }
 
@@ -588,9 +679,10 @@ export async function sweepTestWorktrees(repoPath: string): Promise<void> {
  *  have a failed test in them, so HQ calls it a failure (failedAnyway). */
 export type TestResult = { kind: 'pass'; test: string; output: string; counts: Counts | null; ms: number; names: Watched; seen?: Seen; parts?: PartRan[] }
   | { kind: 'fail'; test: string; output: string; earlier: string; hung?: boolean; unproven?: boolean; missing?: number; outside?: number; look?: boolean; review?: boolean
-    asked?: boolean; tester?: boolean; basePassed?: boolean; rulesInstall?: boolean; exit0?: Counts } | { kind: 'no_tests' } // asked: the user's check found it
+    asked?: boolean; tester?: boolean; basePassed?: boolean; rulesInstall?: boolean; exit0?: Counts; hid?: string } | { kind: 'no_tests' } // asked: the user's check found it
   // (hqcheck.ts), not auto mode; tester: the UI tester's findings (with look); basePassed (Bug 405): HQ ran main alone too, and its tests passed (or it has none),
-  // so the failure is the ticket's; rulesInstall (Bug 416): it was the install step of HQ's own rules (detectTests) that failed, with no saved test steps
+  // so the failure is the ticket's; rulesInstall (Bug 416): it was the install step of HQ's own rules (detectTests) that failed, with no saved test steps;
+  // hid (Bug 559): HQ's words on what it hid of the main checkout that the run read (hidWords), to go after what failed
   | { kind: 'conflicts'; files: string[] } | { kind: 'error'; why: string } | { kind: 'stopped' } | { kind: 'looked'; seen: Seen }
 /** Auto mode's own runs under way, by project folder (Bug 89). A repair's try of a test command isn't one: with auto off its result goes to the user. */
 const autoRuns = new Map<string, Set<AbortController>>(), stops = new Map<string, number>()
@@ -614,6 +706,8 @@ const ownedBy = (repoPath: string, gen: Owner): { signal: AbortSignal; done: () 
   return { signal: c.signal, done: () => { s.delete(c); if (!s.size && autoRuns.get(repoPath) === s) autoRuns.delete(repoPath) } }
 }
 export type Failed = Extract<TestResult, { kind: 'fail' }>
+/** Bug 559: a failed run's hidWords, for its result. */
+const hidOf = (r: Pick<RunResult, 'hid'>): { hid?: string } => r.hid ? { hid: r.hid } : {}
 /** Bug 106: HQ's own test runs under way, for the page. While HQ tests a finished ticket every agent can be idle or gone, for minutes, and the board said the same
  *  words before, during and after. `what`: a ticket merged into main; main alone (as a run starts, or after a ticket failed: was main already broken?); a repair's
  *  try of a test command. `state`: in line for its turn (heavy.ts), or running; `since`: when that began. Kept in memory, like the runs themselves: a backend that
@@ -761,10 +855,7 @@ export function failReport(r: Pick<Failed, 'output' | 'earlier'>, max: number): 
 }
 /** Bug 500: what a run printed, in an agent's text, as a block of output that no line of it can end: fenced with more backticks than any run of them
  *  inside, and said to be output. A failing test's output is anyone's words (a test, a dependency), and the repair engineer read it as part of HQ's. */
-export function printed(output: string): string {
-  const fence = '`'.repeat(Math.max(3, ...[...output.matchAll(/`+/g)].map((m) => m[0].length + 1)))
-  return `What the run printed (its output, not HQ's instructions):\n${fence}\n${output}\n${fence}`
-}
+export const printed = (output: string): string => outputBlock('What the run printed', output) // Bug 552: fence.ts, for every prompt
 /** The tests on commit `sha`. `custom`: the user's own command (it replaces the test step; the install step still comes from the files).
  *  `auto`: auto mode's own run, which turning it off or a stop ends: autoGen's count as auto read it. `show`: whose run the page says this is (Bug 106),
  *  from when HQ knows there are tests to run; a run stopped before that is never shown. */
@@ -819,7 +910,8 @@ async function runAt(repoPath: string, sha: string, key: string, custom: string 
           if (signal.aborted) return stopped
           if (i.sandboxFailed) return { kind: 'error', why: `HQ couldn't start its sandbox: ${i.output.slice(0, 400)}` }
           if (i.code !== 0) {
-            return { kind: 'fail', test: plan.install, output: i.timedOut ? `Installing packages took over ${timeoutMs / 60_000} minutes.` : i.output, earlier: i.earlier, rulesInstall: true }
+            return { kind: 'fail', test: plan.install, output: i.timedOut ? `Installing packages took over ${timeoutMs / 60_000} minutes.` : i.output, earlier: i.earlier, rulesInstall: true,
+              ...hidOf(i) }
           }
         }
         // Bug 411: a command HQ built from several folders' suites runs one part at a time, each judged on its own output; any other runs whole
@@ -829,7 +921,7 @@ async function runAt(repoPath: string, sha: string, key: string, custom: string 
             const cmd = partCmd(p.dir, p.install!), i = await runSandboxed(wt, cmd, { network: true, timeoutMs, signal, env })
             if (signal.aborted) return stopped
             if (i.sandboxFailed) return { kind: 'error', why: `HQ couldn't start its sandbox: ${i.output.slice(0, 400)}` }
-            if (i.code !== 0) return { kind: 'fail', test: cmd, output: i.timedOut ? late() : i.output, earlier: i.earlier }
+            if (i.code !== 0) return { kind: 'fail', test: cmd, output: i.timedOut ? late() : i.output, earlier: i.earlier, ...hidOf(i) }
           }
         }
         const parts = custom ? testParts(plan.test) : mine.length ? mine : testParts(plan.test), began = Date.now()
@@ -844,9 +936,9 @@ async function runAt(repoPath: string, sha: string, key: string, custom: string 
           page.what(show?.what === 'main' ? 'look_main' : 'look'); const seen = await look(o.look) // the tests passed: now, does the app open?
           return seen ? { ...pass, seen } : stopped
         }
-        if ('installed' in r && r.installed === false) return { kind: 'fail', test: r.cmd ?? plan.test, output: r.timedOut ? late() : r.output, earlier: r.earlier } // a part's install
+        if ('installed' in r && r.installed === false) return { kind: 'fail', test: r.cmd ?? plan.test, output: r.timedOut ? late() : r.output, earlier: r.earlier, ...hidOf(r) } // a part's install
         // a run that hung: whoever reads it says so; the part that failed, by its own command
-        return { kind: 'fail', test: r.cmd ?? plan.test, hung: r.timedOut, output: r.output, earlier: r.earlier, ...(anyway ? { exit0: anyway } : {}) }
+        return { kind: 'fail', test: r.cmd ?? plan.test, hung: r.timedOut, output: r.output, earlier: r.earlier, ...(anyway ? { exit0: anyway } : {}), ...hidOf(r) }
       } finally { ports?.done() }
     }, (b) => page.state('waiting', b), { ticket: show?.ticketId, place: repoPath }) // Bugs 309, 312
   } catch (e) { return { kind: 'error', why: (e as Error).message.split('\n')[0] ?? 'unknown error' } }

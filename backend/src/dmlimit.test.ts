@@ -9,7 +9,7 @@ import path from 'node:path'
 process.env.HQ_HOME = fs.mkdtempSync(path.join(os.tmpdir(), 'hq-dm-'))
 const { migrate, run, now } = await import('./db.ts')
 migrate()
-const { dmAllowed, recordReply, sendMessage } = await import('./delivery.ts')
+const { dmAllowed, recordReply, sendMessage, teamAllowed } = await import('./delivery.ts')
 type Agent = Parameters<typeof dmAllowed>[0]
 
 const tpm = { id: 'tpm-1', role: 'tpm', repo_id: null, feature_id: null } as unknown as Agent
@@ -64,4 +64,27 @@ test('what the user said to another agent frees nothing for this one; engineers\
   const eng = { ...tpm, id: 'eng-1', role: 'engineer' } as Agent
   dm('eng-1', tpm.id); assert.match(dmAllowed(eng, tpm.id, 'fyi').why ?? '', /one per 5 min/)
   assert.deepEqual(dmAllowed(eng, tpm.id, 'blocker'), { ok: true }, 'a blocker still gets through the window')
+})
+
+// Bug 550: messages to the whole team have a limit of their own, counted apart from DMs
+const toTeam = (from: string) => sendMessage({ channel: 'team', from, reason: 'fyi', body: `fyi from ${from}` })
+const eng1 = { ...tpm, id: 'eng-1', role: 'engineer' } as Agent
+test('Bug 550: six team messages an hour, then none until the oldest is an hour old; set by team_per_hour', () => {
+  const sent = [1, 2, 3, 4, 5, 6].map(() => toTeam('eng-1'))
+  assert.deepEqual(teamAllowed(eng1), { ok: false, why: 'Team message limit: 6 per hour' })
+  ago(sent[0]!.id, 61 * MIN); assert.deepEqual(teamAllowed(eng1), { ok: true }, 'the oldest is out of the hour')
+  run("INSERT INTO settings(key, value) VALUES ('team_per_hour', '10')"); toTeam('eng-1'); assert.deepEqual(teamAllowed(eng1), { ok: true })
+})
+test('Bug 550: team messages and DMs are counted apart, and each agent on its own', () => {
+  for (let i = 0; i < 6; i++) toTeam('eng-1')
+  assert.deepEqual(dmAllowed(eng1, tpm.id, 'fyi'), { ok: true }, 'six team messages are no DMs')
+  for (let i = 0; i < 6; i++) dm('eng-2', `eng-${i + 3}`, 'answer')
+  const eng2 = { ...eng1, id: 'eng-2' } as Agent
+  assert.deepEqual(teamAllowed(eng2), { ok: true }, 'six DMs are no team messages'); assert.equal(teamAllowed(eng1).ok, false)
+})
+test('Bug 550: passing on what the user just said to the agent gets through the team limit, once per message of the user\'s', () => {
+  for (let i = 0; i < 6; i++) toTeam(tpm.id)
+  assert.equal(teamAllowed(tpm).ok, false)
+  userSays('Tell everyone: blue buttons.'); assert.deepEqual(teamAllowed(tpm), { ok: true }); toTeam(tpm.id)
+  assert.equal(teamAllowed(tpm).ok, false, 'the next one is chatter again')
 })

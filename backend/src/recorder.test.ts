@@ -7,6 +7,7 @@ import path from 'node:path'
 import { spawnSync } from 'node:child_process'
 // @ts-expect-error plain JS module, no types
 import { startRecording } from './recorder.mjs'
+import { recordingSink } from './recsink.ts'
 
 /** A tiny app: reads data/items.json once, at start; POST adds one; GET /events is a Server-Sent Events stream; GET /slow waits. */
 const APP = `const http=require('http'),fs=require('fs');let items=JSON.parse(fs.readFileSync('data/items.json','utf8'));
@@ -27,14 +28,16 @@ function project(): { root: string; out: string } {
 const seed = `mkdir -p data && printf '[{"id":"s1","name":"rice"}]' > data/items.json`
 const spec = (root: string, out: string, run = 'node server.js') =>
   ({ parts: [{ name: 'app', cwd: root, run: `bash -c ${JSON.stringify(run)}`, port: 'auto' }], show: 'app', startMs: 20_000, root, out, snapshot: ['data'], seed })
+/** Where the recorder's lines go: as HQ writes them (Bug 541), here into `out` and the folders it cuts to below it. */
+const hq = (out: string) => { const sink = recordingSink((tag) => path.join(out, tag)); return (line: unknown) => sink.take(line) }
 const jsonl = (f: string) => fs.readFileSync(f, 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l))
 /** The app's processes, by the tag each test gives its command line. */
-const running = (tag: string) => (spawnSync('ps', ['-axo', 'command='], { encoding: 'utf8' }).stdout ?? '').split('\n').filter((l) => l.includes(tag) && !l.includes('ps -axo'))
+const running = (tag: string) => (spawnSync('ps', ['-axo', 'command='], { maxBuffer: 1 << 26, encoding: 'utf8' }).stdout ?? '').split('\n').filter((l) => l.includes(tag) && !l.includes('ps -axo'))
 
 test('recorder: seed, proxy, stream, settle, snapshots, reset, stop', async () => {
   const { root, out } = project()
   const tag = `hq-rec-test-${process.pid}-${Date.now()}`
-  const { rec } = await startRecording(spec(root, out, `node server.js ${tag}`))
+  const { rec } = await startRecording(spec(root, out, `node server.js ${tag}`), hq(out))
   assert.equal(running(tag).filter((l) => l.startsWith('node')).length, 1, 'the app runs under a shell, as `npm start` would')
   assert.ok(rec, 'it started')
   assert.deepEqual(JSON.parse(fs.readFileSync(path.join(root, 'data', 'items.json'), 'utf8')), [{ id: 's1', name: 'rice' }], 'the seed, never the user\'s data')
@@ -65,7 +68,7 @@ test('recorder: seed, proxy, stream, settle, snapshots, reset, stop', async () =
     ['start add Dune twice', 'end add Dune twice', 'start slow and broken', 'end slow and broken', 'start reset', 'end reset'])
   // A folder of its own from here on (the UI tester's host gives each scenario one): its actions and snapshots count from the start, and a stream the
   // last page left open, which this one's reset ends, isn't written into it
-  const before = jsonl(path.join(out, 'api.jsonl')).length, own = path.join(out, 'rec', 's-02')
+  const before = jsonl(path.join(out, 'api.jsonl')).length, own = path.join(out, 's-02')
   const left = await fetch(`${rec.url}/events`); rec.cut(own); await rec.reset(); void left.body?.cancel().catch(() => {})
   await rec.action('add Emma', () => post('Emma'))
   assert.deepEqual(jsonl(path.join(own, 'api.jsonl')).map((r) => [r.method, r.path, r.action]), [['POST', '/add', 2]])
@@ -78,11 +81,37 @@ test('recorder: seed, proxy, stream, settle, snapshots, reset, stop', async () =
   await assert.rejects(fetch(url, { signal: AbortSignal.timeout(1000) }), 'and the proxy too')
 })
 
+// Bug 541: the recorder writes none of its logs as a file in the checkout, where the app could rewrite them: each line goes to `tell`, numbered in its folder,
+// for HQ to write, and `said` says how many there were, so HQ knows when one never came. A snapshot's line carries the hash of its copy, for HQ to check.
+test('Bug 541: no log is a file the app could write: every line is told, numbered in its folder and era; `said` counts them; a snapshot\'s line has its copy\'s hash', async () => {
+  const { stateHash } = await import('./safefs.mjs')
+  const { root, out } = project(), told: any[] = []
+  const started = await startRecording(spec(root, out), (l: unknown) => told.push(l)); assert.ok(started.rec, JSON.stringify(started))
+  const { rec } = started
+  try {
+    await rec.action('add Dune', () => fetch(`${rec.url}/add`, { method: 'POST', body: JSON.stringify({ id: 'd', name: 'Dune' }) }))
+    await rec.action('break', () => fetch(`${rec.url}/boom`))
+    assert.deepEqual(fs.readdirSync(out).sort(), ['seed', 'snapshots'], 'only the copies of the app\'s data are files here')
+    const first = told.filter((l) => l.f === '' && l.e === 1)
+    assert.equal(first.length, told.length); assert.deepEqual(first.map((l) => l.s), first.map((_, i) => i + 1))
+    assert.deepEqual(rec.said(), { e: 1, lines: told.length })
+    assert.ok(told.some((l) => l.file === 'api' && JSON.parse(l.line).status === 500)); assert.ok(told.some((l) => l.file === 'server' && l.line.endsWith('Error: boom')))
+    const snaps = told.filter((l) => l.file === 'snaps' && l.snap)
+    assert.deepEqual(snaps.map((l) => l.snap.n), [0, 1])
+    for (const l of snaps) assert.equal(l.snap.hash, stateHash(['data'], path.join(out, 'snapshots', String(l.snap.n).padStart(4, '0'))))
+    // A folder of its own: a new era, counted from 1 again
+    const own = path.join(out, 's-01'), had = told.length; rec.cut(own); await rec.reset()
+    const next = told.slice(had); assert.ok(next.length > 0)
+    assert.ok(next.every((l) => l.f === 's-01' && l.e === 2)); assert.deepEqual(next.map((l) => l.s), next.map((_, i) => i + 1)); assert.deepEqual(rec.said(), { e: 2, lines: next.length })
+  } finally { await rec.stop() }
+  const n = told.length; await fetch(`${rec.url}/list`).catch(() => null); assert.equal(told.length, n, 'nothing told once the recording is over')
+})
+
 test('recorder: a seed command that fails, or writes nothing, stops it before the app starts', async () => {
   const a = project(), b = project()
-  const bad = await startRecording({ ...spec(a.root, a.out), seed: 'exit 3' })
+  const bad = await startRecording({ ...spec(a.root, a.out), seed: 'exit 3' }, hq(a.out))
   assert.equal(bad.kind, 'no_seed'); assert.match(bad.why, /code 3/)
-  const none = await startRecording({ ...spec(b.root, b.out), seed: 'true' })
+  const none = await startRecording({ ...spec(b.root, b.out), seed: 'true' }, hq(b.out))
   assert.equal(none.kind, 'no_seed'); assert.match(none.why, /wrote none of data/)
 })
 
@@ -91,7 +120,7 @@ test('Bug 433: an app hard-wired to a port browsers refuse (6000, 6665–6669) s
   let port = 0; for (const p of [6679, 6566]) if (BAD_PORTS.has(p) && !(await portBusy(p))) { port = p; break } // this file's own: test files run side by side
   assert.ok(port, 'the ports this test may use are in use here')
   const { root, out } = project(), s = spec(root, out) // the app reads PORT, which HQ sets to the fixed port
-  const started = await startRecording({ ...s, parts: [{ ...s.parts[0]!, port }], startMs: 8000 }); assert.ok(started.rec, JSON.stringify(started)) // the wait was a fetch: refused
+  const started = await startRecording({ ...s, parts: [{ ...s.parts[0]!, port }], startMs: 8000 }, hq(out)); assert.ok(started.rec, JSON.stringify(started)) // the wait was a fetch: refused
   try {
     assert.deepEqual(await (await fetch(`${started.rec.url}/list`)).json(), [{ id: 's1', name: 'rice' }])
     assert.deepEqual(started.rec.ports(), [Number(new URL(started.rec.url).port), port]) // what scenariorun.mjs lets its Chromium open
@@ -102,7 +131,7 @@ test('Bug 484: a link in the state paths is no data of the app\'s: snapshots and
   const { root, out } = project(), dummy = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'hq-b484-rec-')), 'secret.json')
   fs.writeFileSync(dummy, '[{"id":"k","name":"SECRET-b484"}]')
   const linked = `mkdir -p data && printf '[{"id":"s1","name":"rice"}]' > data/items.json && ln -s ${JSON.stringify(dummy)} data/keys.json`
-  const started = await startRecording({ ...spec(root, out), seed: linked }); assert.ok(started.rec, JSON.stringify(started))
+  const started = await startRecording({ ...spec(root, out), seed: linked }, hq(out)); assert.ok(started.rec, JSON.stringify(started))
   try {
     assert.deepEqual(fs.readdirSync(path.join(out, 'snapshots', '0000', 'data')), ['items.json']); assert.deepEqual(fs.readdirSync(path.join(out, 'seed', 'data')), ['items.json'])
     fs.writeFileSync(dummy, '[]'); await started.rec.settleAndSnapshot('the dummy changed') // what a link points at is not the app's state: no new snapshot
@@ -120,7 +149,7 @@ test('Bug 505: no secret is written down: a URL keeps its path and names, the ap
   fs.writeFileSync(path.join(root, 'server.js'), `${APP.replace("console.log('app up, '+items.length+' items');",
     `console.log('app up, '+items.length+' items, salt ${SALT}, key ${KEY}');console.error('Error: login failed for Bearer abcdefghijklmnop1234');`
     + `console.log(${JSON.stringify(PEM)});`)}`)
-  const started = await startRecording(spec(root, out)); assert.ok(started.rec, JSON.stringify(started))
+  const started = await startRecording(spec(root, out), hq(out)); assert.ok(started.rec, JSON.stringify(started))
   const { rec } = started
   try {
     const post = (q: string) => fetch(`${rec.url}/add?token=${q}&list=a`, { method: 'POST', body: JSON.stringify({ id: 'b', name: 'beans' }) })

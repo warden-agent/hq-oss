@@ -181,7 +181,8 @@ test('for real: the mark a program inherited is read back from it, here and on L
   const child = spawn('sh', ['-c', `"${process.execPath}" -e "setInterval(() => {}, 1e6)" -- via-a-shell & wait`], { env, detached: true, stdio: 'ignore' })
   const plain = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1e6)'], { detached: true, stdio: 'ignore' })
   after(() => { for (const p of [marked, child, plain]) try { process.kill(-p.pid!, 'SIGKILL') } catch { /* gone */ } })
-  const childOf = () => Number(execFileSync('ps', ['-axo', 'pid=,ppid=']).toString().split('\n').map((l) => l.trim().split(/\s+/)).find((f) => Number(f[1]) === child.pid)?.[0] ?? 0)
+  const childOf = () => Number(execFileSync('ps', ['-axo', 'pid=,ppid='], { maxBuffer: 1 << 26 }).toString().split('\n').map((l) => l.trim().split(/\s+/))
+    .find((f) => Number(f[1]) === child.pid)?.[0] ?? 0)
   let inner = 0; for (const end = Date.now() + 10_000; !(inner = childOf());) { assert.ok(Date.now() < end, 'the shell never started its child'); await new Promise((r) => setTimeout(r, 20)) }
   const gone = spawn(process.execPath, ['-e', '0'], { stdio: 'ignore' }); await new Promise((r) => gone.once('exit', r)) // one that ended between the look and the question
   const marks = await marksOf([marked.pid!, inner, plain.pid!, gone.pid!])
@@ -233,7 +234,7 @@ test('for real on Linux (Bug 537): /proc/<pid>/environ is read variable by varia
 })
 
 const alive = (pid: number) => { try { process.kill(pid, 0); return true } catch { return false } }
-const pidOf = (arg: string) => Number(execFileSync('ps', ['-axo', 'pid=,ppid=,args=']).toString().split('\n').map((l) => l.trim().split(/\s+/))
+const pidOf = (arg: string) => Number(execFileSync('ps', ['-axo', 'pid=,ppid=,args='], { maxBuffer: 1 << 26 }).toString().split('\n').map((l) => l.trim().split(/\s+/))
   .find((f) => f.slice(2).join(' ') === `sleep ${arg}`)?.[0] ?? 0)
 const ppidOf = (pid: number) => Number(execFileSync('ps', ['-o', 'ppid=', '-p', String(pid)]).toString().trim())
 
@@ -262,7 +263,31 @@ test('Bug 81: an agent\'s own temp folder goes once the agent has; a running one
   for (const [a, there] of [['eng-live', true], ['eng-done', false], ['eng-unknown', false]] as const) assert.equal(fs.existsSync(agentTmpDir(a)), there, a)
   assert.equal(fs.existsSync(other), true) // another HQ's
   // Claude Code uses it for commands only up to about 30 bytes, and engineers can't read home
-  if (!process.env.HQ_AGENT_TMP) assert.ok(agentTmpDir('launch-1234abcd').length <= 30 && AGENT_TMP.startsWith('/tmp/hq'), AGENT_TMP)
+  if (!process.env.HQ_AGENT_TMP && !process.env.HQ_AGENT_TMP_DIR) assert.ok(agentTmpDir('launch-1234abcd').length <= 30 && AGENT_TMP.startsWith('/tmp/hq'), AGENT_TMP)
+})
+
+/** AGENT_TMP as an HQ started with this home and these settings sees it (a backend of its own: config.ts reads them once). */
+function agentTmpOf(home: string, env: { HQ_AGENT_TMP?: string; HQ_AGENT_TMP_DIR?: string }): string {
+  const clean = Object.fromEntries(Object.entries(process.env).filter(([k]) => k !== 'HQ_AGENT_TMP' && k !== 'HQ_AGENT_TMP_DIR'))
+  const code = `const c = await import(${JSON.stringify(path.join(import.meta.dirname, 'config.ts'))}); process.stdout.write(c.AGENT_TMP)`
+  return execFileSync(process.execPath, ['--experimental-strip-types', '--input-type=module', '-e', code], { env: { ...clean, ...env, HQ_HOME: home } }).toString()
+}
+
+// Bug 572: scripts/own-tmp.mjs gave the whole test run one prefix, so a test file's sweep took the folders of the agents another file was running
+test('Bug 572: in a test run each HQ (each test file) has its own prefix in the run\'s folder, and its sweep leaves another\'s running agents alone', async () => {
+  const run = path.join(tmp, 'run572'), [a, b] = ['h-a', 'h-b'].map((h) => path.join(tmp, h)); fs.mkdirSync(run)
+  const pa = agentTmpOf(a, { HQ_AGENT_TMP_DIR: run }), pb = agentTmpOf(b, { HQ_AGENT_TMP_DIR: run })
+  assert.equal(path.dirname(pa), run); assert.equal(path.dirname(pb), run); assert.notEqual(pa, pb)
+  assert.equal(agentTmpOf(a, { HQ_AGENT_TMP_DIR: run }), pa, 'the same HQ (a backend it starts, a restart) gets the same one')
+  // what must stay as it was: a live HQ's, flat in /tmp and short (Claude Code ignores one past about 30 bytes), and a test's own HQ_AGENT_TMP wins
+  const live = agentTmpOf(a, {}); assert.match(live, /^\/tmp\/hq[0-9a-f]{6}-$/); assert.equal(path.basename(live), path.basename(pa))
+  assert.ok(`${live}launch-1234abcd`.length <= 30, live)
+  assert.equal(agentTmpOf(a, { HQ_AGENT_TMP: path.join(run, 'own-'), HQ_AGENT_TMP_DIR: run }), path.join(run, 'own-'))
+  if (process.env.HQ_AGENT_TMP_DIR) assert.equal(AGENT_TMP, agentTmpOf(process.env.HQ_HOME!, { HQ_AGENT_TMP_DIR: process.env.HQ_AGENT_TMP_DIR })) // this file, in a run
+  // this file's own sweep, next to another HQ's (another test file's) agent that is still running, under the same id
+  const theirs = `${agentTmpOf(a, { HQ_AGENT_TMP_DIR: path.dirname(AGENT_TMP) })}eng-572`; fs.mkdirSync(theirs); after(() => fs.rmSync(theirs, { recursive: true, force: true }))
+  fs.mkdirSync(agentTmpDir('eng-572')) // never started in this HQ: it goes
+  assert.deepEqual(await sweepAgentTmp(), ['eng-572']); assert.equal(fs.existsSync(theirs), true); assert.equal(fs.existsSync(agentTmpDir('eng-572')), false)
 })
 
 test('Bug 145: a restarted backend reads back from the events log which commands are still running, by the same steps as the hooks', () => {

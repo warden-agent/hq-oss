@@ -5,9 +5,11 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import os from 'node:os'
+import { execFileSync } from 'node:child_process'
 import path from 'node:path'
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js'
+import { startIn } from './util.ts'
 
 process.env.HQ_HOME = fs.mkdtempSync(path.join(os.tmpdir(), 'hq-testermcp-'))
 process.env.HQ_LOOK_START_S = '4'; process.env.HQ_TESTER_ACTIONS = '5'
@@ -29,14 +31,15 @@ http.createServer((q, s) => {
 }).listen(Number(process.env.PORT), '127.0.0.1')
 `
 /** The tools, connected: an app in a folder as a checkout would have it, the server started as tester.ts starts it. */
-async function tools(run = 'node server.js', more: Record<string, unknown> = {}, port: number | 'auto' = 'auto') {
+async function tools(run = 'node server.js', more: Record<string, unknown> = {}, port: number | 'auto' = 'auto', cwd?: string) {
   const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'hq-testermcp-app-'))); fs.writeFileSync(path.join(dir, 'server.js'), SERVER)
   const recipe = { parts: [{ name: 'app', dir: '.', run, port }], show: 'app', worktree_files: [], notes: '' }
   const out = path.join(dir, '.hq-tester.json'), own = ownTmp(), cmd = serverCommand(dir, { recipe, repoPath: dir, how: lookHow(recipe) }, out, own.tmp, more)
-  const client = new Client({ name: 'hq-test', version: '0.0.1' }); await client.connect(new StdioClientTransport({ ...cmd, stderr: 'pipe' }))
+  const client = new Client({ name: 'hq-test', version: '0.0.1' }), io = new StdioClientTransport({ ...cmd, stderr: 'pipe', ...(cwd ? { cwd } : {}) })
+  let stderr = ''; io.stderr?.on('data', (d: Buffer) => { stderr += d.toString() }); await client.connect(io)
   const call = async (name: string, args: Record<string, unknown>) => { const r = await client.callTool({ name, arguments: args }) as { content: { text: string }[]; isError?: boolean }
     return { text: r.content.map((c) => c.text).join('\n'), isError: !!r.isError } }
-  return { call, client, read: () => JSON.parse(fs.readFileSync(out, 'utf8')), close: async () => { await client.close(); await own.done() } }
+  return { call, client, read: () => JSON.parse(fs.readFileSync(out, 'utf8')), stderr: () => stderr, close: async () => { await client.close(); await own.done() } }
 }
 
 test('the tools an agent gets: open, type, click and done, each answering with the page as text, and everything it did kept for HQ', opts, async () => {
@@ -93,4 +96,25 @@ test('Bug 433: an app hard-wired to a port browsers refuse (6000, 6665–6669) s
     assert.match((await t.call('open', { path: '/' })).text, /^Page \/ "Library"\n- heading "Library" \[level=1\]/)
     assert.equal(t.read().started, true)
   } finally { await t.close() }
+})
+
+/** Bug 575: Claude Code starts the server from its own folder: HQ's checks folder (checker.ts), which the sandbox hides with the rest of HQ's home. */
+const checks = (): string => { const d = path.join(process.env.HQ_HOME!, 'checks'); fs.mkdirSync(d, { recursive: true }); return d }
+test('Bug 575: started from HQ\'s checks folder, as Claude Code starts it, the server says nothing about the folder and its tools work', opts, async () => {
+  const t = await tools('node server.js', {}, 'auto', checks())
+  try {
+    assert.match((await t.call('open', { path: '/' })).text, /^Page \/ "Library"/)
+    assert.equal(t.read().started, true)
+    assert.doesNotMatch(t.stderr(), /getcwd|cannot access parent|error retrieving current directory/)
+  } finally { await t.close() }
+})
+test('Bug 575: the command moves to its folder before anything runs, and passes every word on as it is', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "hq b575 it's-")), c = startIn(dir, { command: '/bin/sh', args: ['-c', 'pwd -P; printf "%s|" "$@"', 'sh', '$HOME', 'a b', ';', "'"] })
+  try {
+    assert.equal(c.command, '/bin/sh')
+    // what it must not do: run a word as shell code, or expand one ($HOME, ;, quotes reach the command as written)
+    assert.equal(execFileSync(c.command, c.args, { cwd: os.homedir(), encoding: 'utf8' }), `${fs.realpathSync(dir)}\n$HOME|a b|;|'|`)
+    const gone = startIn(path.join(dir, 'gone'), { command: '/usr/bin/true', args: [] })
+    assert.throws(() => execFileSync(gone.command, gone.args, { stdio: 'pipe' }), /Command failed/, 'a folder that is gone: nothing runs')
+  } finally { fs.rmSync(dir, { recursive: true, force: true }) }
 })

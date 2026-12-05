@@ -274,7 +274,7 @@ export function outdatedBar(m: ErrMsg, before: State | null, now: State): boolea
 export type WsMsg = { type: 'snapshot'; data: State } | { type: 'patch'; entity: string; id: string; patch: Record<string, any> | null } | { type: 'event'; event: any } | { type: 'term'; agentId: string; data: string } | { type: 'term.exit'; agentId: string }
 export function connectWs(onMsg: (m: WsMsg) => void, onOpen?: (ws: WebSocket) => void): WebSocket {
   const proto = location.protocol === 'https:' ? 'wss' : 'ws'
-  const ws = new WebSocket(`${proto}://${location.host}/ws`)
+  const ws = new WebSocket(`${proto}://${location.host}/api/ws`) // Bug 544: under /api, the only path the sign-in cookie goes with
   ws.onmessage = (e) => onMsg(JSON.parse(e.data))
   ws.onopen = () => onOpen?.(ws)
   return ws

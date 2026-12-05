@@ -14,6 +14,7 @@
 import { execFileSync } from 'node:child_process'
 import fs from 'node:fs'
 import path from 'node:path'
+import { runDirectly } from './run-directly.mjs'
 
 export const LABELS = ['limit', 'window', 'real-time', 'hold']
 const SLEEP = /new Promise(?:<[^>]*>)?\(\s*\(?\s*(\w+)\s*\)?\s*=>\s*\{?\s*(?:void\s+)?setTimeout\(\s*\1\b/g
@@ -99,7 +100,7 @@ export function verdict(now, base) {
   return { lines, over, under: under.length ? `Below the baseline: set scripts/fixed-waits.baseline to ${under.join(' and ')}.` : '' }
 }
 
-if (process.argv[1] && path.resolve(process.argv[1]) === import.meta.filename) {
+if (runDirectly(import.meta)) {
   const all = testFiles().map((f) => ({ f, found: pauses(fs.readFileSync(path.join(root, f), 'utf8')) })).filter((x) => x.found.length)
   const flat = all.flatMap((x) => x.found), now = { unlabelled: flat.filter((p) => !p.label).length, labelled: flat.filter((p) => p.label).length }
   const v = verdict(now, readBaseline(fs.readFileSync(path.join(import.meta.dirname, 'fixed-waits.baseline'), 'utf8')))

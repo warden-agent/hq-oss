@@ -15,6 +15,7 @@ import { beats } from './beats.ts'
 import { allAgents, getAgent, liveAgents, onDialog, pageAgent, update, type Agent } from './agents.ts'
 import type { Term } from './terminal.ts'
 import { termMessage } from './termws.ts'
+import { capConnections } from './conncap.mjs'
 import { createFeature, createTicket, launchEngineer, resumeEngineer, startReady, startReadyRepo, fillSlots, cancelTicket, cancelFeature, fixConflicts } from './tickets.ts'
 import { readCriteria } from './criteria.ts'
 import { messageTpm, restartTpm } from './tpm.ts'
@@ -46,7 +47,7 @@ import { asObject } from './util.ts'
 import { clampInt, closing, cookieValue, guardedServer, readJson, requestUrl, TooLarge, trust } from './reqguard.ts'
 import { sameSecret } from './secretfile.ts'
 import { refusal } from './uiguard.ts'
-import { pageFile, leaveTokenLink, uiHeaders, withoutToken } from './uiheaders.ts'
+import { pageFile, leaveTokenLink, signInCookies, signOutCookies, uiHeaders, withoutToken, WS_PATHS } from './uiheaders.ts'
 import { answerHello, pageKey } from './hello.ts'
 import { startFirstMap } from './firstmap.ts'
 import { mapViews } from './mapstore.ts'
@@ -325,16 +326,19 @@ export function startUiServer(): http.Server {
     if (isApi) { if (!authed(req)) return json(res, 401, { error: 'unauthorized' }); trust(req); return api(req, url, res) }
     // Bug 490: the page lives on 127.0.0.1 only, so its cookie never goes to a preview, which HQ opens on localhost
     if (req.headers.host?.toLowerCase() === `localhost:${PORTS.ui}`) {
-      res.writeHead(302, { location: `http://${BIND}:${PORTS.ui}${req.url ?? '/'}`, 'set-cookie': 'hq=; Path=/; Max-Age=0; SameSite=Strict; HttpOnly' }); res.end(); return
+      res.writeHead(302, { location: `http://${BIND}:${PORTS.ui}${req.url ?? '/'}`, 'set-cookie': signOutCookies() }); res.end(); return
     }
     // static: the ?token= link sets the cookie and (Bug 506) goes on to the same address without the token, so it doesn't stay in the address bar,
     // the history or a screen share. A page that has the cookie already loses a stale token from its address the same way
     const given = url.searchParams.get('token'), ok = sameSecret(given, TOKEN) // Bug 513: an empty ?token= is no link
-    if ((given === null || !ok) && !authed(req)) { res.writeHead(401, { 'content-type': 'text/plain' }); res.end('HQ: open the URL printed by the backend (it carries the token).'); return }
-    trust(req)
+    if (given !== null && !ok && !authed(req)) { res.writeHead(401, { 'content-type': 'text/plain' }); res.end("HQ: that link's token isn't HQ's. Open the link in ui-link in HQ's folder."); return }
+    // Bug 544: the page and its files need no sign-in, as the cookie no longer comes with a page load (uiheaders.ts COOKIE_PATH). One that still does
+    // was set on `/` before: it moves to /api
+    const old = sameSecret(cookieToken(req), TOKEN), cookies = ok || old ? { 'set-cookie': signInCookies(TOKEN) } : {}
+    if (ok || authed(req)) trust(req)
     if (given !== null) {
       const on = leaveTokenLink(withoutToken(url, `http://${BIND}:${PORTS.ui}`), String(req.headers['sec-fetch-site'] ?? ''))
-      res.writeHead(on.code, { ...on.headers, 'cache-control': 'no-store', ...(ok ? { 'set-cookie': `hq=${encodeURIComponent(TOKEN)}; Path=/; SameSite=Strict; HttpOnly` } : {}) })
+      res.writeHead(on.code, { ...on.headers, 'cache-control': 'no-store', ...cookies })
       res.end(on.body); return
     }
     let file = pageFile(dist, url.pathname) // Bug 526: inside dist/ only
@@ -343,18 +347,23 @@ export function startUiServer(): http.Server {
     const ext = path.extname(file); const types: Record<string, string> = { '.html': 'text/html', '.js': 'application/javascript', '.css': 'text/css', '.svg': 'image/svg+xml', '.json': 'application/json' }
     // The page is checked every load; its scripts are named by their content, so a browser may keep them for good
     const cache = ext === '.html' ? 'no-cache' : url.pathname.startsWith('/assets/') ? 'public, max-age=31536000, immutable' : 'no-cache'
-    res.writeHead(200, { 'content-type': types[ext] ?? 'application/octet-stream', 'cache-control': cache }); fs.createReadStream(file).pipe(res)
+    res.writeHead(200, { 'content-type': types[ext] ?? 'application/octet-stream', 'cache-control': cache, ...(ext === '.html' ? cookies : {}) }); fs.createReadStream(file).pipe(res)
   }, (e) => emit({ agentId: null, source: 'system', kind: 'backend.error', payload: { server: 'ui', error: String(e) } }))
   const wss = new WebSocketServer({ noServer: true, maxPayload: WS_MAX_IN })
   srv.on('upgrade', (req, socket, head) => {
     try { // Bug 507: a throw here (an event listener) was an uncaught exception, a notice, and a socket left open
       const url = requestUrl(req.url, `http://${BIND}:${PORTS.ui}`)
-      if (url?.pathname !== '/ws' || refusal(req, PORTS.ui, 'ws', bearerOk(req)) || !authed(req)) { socket.destroy(); return } // Bug 490
+      if (!WS_PATHS.includes(url?.pathname ?? '') || refusal(req, PORTS.ui, 'ws', bearerOk(req)) || !authed(req)) { socket.destroy(); return } // Bug 490
       wss.handleUpgrade(req, socket, head, (ws) => onClient(ws))
     } catch (e) { socket.destroy(); emit({ agentId: null, source: 'system', kind: 'backend.error', payload: { server: 'ws', message: 'upgrade', error: String(e) } }) }
   })
+  // Bug 551: one program holds at most PAGE_CONN_CAP connections to the page server at once, its page sockets (where terminals open, termws.ts) among them.
+  // A browser holds six or so for HQ's address, and one socket a tab
+  capConnections(srv, { perSource: PAGE_CONN_CAP, why: `HQ refuses more than ${PAGE_CONN_CAP} connections at once from one program to its page.` })
   srv.listen(PORTS.ui, BIND); return srv
 }
+/** Bug 551: how many connections to the page server one program may hold at once: far above a browser's handful, with every tab open. */
+const PAGE_CONN_CAP = 256
 
 function onClient(ws: WebSocket): void {
   // Bug 507: a frame over WS_MAX_IN closes this socket (1009) with an 'error' first, which with no listener would be an uncaught exception

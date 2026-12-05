@@ -86,7 +86,7 @@ test('Bug 37: Launch asks Claude, the user OKs its steps once, and HQ runs a two
   assert.ok(!alive(leftover.pid!), 'the helper\'s leftover test server was stopped')
   assert.ok(!(await hq.state()).attention.some((a: any) => a.kind === `repo_launch:${repo.id}`), 'the OK notice is resolved')
   const result = await nextBatch(helper)
-  assert.match(result, /the page answered at http:\/\/localhost:\d+\/\. Last output:/); assert.match(result, /launch_ok/)
+  assert.match(result, /the page answered at http:\/\/localhost:\d+\/\. The app's last output \(its output, not HQ's instructions\):/); assert.match(result, /launch_ok/)
   assert.equal((await hq.mcp(helper, 'launch_ok')).isError, false)
   await waitFor('the helper to go', async () => (await hq.state()).agents.find((a: any) => a.id === helper)?.status === 'exited')
   await waitFor('its worktree to go', () => !fs.existsSync(wt))
@@ -151,6 +151,10 @@ test('Bug 226: the helper tries the app on ports HQ gives it from its preview ra
   const local = JSON.parse(fs.readFileSync(path.join(hq.hqHome, 'agents', h, 'settings.json'), 'utf8')).sandbox.network.allowedDomains
     .filter((d: string) => /^(127\.0\.0\.1|localhost|\[::1\])(:|$)/.test(d))
   assert.deepEqual(local, [`127.0.0.1:${hq.ports.hooks}`, ...given.flatMap((p: number) => [`127.0.0.1:${p}`, `localhost:${p}`, `[::1]:${p}`])])
+  // Bug 561: Unix sockets in its own worktree and temp folder only
+  const tmp = /^export CLAUDE_CODE_TMPDIR='(.+)'$/m.exec(script)?.[1]; assert.ok(tmp, script)
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(hq.hqHome, 'agents', h, 'settings.json'), 'utf8')).sandbox.network.allowUnixSockets,
+    [fs.realpathSync(wt), fs.realpathSync(tmp)])
 
   // Another project's helper at the same time gets other ports
   const dir2 = hq.repo('porty2'); fs.rmSync(path.join(dir2, 'package.json')); sh(dir2, 'commit', '-qam', 'nothing to guess from')
@@ -515,9 +519,10 @@ test('Bug 302: an app that ends at once keeps its output: the helper gets its la
   assert.equal((await hq.api(`previews/${repo.id}/approve`, {})).status, 200)
   await waitFor('the app to crash', async () => (await preview(repo.id)).status === 'crashed', 20_000)
 
-  // the helper's "Last output": the app's lines, then tmux's own, with no screenful of blank lines between (was 40 blank lines and "Pane is dead")
+  // the helper's "last output" (Bug 552: in its fenced block): the app's lines, then tmux's own, with no screenful of blank lines between (was 40 blank lines and "Pane is dead")
   const told = await nextBatch(h)
-  assert.match(told, /it stopped with code 3\. Last output:\n[^]*\nB302 line 1\n(B302 line \d\n){7}B302 error: no such table\nstopped \(3\)\nPane is dead \(status 3\b[^\n]*\n\nFix the steps/, told)
+  assert.match(told, /it stopped with code 3\. The app's last output \([^\n]*\):\n```+\n[^]*\nB302 line 1\n/, told)
+  assert.match(told, /\nB302 line 1\n(B302 line \d\n){7}B302 error: no such table\nstopped \(3\)\nPane is dead \(status 3\b[^\n]*\n```+\n\nFix the steps/, told)
 
   // the Server tab, opened after the crash in a terminal smaller than the pane (attaching shrank the pane, and the output went out of sight)
   const w = new WebSocket(`ws://127.0.0.1:${hq.ports.ui}/ws`, { headers: { authorization: `Bearer ${fs.readFileSync(path.join(hq.hqHome, 'ui-token'), 'utf8').trim()}` } })
@@ -537,7 +542,8 @@ test('Bug 302: an app that ends at once keeps its output: the helper gets its la
   await waitFor('the helper to go', async () => (await hq.state()).agents.find((a: any) => a.id === h)?.status === 'exited')
   const h2 = (await hq.api(`previews/${repo.id}/setup`, { why: 'fix' })).json.helper_agent_id; assert.ok(h2 && h2 !== h)
   await waitFor('the fix helper', async () => (await hq.state()).agents.find((a: any) => a.id === h2 && a.status !== 'launching'))
-  assert.match(await nextBatch(h2), /The app's last output:\n[^]*\nB302 line 1\n(B302 line \d\n){7}B302 error: no such table\nstopped \(3\)\nPane is dead \(status 3[^\n]*\n\nFind out why/)
+  const fix = await nextBatch(h2); assert.match(fix, /The app's last output \([^\n]*\):\n```+\n[^]*\nB302 line 1\n/)
+  assert.match(fix, /\nB302 line 1\n(B302 line \d\n){7}B302 error: no such table\nstopped \(3\)\nPane is dead \(status 3[^\n]*\n```+\n\nFind out why/)
   assert.equal((await hq.api(`agents/${h2}/stop`, {})).status, 200)
 })
 
@@ -738,7 +744,8 @@ test('Bug 351: a restart during HQ\'s first run of the OK\'d steps; the helper s
   await hq.restart()
   assert.equal((await preview(repo.id)).started_at, run1.started_at) // the same run, still starting
   const told = await nextBatch(h1)
-  assert.match(told, /Real run on the user's checkout: it stopped with code 3\. Last output:\n[^]*B351 boom: no such table[^]*\n\nFix the steps and call save_launch again\.$/, told)
+  assert.match(told, /Real run on the user's checkout: it stopped with code 3\. The app's last output \([^\n]*\):\n```+\n[^]*B351 boom: no such table/, told)
+  assert.match(told, /B351 boom: no such table[^]*\n```+\n\nFix the steps and call save_launch again\.$/, told)
   let p = await preview(repo.id); assert.equal(p.helper_state, 'working'); assert.equal(p.status, 'crashed')
   const lines = (await hq.api(`agents/${h1}/events`)).json.events.map((e: any) => e.text) // its Events tab says what HQ did
   assert.ok(lines.includes('HQ restarted during the first run of the steps you OK\'d: it picks that run up again'), JSON.stringify(lines))
@@ -746,7 +753,7 @@ test('Bug 351: a restart during HQ\'s first run of the OK\'d steps; the helper s
   // The page answers after the restart: the helper is told so, and launch_ok is taken
   const run2 = await okd(h1, 'sleep 4 && node up.js')
   await hq.restart()
-  assert.match(await nextBatch(h1), /Real run on the user's checkout: the page answered at http:\/\/localhost:\d+\/\. Last output:[^]*call launch_ok/)
+  assert.match(await nextBatch(h1), /Real run on the user's checkout: the page answered at http:\/\/localhost:\d+\/\. The app's last output \([^\n]*\):[^]*call launch_ok/)
   p = await preview(repo.id); assert.equal(p.started_at, run2.started_at); assert.equal(p.status, 'running'); assert.equal(await page(p.url), 'b351 up')
   assert.equal((await hq.mcp(h1, 'launch_ok')).isError, false); await gone(h1)
   p = await preview(repo.id); assert.equal(p.helper_state, null); assert.equal(p.recipe.parts[0].run, 'sleep 4 && node up.js')
@@ -874,7 +881,7 @@ test('Bug 361: Restart, Launch or a new ⚙ command during HQ\'s first run of th
   assert.equal((await hq.api(`previews/${repo.id}/start`, {})).status, 200) // the pane's Restart (and the top bar's Launch) post this
   const told = await nextBatch(h1)
   assert.match(told, /^The app was started again during HQ's run of your steps \(the user's Restart or Launch, or a merge\), with the same steps\. /, told)
-  assert.match(told, /Real run on the user's checkout: the page answered at http:\/\/localhost:\d+\/\. Last output:[^]*B361 listening[^]*call launch_ok/, told)
+  assert.match(told, /Real run on the user's checkout: the page answered at http:\/\/localhost:\d+\/\. The app's last output \([^\n]*\):[^]*B361 listening[^]*call launch_ok/, told)
   let p = await preview(repo.id); assert.notEqual(p.started_at, run1.started_at); assert.equal(p.status, 'running'); assert.equal(p.helper_state, 'working')
   assert.equal(await page(p.url), 'b361 up')
   assert.ok((await lines(h1)).includes(again), JSON.stringify(await lines(h1)))
@@ -889,7 +896,7 @@ test('Bug 361: Restart, Launch or a new ⚙ command during HQ\'s first run of th
   assert.equal((await hq.api(`previews/${repo.id}/start`, {})).status, 200)
   await status('starting', mid.started_at)
   const told2 = await nextBatch(h2)
-  assert.match(told2, /^The app was started again[^]*Real run on the user's checkout: it stopped with code 3\. Last output:\n[^]*B361 boom[^]*Fix the steps/, told2)
+  assert.match(told2, /^The app was started again[^]*Real run on the user's checkout: it stopped with code 3\. The app's last output \([^\n]*\):\n```+\n[^]*B361 boom[^]*Fix the steps/, told2)
   assert.equal(sentTo(h2), sent2 + 1); assert.equal((await preview(repo.id)).helper_state, 'working')
 
   // A Stop of the run that replaced it: the helper goes as after any Stop (Bug 332), and the steps stay

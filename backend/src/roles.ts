@@ -8,11 +8,13 @@ import { ghFolders } from './ghaccount.ts'
 import { asPort, real, shq } from './util.ts'
 import { BROWSER_TOOLS } from './uitesterrules.ts'
 import { REGISTRIES, usableHosts } from './downloads.ts'
-import { SANDBOX_HIDDEN } from './agentenv.ts'
-import { GIT_DIR_RULE, shutKinds } from './protectedrules.ts'
+import { keeps, SANDBOX_HIDDEN } from './agentenv.ts'
+import { GIT_DIR_RULE, protectedParents, shutKinds, type ProtectedKind } from './protectedrules.ts'
+import { folderRules, worktreeListing } from './projectfolders.ts'
 import { gitExecSync } from './gitsafe.ts'
-import { plainUnder } from './safefs.mjs'
+import { plainFolder, plainUnder, plainWay } from './safefs.mjs'
 import { ownLockDirs, projectCache } from './cachedirs.ts'
+import { socketPath } from './tmux.ts'
 
 export type Role = 'tpm' | 'architect' | 'engineer' | 'launcher' | 'tester'
 const HOME = os.homedir()
@@ -26,7 +28,11 @@ export const HOOK_HEADER_FILE = 'hook-header'
 export const hookHeaderLine = (token: string) => `${TOKEN_HEADER}: ${token}\n`
 const hook = (token: string, timeout: number, extra: Record<string, unknown> = {}) => ({ type: 'http', url: HOOK_URL(), headers: { [TOKEN_HEADER]: token }, timeout, ...extra })
 
-export const ENGINEER_TOOLS = ['Bash', 'Read', 'Edit', 'Write', 'Glob', 'Grep', 'LSP', 'ToolSearch', 'EnterPlanMode', 'ExitPlanMode', 'TaskCreate', 'TaskGet', 'TaskList', 'TaskUpdate', 'Agent']
+/** Bug 555: TaskStop, Claude Code's own stop for a background task, so an engineer can stop the dev server it started with run_in_background. A later
+ *  command's `kill` can't: on a Mac each command is a sandbox of its own, which may signal only its own processes ("operation not permitted"), and the
+ *  server held the engineer's port until a Fresh start. TaskStop acts only on the session's own tasks. */
+export const ENGINEER_TOOLS = ['Bash', 'Read', 'Edit', 'Write', 'Glob', 'Grep', 'LSP', 'ToolSearch', 'EnterPlanMode', 'ExitPlanMode', 'TaskCreate', 'TaskGet', 'TaskList', 'TaskUpdate',
+  'TaskStop', 'Agent']
 export const ENGINEER_DISALLOWED = ['EnterWorktree', 'ExitWorktree', 'WebFetch', 'WebSearch', 'SendMessage', 'ListAgents', 'AskUserQuestion', 'Monitor', 'Skill']
 /** Where engineers may download packages from: npm, PyPI and crates.io (each index + files; Bug 71), and Go's module mirror and checksum database
  *  (Bug 415: the mirror serves the modules' zips itself, so `go mod download` needs no other host; real 2.1.322, 2026-11-26). Bug 494: each only for a
@@ -85,6 +91,19 @@ export function rustReads(): string[] {
   const dirs = [path.join(process.env.CARGO_HOME || path.join(HOME, '.cargo'), 'bin'), process.env.RUSTUP_HOME || path.join(HOME, '.rustup')]
   return [...new Set(dirs.filter((d) => fs.existsSync(d)).flatMap((d) => [d, real(d)]))]
 }
+/** Bug 562: the folder where Go (1.23 and later) keeps its own usage counters, os.UserConfigDir()/go/telemetry, which every `go` command reads. Go has no
+ *  environment switch for it (GOTELEMETRY is read-only; only `go telemetry off` turns it off, in a file in that folder). */
+export const goTelemetryDir = (platform: NodeJS.Platform = process.platform, home: string = os.homedir(), xdg = process.env.XDG_CONFIG_HOME): string =>
+  path.join(platform === 'darwin' ? path.join(home, 'Library', 'Application Support') : xdg && path.isAbsolute(xdg) ? xdg : path.join(home, '.config'), 'go', 'telemetry')
+/** Bug 562: unreadable in an engineer's sandbox (real 2.1.322 on a Mac, 2026-12-04), so every `go` command printed "error acquiring upload taken: statting
+ *  token file: ... operation not permitted" first. Readable, never writable: Go then finds its last upload mark, counts nothing and says nothing. Go's own
+ *  counts of its own commands, nothing of the user's. Both spellings of a linked folder; none when Go never ran here. */
+export function goReads(): string[] { const d = goTelemetryDir(); return fs.existsSync(d) ? [...new Set([d, real(d)])] : [] }
+/** Bug 562: Go stamps a build with its checkout's commit (-buildvcs), and takes only a `.git` folder for a checkout, so in a ticket's worktree (whose
+ *  `.git` is a file) it runs git in the user's own checkout above it: refused in an engineer's sandbox ("error obtaining VCS status: exit status 128",
+ *  so `go build` failed), and the wrong commit outside it. Off for engineers; a GOFLAGS the user passes on (HQ_AGENT_ENV) is kept, first. */
+export const goEnv = (env: NodeJS.ProcessEnv = process.env): Record<string, string> =>
+  ({ GOFLAGS: [keeps('GOFLAGS', env) ? env.GOFLAGS?.trim() : '', '-buildvcs=false'].filter(Boolean).join(' ') })
 /** Places in home that hold credentials or HQ's and Claude's own files: nothing a sandboxed run does may read them (testrun.ts), and no folder
  *  that holds one is ever opened to an agent (toolReads). */
 export const HOME_SECRETS = ['.claude', '.claude.json', '.ssh', '.aws', '.config/gh', '.config/gcloud', '.netrc', '.git-credentials', '.npmrc', '.pypirc',
@@ -219,13 +238,14 @@ export const PROJECT_SECRET_GLOBS = ['**/.env', '**/.env.*', '**/secrets/**']
  *  project), by both spellings of a linked folder. Real 2.1.322, 2026-12-03: a rule with no leading `/`, such as `Read(.env)`, never refused a file of an
  *  --add-dir folder (a TPM read its project's `.env`), while one by its absolute path (`//` and the path) did; Grep and Glob left the files out either way.
  *  HQ's own folder is left out when the session works in it (the TPM's workspace is HQ_HOME/projects/<id>): a deny rule would shut its workspace too,
- *  and blockReadsOutsideWorkingDirectories keeps the rest of HQ's folder from it. */
-export function secretReadRules(dirs: (string | null | undefined)[]): string[] {
+ *  and blockReadsOutsideWorkingDirectories keeps the rest of HQ's folder from it. `relative` false (Bug 558): an engineer's or the Launch helper's, whose
+ *  own folder is its worktree, named in `dirs`: the relative rules said the same of it, but as sandbox rules a sandbox `allowRead` can't open again. */
+export function secretReadRules(dirs: (string | null | undefined)[], relative = true): string[] {
   const roots = [...new Set(dirs.filter((d): d is string => !!d).flatMap((d) => [path.resolve(d), real(d)]))]
   const hq = [...new Set([path.join(HOME, '.hq'), path.resolve(PATHS.home), real(PATHS.home)])]
   const inHq = roots.some((r) => hq.some((h) => r === h || r.startsWith(h + path.sep)))
   const homeRules = ['Read(~/.claude/**)', 'Read(~/.claude.json)', ...(inHq ? [] : hq.map((h) => `Read(//${h}/**)`)), 'Read(~/.ssh/**)', 'Read(~/.aws/**)']
-  const own = ['Read(.env)', 'Read(.env.*)', 'Read(**/secrets/**)']
+  const own = relative ? ['Read(.env)', 'Read(.env.*)', 'Read(**/secrets/**)'] : []
   return [...new Set([...homeRules, ...own, ...roots.flatMap((r) => PROJECT_SECRET_GLOBS.map((g) => `Read(//${r}/${g})`))])]
 }
 /** Bugs 518, 531: a project's secret files for the sandbox's own `denyRead`, so no command an engineer or the Launch helper runs reads them: in the main
@@ -246,6 +266,20 @@ export function trackedSecrets(wt: string | null): string[] {
   const plain = (f: string) => { try { return fs.lstatSync(f).isFile() } catch { return false } }
   const files = out.split('\0').filter(Boolean).map((f) => path.join(wt, f)).filter((f) => plainUnder(wt, f) && plain(f))
   return [...new Set(files.flatMap((f) => [f, path.join(real(path.dirname(f)), path.basename(f))]))]
+}
+
+/** Bug 558: the allowRead globs that open the secret-named files in the session's own worktree (Claude Code's sandbox on a Mac turns a glob in allowRead
+ *  into a rule after the denyRead ones). A deny glob that ends in `/**` shuts the folder and all in it, an allow glob only what it names, hence both. */
+const OWN_SECRET_GLOBS = ['**/.env', '**/.env/**/*', '**/.env.*', '**/.env.*/**/*', '**/secrets', '**/secrets/**/*']
+/** Bug 558: the secret-named files in the session's own worktree, which its sandbox may read: what the engineer makes there itself, such as a `.env.test`
+ *  for its tests or a project's first `.env.example`. Shut, it could write one but never read, stat or remove it again, and `git add -A` stopped on it for
+ *  the rest of the session ("unable to stat '.env.new': Operation not permitted", real 2.1.322 on a Mac, 2026-12-04). Only that one worktree, by both
+ *  spellings: the main checkout's, other worktrees' (HQ's test checkouts too) and the home's stay shut, and the Read, Write and Edit tools still refuse
+ *  them all (Bug 511's Read rules, by absolute path). No copy of the user's own is there while an agent works (Bug 518: preview.ts leaveTry, tryGate). */
+export function ownSecretReads(repo: string | undefined, worktreeName: string | undefined): string[] {
+  if (!repo || !worktreeName) return []
+  const wt = sessionWorktree(repo, worktreeName)
+  return [...new Set([wt, path.join(path.resolve(repo), '.claude', 'worktrees', worktreeName)].flatMap((r) => OWN_SECRET_GLOBS.map((g) => `${r}/${g}`)))]
 }
 
 /** Bug 528: the parts of the repo's shared git folder that the Bash of a --worktree session may not write. git keeps every worktree's commits and branches
@@ -290,13 +324,25 @@ export const ownLoopback = (ports: number[] = []): string[] =>
  *  Only that address (HOOK_URL's host and port): a command sent there gets nothing without the agent's token, which its sandbox can't read. */
 export const hookHost = (): string => new URL(HOOK_URL()).host
 
+/** Bug 561: the folders where a session's commands may use Unix socket files: its own worktree and its own temp folder (`tmp`, HQ's per-agent
+ *  CLAUDE_CODE_TMPDIR, where its commands' TMPDIR is), by their real paths. Claude Code 2.1.322 turns each into `subpath` rules of the macOS sandbox,
+ *  for bind and connect (real engineer, 2026-12-04: its own sockets there worked; a link or `..` out of them, a hard link, HQ's tmux server and other
+ *  programs' sockets were still refused). On Linux it ignores the list (its seccomp filter can't tell paths apart), so every socket stays shut there.
+ *  A folder that holds HQ's own tmux socket is never one of them: through that server a command could type into the TPM (Bug 529). */
+export function ownSocketDirs(wt: string | null, tmp: string | undefined): string[] {
+  const tmuxDir = real(path.dirname(socketPath())), holds = (d: string) => tmuxDir === d || tmuxDir.startsWith(d + path.sep)
+  return [...new Set([wt, tmp].filter((d): d is string => !!d && path.isAbsolute(d)).map(real))].filter((d) => d !== '/' && !holds(d))
+}
+
 /** `worktreeName`: the session's --worktree, which Claude Code (and HQ, for a ticket) keeps at <repo>/.claude/worktrees/<name>. `addDirs`: the folders the
- *  session gets with --add-dir (the TPM's project). `localPorts`: the ports its own servers use (ownLoopback). */
+ *  session gets with --add-dir (the TPM's project). `localPorts`: the ports its own servers use (ownLoopback). `tmpDir`: the agent's own temp folder
+ *  (agents.ts agentTmp), left out when it has none (its commands then share Claude Code's /tmp/claude-<uid>). */
 type SettingsOpts = { agentDir: string; repoId?: string; repoPath?: string; worktreeName?: string; repoAllowlist?: string[]; editOverrides?: string[]; localOnly?: boolean
-  addDirs?: string[]; localPorts?: number[] }
+  addDirs?: string[]; localPorts?: number[]; tmpDir?: string }
 export function buildSettings(role: Role, token: string, opts: SettingsOpts): Record<string, unknown> {
   const gateTimeout = getSetting('gate_timeout_s', DEFAULTS.gate_timeout_s)
-  const sessionStartCmd = `curl -s -m 5 -X POST -H 'Content-Type: application/json' -H @${shq(path.join(opts.agentDir, HOOK_HEADER_FILE))} --data-binary @- ${HOOK_URL()}`
+  const sessionStartCmd = `curl -s -m 5 --noproxy 127.0.0.1 -X POST -H 'Content-Type: application/json' -H @${shq(path.join(opts.agentDir, HOOK_HEADER_FILE))} `
+    + `--data-binary @- ${HOOK_URL()}` // Bug 557: never through the user's proxy
   const hooks: Record<string, unknown> = {
     SessionStart: [{ hooks: [{ type: 'command', command: sessionStartCmd, timeout: 10 }] }],
     UserPromptSubmit: hookGroup(token),
@@ -325,14 +371,16 @@ export function buildSettings(role: Role, token: string, opts: SettingsOpts): Re
   // Bug 487: the files that run or steer code outside the sandbox (protectedrules.ts), unless the user allowed that kind for this ticket. Claude Code
   // 2.1.322 turns these Edit rules into sandbox write rules too (a real engineer's Bash got "Operation not permitted" on each, 2026-12-03); the
   // denyWrite below adds the same files by the worktree's own path, for Linux, whose sandbox applies a glob only to files that exist already.
-  // What holds in the end is HQ refusing to push or merge them (mergewatch.ts): git can commit a file without writing it to disk.
+  // What holds in the end is HQ refusing to push or merge them (mergewatch.ts): git can commit a file without writing it to disk. Bug 564: CLAUDE.md
+  // files and plugins by the project's own folders (shutRules), so packages installed into it keep theirs.
   const shut = shutKinds(opts.editOverrides)
   // Bug 517: the project's own package caches, checked as they go into the rules: never another project's, never a folder that isn't HQ's own
   const cache = projectCache(opts.repoPath ?? opts.agentDir)
-  const wt = opts.repoPath && opts.worktreeName ? path.join(real(opts.repoPath), '.claude', 'worktrees', opts.worktreeName) : null
+  const wt = opts.repoPath && opts.worktreeName ? sessionWorktree(opts.repoPath, opts.worktreeName) : null
+  const rules = shutRules(shut, wt)
   const deny = [
-    ...secretReadRules([opts.repoPath, wt]), // its project and worktree (Bug 511)
-    ...shut.flatMap((k) => k.edit.map((r) => `Edit(${r})`)), GIT_DIR_RULE,
+    ...secretReadRules([opts.repoPath, wt], !wt), // its project and worktree (Bug 511); by their paths only when it has one (Bug 558: ownSecretReads)
+    ...rules.flatMap((k) => k.edit.map((r) => `Edit(${r})`)), GIT_DIR_RULE,
     // The Bash(...) prefixes below are a convenience (they stop the obvious command), not a boundary: `env git push`, `git -C`
     // and friends get past them. What holds is the sandbox (no github.com on the network allowlist, ~/.hq and gh config unreadable,
     // the main repo's .git/config and .git/hooks unwritable: spike S1, 2026-10-25) and engineers holding no credentials.
@@ -349,7 +397,7 @@ export function buildSettings(role: Role, token: string, opts: SettingsOpts): Re
     // "exit 255 in the spike HQ" isn't explained by the npm cache; with it set, nothing is written under ~/.npm at all.
     // Python venvs live in the worktree; uv uses the machine's Python, since downloading one needs github.com, which stays off HQ's
     // own list (spike 2026-10-29: uv sync + pytest pass in this sandbox). Bug 412: on a Mac, pip can't download here (systemCerts), uv can.
-    env: { ...cacheEnv(cache), ...installCaches(cache, usesPnpm(opts.repoPath)) }, // Bug 455: Yarn's, pnpm's and Bun's too
+    env: { ...cacheEnv(cache), ...installCaches(cache, usesPnpm(opts.repoPath)), ...goEnv() }, // Bug 455: Yarn's, pnpm's and Bun's too; Bug 562: Go's
     sandbox: {
       enabled: true, autoAllowBashIfSandboxed: true, allowUnsandboxedCommands: false, failIfUnavailable: true,
       // Bug 425: the project's own hosts as checked (only the user sets them, allowhosts.ts); Bug 503: saved ones that break today's rules are left out
@@ -361,15 +409,19 @@ export function buildSettings(role: Role, token: string, opts: SettingsOpts): Re
         strictAllowlist: true, allowLocalBinding: true,
         // Bug 529: no Unix socket outside the sandbox, whatever the user's own settings say (Claude Code takes this one from them, and these settings win):
         // HQ's tmux server is one, and a command that reached it could type into the TPM. Off is Claude Code's default (real 2.1.322, 2026-12-03)
-        allowAllUnixSockets: false },
+        allowAllUnixSockets: false,
+        // Bug 561: but its own, in its worktree and temp folder (a project whose tests listen on a socket got "listen EPERM"). A Mac only (ownSocketDirs)
+        allowUnixSockets: ownSocketDirs(wt, opts.tmpDir) },
       ...(systemCerts() && !opts.localOnly ? { enableWeakerNetworkIsolation: true } : {}), // only the macOS certificate checker (trustd), nothing else
       // On a Linux with no keyring, gh keeps its token in a file in its config folder: gh's own and HQ's account's (Bug 492), by their real paths, which the sandbox compares (Bug 59).
       // Bug 517: on a Mac no other project's caches are read either: the cache folder shut, the project's own given back (real 2.1.322 on a Mac, 2026-12-03:
       // npm and pnpm 12 installed into it, another project's folder and the list of them were refused). Not yet checked on Linux, so not there
       filesystem: { allowWrite: [cache, ...ownLockDirs()],
-        // Bugs 71, 413, 423, 518: rustup's, package tools in home, the main checkout's config files, the branch's own .env.example
-        allowRead: [...new Set([...rustReads(), ...toolReads(), ...checkoutReads(opts.repoPath), ...trackedSecrets(wt), ...(MAC ? [cache] : [])])],
-        ...(wt ? { denyWrite: [...shut.flatMap((k) => k.write.map((w) => path.join(wt, w))), // Bugs 527, 528: and the parts of the shared .git
+        // Bugs 71, 413, 562, 423, 518, 558: rustup's, package tools in home, Go's counters, the main checkout's config files, the branch's own .env.example,
+        // and the secret-named files the session makes in its own worktree
+        allowRead: [...new Set([...rustReads(), ...toolReads(), ...goReads(), ...checkoutReads(opts.repoPath), ...trackedSecrets(wt),
+          ...ownSecretReads(opts.repoPath, opts.worktreeName), ...(MAC ? [cache] : [])])],
+        ...(wt ? { denyWrite: [...rules.flatMap((k) => k.write.map((w) => path.join(wt, w))), // Bugs 527, 528: and the parts of the shared .git
           ...gitDirDenies(opts.repoPath!, wt, userBranches(opts.repoId, opts.repoPath!))] } : {}),
         denyRead: [...new Set([`${HOME}/.claude`, `${HOME}/.claude.json`, real(PATHS.home), `${HOME}/.ssh`, `${HOME}/.aws`, `${HOME}/.config/gh`, ...ghFolders().map(real),
           ...secretDenyReads(opts.repoPath), ...(MAC ? [ENGINEER_CACHE] : [])])] }, // Bug 518: the project's secret files
@@ -377,6 +429,28 @@ export function buildSettings(role: Role, token: string, opts: SettingsOpts): Re
       credentials: { envVars: SANDBOX_HIDDEN.map((name) => ({ name, mode: 'deny' })) },
     },
   }
+}
+
+/** The worktree of a --worktree session, by its real path (what the sandbox compares). */
+/** Bug 564: the shut kinds' Edit rules and sandbox paths (relative to the worktree). A kind found in any folder (CLAUDE.md files, plugins) gets sandbox
+ *  rules for the project's own folders, read from the worktree now (projectfolders.ts), so packages installed into it keep theirs, and its bare names as
+ *  Edit rules (any depth for the Write and Edit tools, the top only in the sandbox); with no worktree, or a list HQ can't turn into rules, its rules
+ *  for every depth, as before. */
+export function shutRules(shut: ProtectedKind[], wt: string | null): { edit: string[]; write: string[] }[] {
+  const listing = wt && shut.some((k) => k.anyDepth) ? worktreeListing(wt) : null
+  return shut.map((k) => {
+    const own = listing && k.anyDepth ? folderRules(listing, k.anyDepth, !MAC) : null
+    return own ? { edit: k.anyDepth!, write: own } : k
+  })
+}
+export const sessionWorktree = (repoPath: string, worktreeName: string): string => path.join(real(repoPath), '.claude', 'worktrees', worktreeName)
+/** Bug 563: makes the folders above the protected ones the session's sandbox shuts (`.github`), as real folders in its worktree, before it starts: Claude
+ *  Code's sandbox refuses to create them (protectedrules.ts protectedParents). Only in a worktree that is a real folder already, never through a link; a
+ *  project's own `.github` that is a file or a link is left as it is. Returns what it couldn't make, for the caller to note; never throws. */
+export function makeProtectedParents(repoPath: string, worktreeName: string, overrides: string[] | undefined): string[] {
+  const wt = sessionWorktree(repoPath, worktreeName)
+  if (!plainFolder(wt)) return []
+  return protectedParents(shutKinds(overrides)).filter((rel) => { try { return plainWay(wt, rel) !== null } catch { return true } })
 }
 
 /** Where package tools keep their caches, for anything that runs sandboxed (engineers, and HQ's test runs): in `dir`, the project's own folder of HQ's
@@ -423,6 +497,8 @@ export function usesPnpm(repo: string | undefined): boolean {
 }
 
 const RELAY = path.join(import.meta.dirname, 'mcprelay.mjs')
+/** The UI tester's hook script (Bug 551). */
+const TESTER_HOOK = path.join(import.meta.dirname, 'uitesthook.mjs')
 /** An agent's "hq" MCP server: the relay (mcprelay.mjs), which Claude Code starts itself and which passes each call on to the backend.
  *  Bug 78: connected to the backend directly, an agent lost HQ's tools for good once the backend had been down for 15 s. The relay
  *  reads the agent's token from its file; the backend's own node runs it, or the one on PATH when that binary has since been replaced. */
@@ -459,13 +535,14 @@ export const TESTER_DENIED = ['evaluate', 'run_code_unsafe', 'file_upload', 'net
   'emulate_media', 'drag', 'drop', 'find', 'install', 'pdf_save', 'generate_locator', 'start_tracing', 'stop_tracing'].map((t) => `mcp__browser__browser_${t}`)
 /** The tester's hooks: before and after each browser tool, Claude Code tells the tester's host (uitesthost.mjs, on `ctrl`), which stamps it on HQ's clock and
  *  refuses a step past the scenario's budget. A command hook, since the host isn't HQ's hooks server. Claude Code waits for each answer, so a step's record
- *  is complete before the next step begins. Bug 516: each call shows the run's control token, which curl reads from the file `header` (uitester.ts
- *  controlHeader), as HQ's own SessionStart hook does (Bug 87): the command holds its path, never the token, as sandboxed code can read a command line. */
+ *  is complete before the next step begins. Bug 516: each call shows the run's control token, which the hook reads from the file `header` (uitester.ts
+ *  controlHeader): the command holds its path, never the token, as sandboxed code can read a command line. Bug 551: the hook is HQ's script
+ *  (uitesthook.mjs), which sends the token only to a host that proved it is this run's, and takes no step when none does. */
 export function testerSettings(ctrl: number, header: string): Record<string, unknown> {
   const at = asPort(ctrl, 'the tester\'s host') // Bug 486: the hook runs in a shell outside any sandbox, so only a number goes into it
   if (!path.isAbsolute(header) || /[\0-\x1f\x7f]/.test(header)) throw new Error('the tester\'s control header isn\'t a plain full path')
   const to = (what: string, timeout: number) => [{ matcher: '^mcp__browser__', hooks: [{ type: 'command', timeout,
-    command: `curl -s -m ${timeout - 5} -X POST -H @${shq(header)} --data-binary @- http://127.0.0.1:${at}/${what}` }] }]
+    command: [process.execPath, TESTER_HOOK, what, String(at), header, String((timeout - 5) * 1000)].map(shq).join(' ') }] }]
   return { permissions: { disableBypassPermissionsMode: 'disable', disableAutoMode: 'disable', allow: TESTER_TOOLS, deny: TESTER_DENIED },
     hooks: { PreToolUse: to('pre', 15), PostToolUse: to('post', 65), PostToolUseFailure: to('post-failed', 15) } }
 }

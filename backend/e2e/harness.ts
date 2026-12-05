@@ -5,7 +5,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import net from 'node:net'
-import { spawn, execFileSync, type ChildProcess } from 'node:child_process'
+import { spawn, spawnSync, execFileSync, type ChildProcess } from 'node:child_process'
 import { afterEach, beforeEach, type TestContext } from 'node:test'
 import type { DatabaseSync } from 'node:sqlite'
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
@@ -24,6 +24,14 @@ export const sh = (cwd: string, ...args: string[]): string => execFileSync('git'
 export async function waitFor<T>(what: string, fn: () => T | Promise<T>, ms = 10_000): Promise<NonNullable<T>> {
   const end = Date.now() + ms
   for (;;) { const v = await fn(); if (v) return v as NonNullable<T>; if (Date.now() > end) throw new Error(`timed out waiting for ${what}`); await new Promise((r) => setTimeout(r, 100)) }
+}
+/** Bug 568: whether process `pid` has ended. kill(pid, 0) finds a zombie too: a process that has ended but whose parent hasn't read its exit yet. A
+ *  process whose parent went first (a reader of HQ's, after a restart) is left to PID 1 to read; in a container whose PID 1 is no init (node, when
+ *  `bash -c '… && node …'` execs it) nothing ever does, and a reader HQ had killed still counted as running. */
+export function ended(pid: number): boolean {
+  try { process.kill(pid, 0) } catch { return true }
+  if (process.platform === 'linux') { try { return /\) Z /.test(fs.readFileSync(`/proc/${pid}/stat`, 'utf8')) } catch { return true } } // after the name: state
+  const r = spawnSync('ps', ['-o', 'stat=', '-p', String(pid)], { encoding: 'utf8' }); return r.status === 0 ? r.stdout.trim().startsWith('Z') : !r.stdout.trim()
 }
 /** The TCP ports `pid` listens on (lsof exits 1 when it finds none). */
 export function listeningPorts(pid: number): number[] {
@@ -78,7 +86,7 @@ export function leftoverGroups(rows: { pid: number; pgid: number; cmd: string; s
   return [...hit]
 }
 function killLeftovers(root: string, born: number): void {
-  const now = Date.now(), rows = execFileSync('ps', ['-axo', 'pid=,pgid=,etime=,command='], { encoding: 'utf8' }).split('\n')
+  const now = Date.now(), rows = execFileSync('ps', ['-axo', 'pid=,pgid=,etime=,command='], { maxBuffer: 1 << 26, encoding: 'utf8' }).split('\n')
     .map((l) => /^\s*(\d+)\s+(\d+)\s+(\S+)\s(.*)$/.exec(l)).filter((m) => !!m)
     .map((m) => ({ pid: Number(m[1]), pgid: Number(m[2]), start: now - elapsedMs(m[3]!), cmd: m[4]! }))
   const mine = rows.find((r) => r.pid === process.pid)?.pgid, inside = new Set(pidsUnder(workingFolders(), root))
@@ -148,6 +156,8 @@ export async function startHq(o: { env?: NodeJS.ProcessEnv; ports?: Partial<Reco
   let proc: ChildProcess | null = null; let log = ''; let stopped = false
   const mark = { log: () => log, from: 0, gone: false, down: () => !stopped && proc === null, up: () => startBackend() }; said.add(mark)
   const uiToken = () => { try { return fs.readFileSync(path.join(hqHome, 'ui-token'), 'utf8').trim() } catch { return '' } }
+  /** Bug 543: the process that holds this test HQ's hooks port across restarts (src/portkeeper.mjs), or null. Teardown ends it with what else is left. */
+  const keeperPid = (): number | null => { try { return JSON.parse(fs.readFileSync(path.join(hqHome, 'hooks-keeper.json'), 'utf8')).pid ?? null } catch { return null } }
   const agentToken = (agentId: string) => fs.readFileSync(path.join(hqHome, 'agents', agentId, 'token'), 'utf8').trim()
   /** One hook event as the agent, nothing more (see `hook`). */
   const hookOnce = async (agentId: string, body: Record<string, unknown>, signal?: AbortSignal): Promise<any> => {
@@ -175,7 +185,9 @@ export async function startHq(o: { env?: NodeJS.ProcessEnv; ports?: Partial<Reco
       const got = await waitFor('the backend to listen on its ports', () => {
         if (p.exitCode === PORT_TAKEN_EXIT) return 'taken'
         if (p.exitCode !== null || p.signalCode !== null) throw new Error(`the test HQ exited at startup:\n${log.slice(from)}`)
-        const mine = listeningPorts(p.pid!); return Object.values(ports).every((x) => mine.includes(x)) ? 'all' : null
+        // Bug 543: the hooks port is held by HQ's keeper (its pid in hooks-keeper.json), which stays across restarts; the backend listens behind it
+        const kept = keeperPid(), mine = [...listeningPorts(p.pid!), ...(kept ? listeningPorts(kept) : [])]
+        return Object.values(ports).every((x) => mine.includes(x)) ? 'all' : null
       }, ms)
       if (got === 'taken') { await stopBackend(); return false }
       await waitFor('the backend to answer', async () => (await fetch(`http://127.0.0.1:${ports.ui}/api/state`, { headers: { authorization: `Bearer ${uiToken()}` } }).catch(() => null))?.ok, ms)
@@ -228,7 +240,7 @@ export async function startHq(o: { env?: NodeJS.ProcessEnv; ports?: Partial<Reco
   }
 
   return {
-    root, home, hqHome, ports, env, api, state, agentToken,
+    root, home, hqHome, ports, env, api, state, agentToken, keeperPid,
     log: () => log,
     /** HQ's database, opened the way HQ's own connection is: it waits out a write lock where a plain open fails at once with "database is
      *  locked" (Bug 158; tests that opened it themselves failed now and then on a busy machine). The caller closes it. */

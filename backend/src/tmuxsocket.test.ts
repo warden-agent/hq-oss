@@ -73,20 +73,22 @@ test('the check: a bare call fails it, so does a count that is not the baseline\
 })
 
 test('a bare call planted in a copy of the code fails the script itself, with the file and line', () => {
-  // The script reads the tree it stands in, so the copy is a small tree of its own: the script, a baseline of 1, one file with one good call
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hq-tmuxsocket-')), sh = (...a: string[]) => spawnSync('git', a, { cwd: dir, encoding: 'utf8' })
+  // The script reads the tree it stands in, so the copy is a small tree of its own: the script, a baseline of 1, one file with one good call.
+  // It is run through a link to that tree, as a Mac's temp folder is (/var/folders/… is /private/var/folders/…): the script must still see
+  // it was run, on any OS and whatever TMPDIR is (Bug 569: it did nothing there and passed).
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hq-tmuxsocket-')), link = `${dir}-link`, sh = (...a: string[]) => spawnSync('git', a, { cwd: dir, encoding: 'utf8' })
   try {
-    fs.mkdirSync(path.join(dir, 'scripts')); fs.mkdirSync(path.join(dir, 'backend', 'src'), { recursive: true })
-    fs.copyFileSync(path.resolve(import.meta.dirname, '../../scripts/tmux-socket.mjs'), path.join(dir, 'scripts', 'tmux-socket.mjs'))
+    fs.mkdirSync(path.join(dir, 'scripts')); fs.mkdirSync(path.join(dir, 'backend', 'src'), { recursive: true }); fs.symlinkSync(dir, link)
+    for (const f of ['tmux-socket.mjs', 'run-directly.mjs']) fs.copyFileSync(path.resolve(import.meta.dirname, '../../scripts', f), path.join(dir, 'scripts', f))
     fs.writeFileSync(path.join(dir, 'scripts', 'tmux-socket.baseline'), 'calls 1\n')
     const file = path.join(dir, 'backend', 'src', 'a.ts'), good = "execFile('tmux', ['-S', sock, 'ls'])\n"
     fs.writeFileSync(file, good); sh('init', '-q'); sh('add', '-A')
-    const run = () => spawnSync(process.execPath, [path.join(dir, 'scripts', 'tmux-socket.mjs')], { encoding: 'utf8' })
-    assert.equal(run().status, 0, run().stderr)
+    const run = () => spawnSync(process.execPath, [path.join(link, 'scripts', 'tmux-socket.mjs')], { encoding: 'utf8' })
+    const ok = run(); assert.equal(ok.status, 0, ok.stderr); assert.match(ok.stdout, /^tmux calls: 1 written out \(baseline 1\), 0 in shell text, 0 with no socket named$/m)
     fs.writeFileSync(file, good + "// a comment\nexecSync('tmux kill-server')\n")
     const bare = run(); assert.equal(bare.status, 1); assert.match(bare.stderr, /^backend\/src\/a\.ts:3 {2}"tmux kill-server" names no socket/m)
     fs.writeFileSync(file, "run()\n"); const none = run(); assert.equal(none.status, 1); assert.match(none.stderr, /1 fewer written-out calls than the baseline/)
     fs.writeFileSync(file, good + "execFileSync('tmux', ['-S', sock, 'kill-server'])\n"); const more = run(); assert.equal(more.status, 1)
     assert.match(more.stderr, /1 more written-out calls than the baseline/)
-  } finally { fs.rmSync(dir, { recursive: true, force: true }) }
+  } finally { fs.rmSync(link, { force: true }); fs.rmSync(dir, { recursive: true, force: true }) }
 })

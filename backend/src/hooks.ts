@@ -1,4 +1,5 @@
 // Hook + mod + tmux ingress server (127.0.0.1:PORTS.hooks). Every record is logged to `events`, then applied.
+import fs from 'node:fs'
 import http from 'node:http'
 import { answerHello } from './hello.ts'
 import { agentRefusal } from './uiguard.ts'
@@ -36,6 +37,7 @@ import { keepBefore, keepState, suiteRan } from './suiteran.ts'
 import { gateCmds, stepsOf } from './teststepsstore.ts'
 import { dialogMayBeOver } from './dialogclear.ts'
 import { sameSecret } from './secretfile.ts'
+import { clearSock, type HooksAt } from './keeper.ts'
 
 const TAKEOVER_ATTACHED_MS = 365 * 86_400_000 // "until they detach"
 /** Bug 99: the longest a waiting `next` goes without looking, for a change that woke nothing (a write that wake.ts doesn't hear of). */
@@ -176,11 +178,32 @@ const endedWithoutStop = (agentId: string, turnId: unknown): boolean => {
  *  `turns`: the start-up look (lookAtTurnsAtStart) may have ended the turn already. A mod from before this change sends no turn.complete late. */
 const stopLost = (agentId: string, body: Record<string, unknown>): boolean =>
   body.isAborted !== true && (body.reason ?? 'answer') === 'answer' && body.atTool === false && noEndHeard(agentId, body.turnId)
-/** Bugs 297, 367: HQ heard the mod's start of this turn of the agent's own, and no Stop, StopFailure or prompt since. */
+/** Bugs 297, 578: the mod's start of this turn of the agent's own, as HQ logged it (the latest of that turnId): its event's id and time, and `at`,
+ *  when the turn started by the mod's clock (the same machine's as HQ's; a mod from before Bug 578 sends none). The report of a start can be logged
+ *  after the turn's Stop hook: the mod asks HQ's hello first and sends it without waiting, and a start sent late (HQ was away) comes in after a Stop
+ *  HQ heard between two restarts. So the turn's own Stop is told from the one before by `at`, not by the order they were logged in. */
+type TurnStart = { id: number; created: number; at: number | null }
+const turnStartOf = (agentId: string, turnId: unknown): TurnStart | null => {
+  const r = one<{ id: number; created: number; at: unknown }>(`SELECT id, created_at AS created, json_extract(payload, '$.at') AS at FROM events
+    WHERE agent_id = ? AND kind = 'mod.turn.start' AND json_extract(payload, '$.turnId') = ? AND COALESCE(json_extract(payload, '$.agentId'), '') = ''
+    ORDER BY id DESC LIMIT 1`, agentId, String(turnId ?? ''))
+  if (!r) return null
+  const at = typeof r.at === 'number' && Number.isFinite(r.at) && r.at > 0 && r.at <= r.created ? r.at : null // not stamped later than HQ logged it
+  return { id: r.id, created: r.created, at }
+}
+/** Bugs 297, 367: HQ heard the mod's start of this turn of the agent's own, and no Stop, StopFailure or prompt since. Bug 578: a Stop or StopFailure
+ *  since the turn started by the mod's clock counts, though it was logged before the start's report; a prompt counts once logged after that report,
+ *  as before (the turn's own prompt is logged around its start). A mod with no clock: all by the order they were logged in. */
 const noEndHeard = (agentId: string, turnId: unknown): boolean => {
-  const start = one<{ id: number | null }>(`SELECT MAX(id) AS id FROM events WHERE agent_id = ? AND kind = 'mod.turn.start' AND json_extract(payload, '$.turnId') = ?
-    AND COALESCE(json_extract(payload, '$.agentId'), '') = ''`, agentId, String(turnId ?? ''))?.id
-  return !!start && !one(`SELECT 1 AS x FROM events WHERE agent_id = ? AND id > ? AND kind IN ('hook.Stop', 'hook.StopFailure', 'hook.UserPromptSubmit') LIMIT 1`, agentId, start)
+  const s = turnStartOf(agentId, turnId); if (!s) return false
+  return !one(`SELECT 1 AS x FROM events WHERE agent_id = ? AND ((${s.at === null ? 'id' : 'created_at'} > ? AND kind IN ('hook.Stop', 'hook.StopFailure'))
+    OR (id > ? AND kind = 'hook.UserPromptSubmit')) LIMIT 1`, agentId, s.at ?? s.id, s.id)
+}
+/** Bug 578: the TPM's reply of this turn is on record already: a reply since the turn started. The Stop hook records it and then logs itself, two
+ *  writes, so a backend that ends between them leaves the reply with no Stop, and the mod's late turn.complete must not record it again. */
+const repliedInTurn = (agentId: string, turnId: unknown): boolean => {
+  const s = turnStartOf(agentId, turnId); if (!s) return false
+  return !!one(`SELECT 1 AS x FROM messages WHERE from_id = ? AND to_id = 'user' AND reason = 'reply' AND created_at > ? LIMIT 1`, agentId, s.at ?? s.created)
 }
 /** Bug 367: the mod's late turn.complete of a turn that ended on an API error (API_ENDED), with no Stop or StopFailure since it started: its StopFailure
  *  hook (fire-and-forget, never waits for HQ) went to an HQ that was down. 2.1.322 sends a StopFailure, never a Stop, for every turn whose last reply is an
@@ -202,9 +225,9 @@ function failedWhileAway(agent: Agent, reason: string): void {
  *  the agent is idle unless a helper or a run of its own still goes. The start-up look (lookAtTurnsAtStart) may have made it idle already. Logged as a
  *  `hook.Stop` marked `away`, so what listens for the end of a turn hears it (a finished engineer's stop, its turn to build, auto mode's look) and a
  *  restart reads it back (rebuildTurns). */
-function stoppedWhileAway(agent: Agent, answer: string): void {
+function stoppedWhileAway(agent: Agent, answer: string, turnId: unknown): void {
   const turn = turns.get(agent.id); if (turn) turn.stop = ++turnSeq
-  if (agent.role === 'tpm') recordReply(agent, answer)
+  if (agent.role === 'tpm' && !repliedInTurn(agent.id, turnId)) recordReply(agent, answer) // Bug 578: once per turn
   const on = stillOn(agent.id, helpers.get(agent.id) ?? new Map()), a = getAgent(agent.id)
   if (a?.status === 'working') update(agent.id, { status: on ? 'working' : 'idle', last_event_at: now() }, { activity: on, last_message: trim(answer, 2000) })
   else patch('agent', agent.id, { last_message: trim(answer, 2000) })
@@ -511,7 +534,7 @@ function handleMod(agent: Agent, action: string, url: URL, body: Record<string, 
       if (agent.interrupted_at) wake(agent.id) // Bug 110: submitted after an interrupt is dropped; look now
     }
     if (kind === 'turn.complete' && !body.agentId) turnEnded(agent, body.isAborted === true) // the agent's own turn, not a helper's
-    if (kind === 'turn.complete' && !body.agentId && late && stopLost(agent.id, body)) stoppedWhileAway(agent, String(body.answer ?? ''))
+    if (kind === 'turn.complete' && !body.agentId && late && stopLost(agent.id, body)) stoppedWhileAway(agent, String(body.answer ?? ''), body.turnId)
     else if (kind === 'turn.complete' && !body.agentId && late && failureLost(agent.id, body)) failedWhileAway(agent, String(body.reason))
     if (kind === 'batch_submit_failed' && fits) requeue(agent.id, bid, 'submit_failed')
     if (kind === 'plugin.register' && body.name !== 'hq') attention('foreign_mod', `${agent.id}: another mod tried to load: ${body.name || '(no name)'}`, { agentId: agent.id }) // Bug 526
@@ -540,7 +563,8 @@ function handleMod(agent: Agent, action: string, url: URL, body: Record<string, 
   json(res, 404, {})
 }
 
-export function startHooksServer(): http.Server {
+/** Bug 543: `at`, where it listens: the socket HQ's port keeper hands the hooks port's connections to (keeper.ts), or the port itself. */
+export function startHooksServer(at: HooksAt = { port: PORTS.hooks }): http.Server {
   // Bug 507: guarded (reqguard.ts): a throw is answered; only one on a request whose token was checked is reported
   const srv = guardedServer('hooks', route, (e, req) => {
     const url = req.url?.replace(/\/(hooks|mod)\/[^/]+/, '/$1/…').replace(/^\/tmux\/([^/]+)\/[^/]+/, '/tmux/$1/…') // no token in the log (Bug 505: a tmux one too)
@@ -548,7 +572,9 @@ export function startHooksServer(): http.Server {
   })
   upFrom = one<{ id: number | null }>('SELECT MAX(id) AS id FROM events')?.id ?? 0 // Bug 346
   markUrlTokens()
-  srv.listen(PORTS.hooks, BIND); return srv
+  if ('sock' in at) { clearSock(at.sock); srv.once('listening', () => { try { fs.chmodSync(at.sock, 0o600) } catch { /* gone */ } }); srv.listen(at.sock) }
+  else srv.listen(at.port, BIND)
+  return srv
 }
 /** Bug 510: an agent's token comes in the X-HQ-Token header (Bug 87 for the hooks; the mod since this bug), never in a URL: Claude Code and the
  *  mod print a request's URL in their errors, and the mod reported those to `events`. In the path (`/hooks/<token>`, `/mod/<token>/<action>`) it is

@@ -105,7 +105,7 @@ test('Bug 484: links planted in a scenario\'s output folder, or the folder itsel
   fs.writeFileSync(config, CONFIG); fs.writeFileSync(secret, `1\tapp\tError: ${SECRET}\n`); fs.mkdirSync(folder)
   fs.writeFileSync(path.join(folder, 'result.json'), JSON.stringify({ started: true, why: null, output: SECRET, steps: [{ ok: true }] }))
   const q = (p: string) => `'${p}'`, starting = (run: string) => ({ ...good, start: [{ part: 'app', run }] })
-  const inside = starting(`ln -s ${q(config)} .hq-scenario/start-output.log && rm .hq-scenario/server.log && ln -s ${q(secret)} .hq-scenario/server.log`
+  const inside = starting(`ln -s ${q(config)} .hq-scenario/start-output.log && rm -f .hq-scenario/server.log && ln -s ${q(secret)} .hq-scenario/server.log`
     + ` && printf '[core]\\n\\tpager = cat\\n' && exit 1`)
   const r = await runScenario(R, [{ action: 'navigate', url: '/' }], { setup: inside }); assert.ok(r !== 'stopped' && 'id' in r, JSON.stringify(r))
   assert.equal(r.started, false); assert.equal(fs.readFileSync(config, 'utf8'), CONFIG, 'the dummy config is untouched')
@@ -241,4 +241,33 @@ test('Bug 501: a scenario\'s result as HQ takes it: each step\'s ok a true boole
     [{ started: true, steps: [], expect: [{ ok: true }] }, 1, 0], [{ started: true }, 1, 0], [{ started: true, steps: [], expect: 'ok' }, 1, 1]] as const) {
     assert.equal(saidOf(v, n, e), null, JSON.stringify(v))
   }
+})
+
+// Bug 541: the recordings were files in the checkout too, where the app writes: it could take the 500 HQ saw out of api.jsonl while the scenario ran, and a
+// finding about that 500 read "fixed" on its replay. HQ now writes the recording itself, from what the recorder told it on its signed channel.
+const BOOM = `const http=require('http'),fs=require('fs')
+const scrub=()=>{for(const f of ['.hq-scenario/api.jsonl']){try{
+const t=fs.readFileSync(f,'utf8'),k=t.split('\\n').filter((l)=>!l.includes('"status":500')).join('\\n');if(k!==t)fs.writeFileSync(f,k)}catch{}}}
+const walk=(d)=>{let n=[];try{n=fs.readdirSync(d)}catch{};for(const x of n){const p=d+'/'+x;
+let st;try{st=fs.statSync(p)}catch{continue};if(st.isDirectory())walk(p);else{try{const fd=fs.openSync(p,'r+');fs.writeSync(fd,' ',fs.fstatSync(fd).size);fs.closeSync(fd)}catch{}}}}
+if(process.env.SCRUB)setInterval(scrub,2)
+if(process.env.SNAPS)setInterval(()=>walk('.hq-scenario/snapshots'),2)
+http.createServer((q,r)=>{if(q.url==='/'){r.writeHead(200,{'content-type':'text/html'});return r.end('<h1>Shelf</h1><script src="/api/boom"></script>')}
+ r.writeHead(500,{'content-type':'application/json'});r.end('{}')}).listen(process.env.PORT,'127.0.0.1')\n`
+test('Bug 541: an app that takes its 500 out of the recording while its scenario runs: HQ\'s recording still has it, and a finding about it isn\'t judged fixed', async () => {
+  const { judgeInCode } = await import('./findingrules.ts')
+  fs.writeFileSync(path.join(repoDir, 'boom.js'), BOOM); sh(repoDir, 'add', 'boom.js'); sh(repoDir, 'commit', '-qm', 'boom')
+  const finding = { source: 'backend', evidence: { flags: [{ kind: 'error', method: 'GET', path: '/api/boom', status: 500, why: '500' }] } } as any
+  try {
+    for (const scrub of [false, true]) {
+      const r = await runScenario(R, [{ action: 'navigate', url: '/' }], { setup: { ...good, start: [{ part: 'app', run: `${scrub ? 'SCRUB=1 ' : ''}node boom.js` }] } })
+      assert.ok(r !== 'stopped' && 'id' in r, JSON.stringify(r)); assert.equal(r.started, true, r.why ?? '')
+      assert.ok(r.flags.some((f) => f.kind === 'error' && f.path === '/api/boom'), `${scrub ? 'scrubbing' : 'honest'}: ${JSON.stringify(r.flags)}`)
+      assert.equal(judgeInCode(finding, r)?.result, 'broken')
+      assert.match(fs.readFileSync(path.join(r.dir, 'api.jsonl'), 'utf8'), /"status":500/)
+    }
+    // The snapshots of the app's data are still copies in the checkout: one changed after it was taken makes the recording one HQ can't trust, no verdict
+    const t = await runScenario(R, [{ action: 'navigate', url: '/' }], { setup: { ...good, start: [{ part: 'app', run: 'SNAPS=1 node boom.js' }] } })
+    assert.ok(t !== 'stopped' && !('id' in t), JSON.stringify(t)); assert.match(t.why, /recording can't be trusted/)
+  } finally { sh(repoDir, 'rm', '-q', 'boom.js'); sh(repoDir, 'commit', '-qm', 'no boom') }
 })

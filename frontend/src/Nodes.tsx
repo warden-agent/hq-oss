@@ -9,6 +9,7 @@ import { alertFrom, answerAsk, api, beforeChange, pausedBy, type State } from '.
 import { askLabels, askText, cancelConfirm, featureCancelText, mergeConfirm, removeText, startLabel, startText, tryConfirm, turnOn, waitingOn } from './board'
 import { actLabel, answerReview, fixWhy, kindLabel, freshBlocker, freshConfirm, freshOffered, localOnly, OPEN_PREVIEW, ticketLabel, tpmSend, ticketTone, useBoard, useBusy, useRevisionCap,
   type Act, type FeatureView, type FixWhy, type Line, type TicketView, type TpmView, type Tone } from './board'
+import { Boundary } from './Boundary.tsx'
 import { goodNews, plainNews, ticketBase, turnQuestionText, type Question, type Turn } from './needs.ts'
 import { MORE } from './reply.ts'
 import { mergeTestOf, mergeTestWords } from './testruns.ts'
@@ -58,7 +59,8 @@ function BoardPop({ id, want, children }: { id: string; want: number; children: 
   const style = { position: 'absolute', left: 0, top: 0, width: p.width, pointerEvents: 'auto', '--pop-h': `${p.maxHeight}px`,
     transform: `translate(${p.left}px, ${p.y}px)${p.above ? ' translateY(-100%)' : ''}` }
   return createPortal(<div className="pointer-events-none absolute inset-0 z-20" style={{ overflow: p.spill ? 'visible' : 'hidden' }}>
-    <div ref={ref} className={`react-flow__node-toolbar ${POP}`} style={style as React.CSSProperties}>{children}</div></div>, root.parentElement ?? root)
+    <div ref={ref} className={`react-flow__node-toolbar ${POP}`} style={style as React.CSSProperties}><Boundary area="popover">{children}</Boundary></div></div>,
+    root.parentElement ?? root) // Bug 577: a popup that fails says so in its place; the board stays
 }
 /** How tall popover `el` would be with no height limit (Bug 432): its height now plus what its panel and the panel's parts hide
  *  and scroll (a part with a limit of its own, like Chat's list, only up to that limit). */

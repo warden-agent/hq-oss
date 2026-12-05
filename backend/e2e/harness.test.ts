@@ -11,7 +11,7 @@ import { execFileSync, spawn, spawnSync } from 'node:child_process'
 import { createHmac } from 'node:crypto'
 import { pathToFileURL } from 'node:url'
 import { WebSocket } from 'ws'
-import { startHq, waitFor, sh, exitPlanMode, lockOf, leftoverGroups, claimPorts, PORT_BLOCKS, type Hq, pending } from './harness.ts'
+import { startHq, waitFor, sh, exitPlanMode, lockOf, leftoverGroups, claimPorts, PORT_BLOCKS, type Hq, pending, ended } from './harness.ts'
 import { pidsUnder } from '../src/procs.ts'
 import { cantListen, PORT_TAKEN_EXIT } from '../src/ports.ts'
 import { proofOf } from '../src/hqhello.mjs'
@@ -123,6 +123,20 @@ test('Bug 242: every tmux call the backend makes names its own socket: launching
   const short = (process.env.HQ_SHORT_TMPDIR ?? '/tmp').replace(/[.*+?^${}()|[\]\\/]/g, '\\$&')
   assert.equal(socks.size, 1, [...socks].join('\n')); assert.match([...socks][0]!, new RegExp(`^-S ${short}/hq-e2e-\\S+/tmux-\\d+/default$`))
   fs.rmSync(bin, { recursive: true, force: true })
+})
+
+// Bug 568: a process that has ended counts as ended even while nothing has read its exit (a zombie). Here its parent is a `sleep` that never
+// waits for it, as PID 1 never did in a container with no init: kill(pid, 0) still finds it there.
+test('Bug 568: ended() is true for a process that ended but was never waited for, false for one that runs, true for none', async () => {
+  const p = spawn('sh', ['-c', 'sleep 30 & echo $!; exec sleep 30'], { stdio: ['ignore', 'pipe', 'ignore'] })
+  try {
+    const child = Number(await new Promise<string>((r) => p.stdout!.once('data', (d) => r(String(d)))))
+    assert.equal(ended(child), false, 'it runs'); assert.equal(ended(p.pid!), false, 'and so does its parent')
+    process.kill(child, 'SIGKILL'); await waitFor('the child to be a zombie', () => ended(child), 5000)
+    assert.doesNotThrow(() => process.kill(child, 0), 'kill(pid, 0) still finds it: what the test used to ask')
+    assert.equal(ended(p.pid!), false, 'its parent still runs')
+  } finally { p.kill('SIGKILL') }
+  await waitFor('the parent to end', () => ended(p.pid!), 5000)
 })
 
 // Bug 199: a test HQ's teardown kills the process groups that name its folder or work in it. A group with a process older than the
@@ -404,11 +418,12 @@ test('Bug 491: a running HQ holds ::1 too and proves itself on each server; a re
       assert.equal(viaV6, 200)
     }
     await hq.down()
-    const host = v6 ? '::' : '0.0.0.0', other = await squatOn(hq.ports.hooks, host)
+    // The tools port: since Bug 543 the hooks port stays held by HQ's port keeper across a restart (on Linux that keeps `::` off it too)
+    const host = v6 ? '::' : '0.0.0.0', other = await squatOn(hq.ports.mcp, host)
     const where = v6 ? 'on all addresses \\(::\\)' : 'on all IPv4 addresses \\(0\\.0\\.0\\.0\\)'
     try {
       // On Linux a program on all addresses keeps 127.0.0.1 off too, so there it is named the way any taken port is
-      const line = `port ${hq.ports.hooks} \\(agents' hooks, HQ_HOOKS_PORT\\) is in use`, by = `by node \\(pid ${process.pid}\\)`
+      const line = `port ${hq.ports.mcp} \\(agents' tools \\(MCP\\), HQ_MCP_PORT\\) is in use`, by = `by node \\(pid ${process.pid}\\)`
       const said = process.platform === 'darwin' ? new RegExp(`${line} ${where} ${by}[^]*HQ itself listens on 127\\.0\\.0\\.1 and ::1`) : new RegExp(`${line} [^\\n]*${by}`)
       await assert.rejects(hq.up(), said)
     } finally { await closed(other) }
@@ -451,4 +466,23 @@ test('Bug 434: a port browsers and fetch refuse stops HQ at start-up, naming the
     assert.equal(started(), before, 'it stopped before writing anything')
     await hq.up(); assert.equal((await hq.api('state')).status, 200, 'its own ports start it')
   } finally { await hq.stop() }
+})
+// Bug 567: an old git used to start HQ as usual, and then every git step failed with git's own words. The old git is a stand-in first on PATH: it
+// says it is 2.25.1 and refuses `config --show-scope` as git before 2.26 does
+test('Bug 567: a git older than HQ needs stops HQ at start-up, naming the version it needs, the one it found and how to update; the usual git starts it', async () => {
+  const hq = await startHq(), bin = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'hq-b567-git-')))
+  try {
+    const started = () => { const db = hq.db({ readOnly: true }); try { return db.prepare("SELECT count(*) AS n FROM events WHERE kind = 'backend.started'").get()!.n } finally { db.close() } }
+    await hq.down(); const before = started(), real = execFileSync('/bin/sh', ['-c', 'command -v git'], { encoding: 'utf8' }).trim()
+    fs.writeFileSync(path.join(bin, 'git'), `#!/bin/sh\ncase " $* " in *" --version "*) echo "git version 2.25.1"; exit 0;; *" --show-scope "*) `
+      + `echo "error: unknown option \\\`show-scope'" >&2; exit 129;; esac\nexec '${real}' "$@"\n`, { mode: 0o755 })
+    const r = spawnSync(process.execPath, ['--experimental-strip-types', 'src/index.ts'], { cwd: path.resolve(import.meta.dirname, '..'),
+      env: { ...hq.env, PATH: `${bin}:${hq.env.PATH ?? process.env.PATH}` }, encoding: 'utf8', timeout: 30_000 })
+    assert.equal(r.status, 1, r.stderr)
+    assert.ok(r.stderr.split('\n').includes(`HQ can't start: it needs git 2.38 or later, and the git it found (${path.join(bin, 'git')}) is 2.25.1.`), r.stderr)
+    assert.match(r.stderr, /^ {2}macOS: brew install git/m); assert.match(r.stderr, /^ {2}Linux: /m)
+    assert.doesNotMatch(r.stdout + r.stderr, /show-scope/, 'not git\'s own words'); assert.doesNotMatch(r.stdout, /HQ backend up/)
+    assert.equal(started(), before, 'it stopped before writing anything')
+    await hq.up(); assert.equal((await hq.api('state')).status, 200, 'the git installed here starts it')
+  } finally { await hq.stop(); fs.rmSync(bin, { recursive: true, force: true }) }
 })

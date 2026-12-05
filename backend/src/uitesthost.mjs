@@ -10,9 +10,14 @@
 // HQ gives the host on its stdin after its key, and its callers in a file the sandbox can't read (uitester.ts controlHeader): HQ itself, the tester's hooks
 // and its scenario tools. A call without it, to a route that isn't one, not a POST, or with a body past its limit is refused, and nothing is said. A
 // scenario id is one HQ planned for this run (spec.ids) or none, and the one path made from it (recDir) stays inside the recordings' folder.
+// Bug 551: the app can still end the host and listen on its port in its place. So the host first proves itself to every caller: GET /hello?n=<nonce> is
+// answered, with no token asked, with the proof for that nonce under the run's token (hostcall.mjs), and the callers send the token only on the connection
+// the proof came on. And one program can hold at most CONN_CAP connections to the port at once (conncap.mjs).
 // With the project's test setup (spec.record), the app runs under HQ's recorder (recorder.mjs), as a scripted scenario's does: its production start on a clean
-// seed, behind the recorder's proxy, whose address is the one the tester's browser is given. Each scenario gets a folder of its own (<out>/rec/<id>): every
-// API call, the server's output, and the stored data after each action, for the backend checker to read afterwards. A reset is the recorder's.
+// seed, behind the recorder's proxy, whose address is the one the tester's browser is given. Each scenario gets a recording of its own: every API call, the
+// server's output, and the stored data after each action, for the backend checker to read afterwards. A reset is the recorder's. Bug 541: the recording's
+// lines go to HQ on the same signed channel as the rest (HQ writes the files, in its own folder); only the snapshots of the app's data stay in
+// <out>/rec/<id>/snapshots. A scenario's line says how many lines its recording had, so HQ knows when one never came.
 // With no test setup, or one the recorder can't start the app on (its first word says why, `unrecorded`), nothing is recorded and the reset is a plain one: the
 // app is stopped, the checkout's files are put back as they were before the app first started (a copy taken then, without .git and node_modules), and the
 // app is started again on the same port. Each part runs in a process group of its own (appstart.mjs), which a stop ends whole: `npm start` and any other
@@ -30,6 +35,8 @@ import path from 'node:path'
 import { startApp, stopApp as stopParts } from './appstart.mjs'
 import { startRecording } from './recorder.mjs'
 import { CONTROL_HEADER, readInput, sayer } from './resultline.mjs'
+import { hostProof, NONCE } from './hostcall.mjs'
+import { capConnections } from './conncap.mjs'
 
 const spec = JSON.parse(process.argv[2]), given = readInput(), tell = sayer(given.key)
 /** The run's control token (Bug 516), never written anywhere; with none given every call is refused. */
@@ -126,14 +133,13 @@ async function post(h, failed) {
   }
   // The browser tools keep the page's console in a file of their own and say which lines are new: HQ reads them once the session is over (uitester.ts)
   const said = rec ? /New console entries: (\S+?)#L(\d+)(?:-L(\d+))?/.exec(answer) : null
-  if (said) { try { fs.appendFileSync(path.join(recDir(mine.id), 'console-refs.jsonl'), `${JSON.stringify({ at: Date.now(), file: path.basename(said[1]), from: Number(said[2]),
-    to: Number(said[3] ?? said[2]), action: e.action ?? null })}\n`) } catch { /* the checkout is gone */ } }
+  if (said && cur === mine) rec.consoleRefs({ at: Date.now(), file: path.basename(said[1]), from: Number(said[2]), to: Number(said[3] ?? said[2]), action: e.action ?? null })
   if (spec.looks.includes(e.tool) && e.tool === 'snapshot' && ok) mine.looked = true
   if (['navigate', 'navigate_back'].includes(e.tool)) mine.looked = false
   mine.log.push({ ...e, ms, ok, answer: answer.slice(0, 12_000) }); return {}
 }
 /** A scenario is over: what the host has of it is told to HQ, and nothing later lands in its recording. */
-const write = async (id, o) => { if (rec) rec.cut(REC); await tell(`scenario/${id}`, { ...o, recorded: !!rec }) }
+const write = async (id, o) => { const r = rec?.said(); if (rec) rec.cut(REC); await tell(`scenario/${id}`, { ...o, recorded: !!rec, ...(r ? { rec: r } : {}) }) }
 /** A reset that failed: the tester is told to stop, and HQ is told why, for once its session is over (uitester.ts), so the summary can say it. */
 const resetFailed = async (id, why) => { await tell('reset-failed', { id, why }); return { ok: false, why } }
 
@@ -151,13 +157,22 @@ const body = (req, cap) => new Promise((resolve) => {
   req.on('error', () => end('bad')); req.on('close', () => end('bad'))
 })
 /** A plain refusal: said, and the connection closed, whatever is still coming. To the hook before a browser step it is a deny, so a step the host couldn't
- *  take (a body past its limit) is never run uncounted: curl prints the answer whatever its status, and Claude Code reads only that. */
+ *  take (a body past its limit) is never run uncounted: the hook (uitesthook.mjs) prints the answer whatever its status, and Claude Code reads only that. */
 const refuse = (req, res, status, why) => {
   res.writeHead(status, { 'content-type': 'application/json', connection: 'close' })
   res.end(JSON.stringify(req.url === '/pre' ? deny(`HQ refused this step (${why}).`) : { ok: false, why }), () => req.destroy())
 }
+/** Bug 551: the host proves it is the run's host, to a caller about to send it the token: the proof for the caller's nonce under that token. The connection
+ *  stays open, for the call to come on it. A host given no token has nothing to prove itself with. */
+function hello(req, res) {
+  const n = new URL(req.url, 'http://h').searchParams.get('n') ?? ''
+  if (!TOKEN) return refuse(req, res, 401, 'no token to prove anything with')
+  if (!NONCE.test(n)) return refuse(req, res, 400, 'n must be 32 to 128 hex characters')
+  res.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store' }); res.end(JSON.stringify({ proof: hostProof(TOKEN.toString(), n) }))
+}
 let busy = Promise.resolve()
 const server = http.createServer(async (req, res) => {
+  if (req.method === 'GET' && /^\/hello(\?|$)/.test(req.url ?? '')) return hello(req, res)
   if (!shown(req.headers[CONTROL_HEADER])) return refuse(req, res, 401, 'not HQ\'s')
   const cap = Object.hasOwn(LIMIT, req.url) ? LIMIT[req.url] : null
   if (cap === null) return refuse(req, res, 404, 'no such route')
@@ -201,11 +216,14 @@ const server = http.createServer(async (req, res) => {
 })
 // A call that is slow to come is given up: its headers within 10 s, the whole of it within a minute (a step's answer comes from this machine)
 server.headersTimeout = 10_000; server.requestTimeout = 60_000
+// Bug 551: HQ's own callers hold a few connections at once (a hook, a scenario tool, HQ's /close); one program holding far more is refused in plain words
+const CONN_CAP = 64
+capConnections(server, { perSource: CONN_CAP, why: `HQ's tester host refuses more than ${CONN_CAP} connections at once from one program.` })
 
 fs.rmSync(seed, { recursive: true, force: true }); fs.mkdirSync(seed, { recursive: true }); copyOver(root, seed)
 let unrecorded = null
 if (spec.record) {
-  const r = await startRecording({ ...spec.record, show: spec.show, startMs: spec.startMs, out: REC })
+  const r = await startRecording({ ...spec.record, show: spec.show, startMs: spec.startMs, out: REC }, (line) => void tell('rec', line))
   if (r.rec) { rec = r.rec; port = Number(new URL(rec.url).port) }
   // The test setup doesn't start this app (any more): the tester still uses it, on a plain start, and the checker is told why it has nothing to read
   else { unrecorded = `${r.why}${r.output ? `: ${String(r.output).trim().split('\n').at(-1).slice(0, 200)}` : ''}`; restore() }

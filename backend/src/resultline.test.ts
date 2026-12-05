@@ -92,3 +92,10 @@ test('in HQ\'s sandbox a child of the script can\'t give HQ a result: its output
       } else assert.doesNotMatch(raw, /"n":(50|60)/, 'on a Mac nothing the child does reaches the script\'s stdout')
     } finally { fs.rmSync(wt, { recursive: true, force: true }) }
   })
+
+test('Bug 541: `each` gets every signed line as it comes, a line said again too (the caller tells those by its own numbers); nothing unsigned', () => {
+  const key = newKey(), got: [string, unknown][] = [], r = resultReader(key, (k, v) => got.push([k, v]))
+  const a = lineOf(key, 'rec', 1, { s: 1 }), b = lineOf(key, 'rec', 2, { s: 2 })
+  r.feed(a + b + a + lineOf(newKey(), 'rec', 3, { s: 3 }) + lineOf(null, 'rec', 4, { s: 4 }) + 'HQ-RESULT nonsense\n')
+  assert.deepEqual(got, [['rec', { s: 1 }], ['rec', { s: 2 }], ['rec', { s: 1 }]]); assert.equal(r.count(), 2)
+})

@@ -38,8 +38,11 @@ export const ENGINEER_CACHE = (() => {
  *  (`CLAUDE_CODE_TMPDIR`), so what a killed test run leaves goes when the agent does instead of piling up in the shared
  *  /tmp/claude-<uid> (Bug 81). Claude Code ignores one longer than about 30 bytes for its commands (it keeps sockets inside), and
  *  says so only in its debug log: /tmp/hq123456-launch-abcdefghij, 31 bytes, still worked on 2.1.300 and 2.1.322. So flat in /tmp,
- *  with a prefix per HQ (an isolated HQ shares /tmp): /tmp/hq6ae1a5-launch-1234abcd is 29. Tests give their own with HQ_AGENT_TMP. */
-export const AGENT_TMP = process.env.HQ_AGENT_TMP || `/tmp/hq${createHash('sha256').update(path.resolve(HQ_HOME)).digest('hex').slice(0, 6)}-`
+ *  with a prefix per HQ (an isolated HQ shares /tmp): /tmp/hq6ae1a5-launch-1234abcd is 29. Tests give their own with HQ_AGENT_TMP, or
+ *  give a folder with HQ_AGENT_TMP_DIR (scripts/own-tmp.mjs: the test run's own), where the prefix is still this HQ's (Bug 572): each test
+ *  file is an HQ of its own (its own HQ_HOME), and one's sweep (sweepAgentTmp) must never take another's running agents' folders. */
+export const AGENT_TMP = process.env.HQ_AGENT_TMP
+  || path.join(process.env.HQ_AGENT_TMP_DIR || '/tmp', `hq${createHash('sha256').update(path.resolve(HQ_HOME)).digest('hex').slice(0, 6)}-`)
 export const agentTmpDir = (agentId: string): string => AGENT_TMP + agentId
 
 export const PORTS = {
@@ -71,6 +74,7 @@ export const DEFAULTS = {
   pause_seven_day_pct: 90,
   dm_per_hour: 6,
   dm_per_peer_min: 5,
+  team_per_hour: 6, // Bug 550: messages to the whole team, per sending agent (delivery.ts teamAllowed)
   events_retention_days: 30,
   models: { tpm: 'opus', architect: 'opus', engineer_s: 'sonnet', engineer_ml: 'opusplan', launcher: 'sonnet', tester: 'sonnet' },
   takeover_lock_s: 120,

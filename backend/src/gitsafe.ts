@@ -8,6 +8,17 @@
 //     or worktree config sets (`local`, `worktree` scope) is put back to the user's own value (system/global config) or a harmless one
 //     (RULES). The user's own config is theirs and stays: identity, credential helpers, url.*.insteadOf, git-lfs.
 //   - editors are `true` (HQ never opens one), and nothing prompts or asks (GIT_ASKPASS empty).
+//   - Bug 542: a command that reaches another machine (NETWORK) is refused when the repo's or worktree's own config changes where git connects
+//     or which servers it trusts (`redirects`): a proxy, TLS checks off, its own CA file, an address rewrite, a remote named after an address.
+//     HQ's GitHub login rides on those calls, and git has no `-c` value that means "unset" for most of them, so HQ refuses instead of overriding.
+//   - Bug 553: the read and the command are two git processes, about 10 ms apart, and each reads the config files again. The settings with one fixed
+//     name (PINS) go on every command line whatever the read found, so a change in between can't bring one in. The rest (filters, merge drivers,
+//     upload-pack and credential helpers by remote or address, lfs transfer agents, Bug 542's traffic settings) have names of the repo's choosing,
+//     which only the read can learn. Those hold because nothing sandboxed can write a config file git reads where HQ runs those commands, while it
+//     runs: an engineer's sandbox shuts `.git/config`, the worktree's `.git` file, `commondir` and `config.worktree` (roles.ts gitDirDenies, and
+//     Claude Code itself); a test run can't write the repo's git folder at all (testrun.ts sandboxProfile/bwrapArgs) and may write only its own
+//     checkout, where HQ reads (ls-tree, grep) and runs none of them; the preview runs outside any sandbox as the user's own app (preview.ts).
+//     gitsafe.test.ts and testrun.test.ts make the change land in that gap on purpose.
 import { execFile, execFileSync, type ExecFileException } from 'node:child_process'
 
 export const FIXED = ['-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false', '-c', 'protocol.ext.allow=never', '-c', 'protocol.git.allow=never',
@@ -65,12 +76,34 @@ export const RULES: Rule[] = [
 ]
 const HELPER = /^credential\.(.+\.)?helper$/
 
+/** Bug 542: the git commands that can talk to another machine (and carry HQ's GitHub login there). `remote` is left out: HQ only asks it for
+ *  `get-url`, which connects nowhere. */
+export const NETWORK = new Set(['fetch', 'pull', 'push', 'ls-remote', 'clone'])
+/** `http.*` settings (also as `http.<url>.<name>`) that change neither where git connects nor which servers it trusts: sizes, time limits,
+ *  connection counts, the HTTP version. Every other one (proxy, sslVerify, sslCAInfo, sslCAPath, curloptResolve, pinnedPubkey, cookieFile,
+ *  extraHeader, ...) counts as a redirect, so one git adds later is refused until it is put on this list. */
+const HTTP_HARMLESS = new Set(['postbuffer', 'lowspeedlimit', 'lowspeedtime', 'maxrequests', 'minsessions', 'version', 'noepsv',
+  'keepaliveidle', 'keepaliveinterval', 'keepalivecount'])
+/** A remote whose name is itself an address (`[remote "https://github.com/o/r.git"]`, a path, `.`): git takes its `url`, `pushurl` and `proxy`
+ *  when HQ fetches from or pushes to that address. `git remote add` can't make such a name (no `:`, leading `/` or `.` in one). */
+const ADDRESS_REMOTE = /^remote\.([^:]*:|[/.]).*\.[^.]+$/
+const REWRITE = /^url\..+\.(push)?insteadof$/
+/** The repo's or worktree's own settings that change where git connects or which servers it trusts (Bug 542), keys as git prints them. */
+export function redirects(entries: ConfigEntry[]): string[] {
+  const moves = (k: string) => REWRITE.test(k) || ADDRESS_REMOTE.test(k) || (k.startsWith('http.') && !HTTP_HARMLESS.has(k.slice(k.lastIndexOf('.') + 1)))
+  return [...new Set(entries.filter((e) => UNTRUSTED.has(e.scope) && moves(e.key)).map((e) => e.key))]
+}
+const shortKey = (k: string): string => (k.length > 80 ? `${k.slice(0, 77)}...` : k)
+
 /** The `-c` settings that take back what the repo's own config set to run a program (see RULES), in order. Throws when a key can't be put on
- *  git's command line (an `=` in its name): HQ then runs nothing there. And for `push` (`cmd`) when the repo's config rewrites addresses
- *  (url.*.insteadOf): a push to a folder runs that repository's hooks, and git has no switch to ignore a rewrite. */
+ *  git's command line (an `=` in its name): HQ then runs nothing there. And for a NETWORK `cmd` when the repo's own config redirects git's
+ *  traffic (`redirects`): HQ's GitHub login would go where the repo says, and a push to a folder would run that repository's hooks (Bug 493). */
 export function overrides(entries: ConfigEntry[], cmd: string | null = null): string[] {
-  if (cmd === 'push' && entries.some((e) => UNTRUSTED.has(e.scope) && /^url\..+\.(push)?insteadof$/.test(e.key))) {
-    throw new Error("HQ won't push from here: the repo's own config rewrites where git sends things (url.*.insteadOf). Move that setting to your own ~/.gitconfig")
+  const moved = cmd !== null && NETWORK.has(cmd) ? redirects(entries) : []
+  if (moved.length) {
+    const named = moved.slice(0, 3).map(shortKey).join(', ') + (moved.length > 3 ? ` and ${moved.length - 3} more` : '')
+    throw new Error(`HQ won't ${cmd === 'push' ? 'push' : 'fetch'} from here: this repo's own git config changes where git connects or which servers it trusts (${named}), `
+      + "and HQ's GitHub login would go along. Take that out of the repo's .git/config, or put it in your own ~/.gitconfig if you need it")
   }
   const trusted = entries.filter((e) => !UNTRUSTED.has(e.scope)), out: string[] = [], done = new Set<string>()
   const pair = (key: string, value: string) => {
@@ -96,6 +129,29 @@ export function overrides(entries: ConfigEntry[], cmd: string | null = null): st
   return out
 }
 
+/** Bug 553: RULES settings with one fixed name, which HQ puts on every command line, read or no read: the user's own value (system, global, -c: config
+ *  nothing sandboxed can write) or git's own default, so a repo that sets none runs as it would with none (the same as overrides() for one that does).
+ *  `keys`: names git reads as one setting (the last one set wins). Not here: ones whose default `-c` can't say (core.alternateRefsCommand,
+ *  gpg.ssh.defaultKeyCommand: unset isn't empty), and git-lfs's, untried here. */
+const PINS: { keys: string[]; neutral: string }[] = [
+  { keys: ['core.sshcommand'], neutral: 'ssh' },
+  { keys: ['gpg.program', 'gpg.openpgp.program'], neutral: 'gpg' },
+  { keys: ['gpg.x509.program'], neutral: 'gpgsm' },
+  { keys: ['gpg.ssh.program'], neutral: 'ssh-keygen' },
+  { keys: ['submodule.recurse'], neutral: 'false' },
+]
+/** The `-c` settings of PINS, for a git run with `env`. core.sshCommand is left to overrides() when the environment names ssh: GIT_SSH_COMMAND beats
+ *  any config (so the repo's can't count), and GIT_SSH loses to one (so a pin would drop the user's). */
+export function pins(entries: ConfigEntry[], env: NodeJS.ProcessEnv = {}): string[] {
+  const trusted = entries.filter((e) => !UNTRUSTED.has(e.scope)), out: string[] = []
+  for (const p of PINS) {
+    if (p.keys[0] === 'core.sshcommand' && (env.GIT_SSH_COMMAND || env.GIT_SSH)) continue
+    const own = trusted.filter((t) => p.keys.includes(t.key)).at(-1), value = own ? own.value ?? 'true' : p.neutral // no `=`: a boolean's true
+    for (const k of p.keys) out.push('-c', `${k}=${value}`)
+  }
+  return out
+}
+
 /** Bug 528: HQ reads and merges a repo's real commits, never what a replace ref (refs/replace/*) swaps in for one: an engineer's sandbox could make one
  *  where its own isn't shut (Linux, before the folder exists: roles.ts gitDirDenies), and HQ's merge would then build on the engineer's files. */
 const NO_REPLACE = { GIT_NO_REPLACE_OBJECTS: '1' }
@@ -104,10 +160,10 @@ const NO_REPLACE = { GIT_NO_REPLACE_OBJECTS: '1' }
 export const gitEnv = (env: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv =>
   ({ ...env, GIT_EDITOR: 'true', GIT_SEQUENCE_EDITOR: 'true', GIT_TERMINAL_PROMPT: '0', GIT_ASKPASS: '', ...NO_REPLACE })
 
-/** The whole command line for `args`, given the folder's config listing. */
-export function hardened(args: readonly string[], listing: string): string[] {
-  const { pre, cmd, rest } = split(args)
-  return [...FIXED, ...overrides(parseConfigList(listing), cmd), ...pre, ...(cmd === null ? [] : [cmd, ...(PER_COMMAND[cmd] ?? [])]), ...rest]
+/** The whole command line for `args`, given the folder's config listing and the environment git runs with (pins). */
+export function hardened(args: readonly string[], listing: string, env: NodeJS.ProcessEnv = {}): string[] {
+  const { pre, cmd, rest } = split(args), entries = parseConfigList(listing)
+  return [...FIXED, ...overrides(entries, cmd), ...pins(entries, env), ...pre, ...(cmd === null ? [] : [cmd, ...(PER_COMMAND[cmd] ?? [])]), ...rest]
 }
 /** How the folder's config is read: the caller's own options before the command word (`-C dir`) say which folder. */
 const listArgs = (args: readonly string[]): string[] => [...FIXED, ...split(args).pre, 'config', '--show-scope', '-z', '--list']
@@ -122,14 +178,19 @@ export function gitExec(args: readonly string[], o: GitOpts, done: Done): void {
   execFile('git', listArgs(args), { ...base, maxBuffer: 16 << 20, timeout: o.timeout ?? 30_000 }, (lerr, listing, lstderr) => {
     if (lerr) return done(Object.assign(lerr, { message: `${lerr.message}\n${lstderr}` }), '', String(lstderr))
     let full: string[]
-    try { full = hardened(args, String(listing)) } catch (e) { return done(failed((e as Error).message), '', (e as Error).message) }
+    try { full = hardened(args, String(listing), env) } catch (e) { return done(failed((e as Error).message), '', (e as Error).message) }
     const p = execFile('git', full, { ...base, maxBuffer: o.maxBuffer ?? 1 << 20, timeout: o.timeout ?? 0 }, (err, out, errOut) => done(err, String(out), String(errOut)))
     if (o.input !== undefined) p.stdin?.end(o.input)
   })
 }
+/** Bug 567: what `git --version` prints, for HQ's start-up check (gitversion.ts). Asked without the config read above: that read is itself what
+ *  an old git can't do (`--show-scope`, 2.26), and `--version` reads no folder's config and runs no other program. Throws as execFileSync does
+ *  (ENOENT: no git on PATH). */
+export const gitVersionLine = (env: NodeJS.ProcessEnv = process.env): string =>
+  execFileSync('git', ['--version'], { env: gitEnv(env), encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 10_000 }).trim()
 /** The same, waiting: stdout, or it throws as execFileSync does. */
 export function gitExecSync(args: readonly string[], o: GitOpts = {}): string {
   const env = gitEnv(o.env), base = { cwd: o.cwd, env, encoding: 'utf8' as const, stdio: ['pipe', 'pipe', 'pipe'] as ['pipe', 'pipe', 'pipe'] }
   const listing = execFileSync('git', listArgs(args), { ...base, maxBuffer: 16 << 20, timeout: o.timeout ?? 30_000 })
-  return execFileSync('git', hardened(args, listing), { ...base, maxBuffer: o.maxBuffer ?? 1 << 20, timeout: o.timeout, input: o.input })
+  return execFileSync('git', hardened(args, listing, env), { ...base, maxBuffer: o.maxBuffer ?? 1 << 20, timeout: o.timeout, input: o.input })
 }

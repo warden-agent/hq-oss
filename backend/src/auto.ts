@@ -41,6 +41,7 @@ import { suiteCmd } from './suiteran.ts'
 import { combinedCommit } from './localmerge.ts'
 export { failedLine } // it lives with the runs now (testrun.ts): conflicts.ts words a send-back with it too (Bug 373)
 import { countWords, took, type Counts } from './testcounts.ts'
+import { partCounts, quietRun, type Counted } from './lastmerge.ts'
 import { addFeature, cancelTicket, createTicket, fillSlots, finishedAndStopped, fixConflicts, fixTests, resumeEngineer, testCmdNote } from './tickets.ts'
 import { restartTpm, tpmStarting } from './tpm.ts'
 import { dialogGone } from './presence.ts'
@@ -117,15 +118,16 @@ const refusedCmd = (repo: Repo): Refused | null => { const r = j<Refused | null>
 const tellTpm = (repoId: string, body: string): void => { const tpm = liveTpm(repoId); if (tpm) sendMessage({ repoId, channel: 'dm', from: 'hq', to: tpm.id, reason: 'fyi', body }) }
 const clearGoAhead = (repoId: string): void => { for (const t of repoTickets(repoId).filter((x) => x.go_ahead && x.status === 'queued')) setTicket(t.id, { go_ahead: 0 }) }
 
-/** A ticket HQ can't get through: the rest carry on, and the summary lists it. Its engineer stops so it doesn't hold a slot. */
-export async function park(t: Ticket, why: string): Promise<void> {
+/** A ticket HQ can't get through: the rest carry on, and the summary lists it. Its engineer stops so it doesn't hold a slot. `quiet` (Bug 539): it was held
+ *  back for a run that counted no tests, which one: the user's own merge of it makes that run the one later tickets are measured against (lastmerge.ts). */
+export async function park(t: Ticket, why: string, o: { quiet?: Counted } = {}): Promise<void> {
   if (getTicket(t.id)?.auto_parked_why) return
   setTicket(t.id, { auto_parked_why: why, go_ahead: 0 })
   const live = t.assignee_agent_id ? getAgent(t.assignee_agent_id) : undefined
   if (live && live.status !== 'exited' && !FINISHED_NOT_MERGED.includes(getTicket(t.id)!.status)) await stopAgent(live.id, 'parked').catch(() => {})
   attention('auto_parked', `${t.key}: ${why}`, { ticketId: t.id })
   const repoId = getFeature(t.feature_id)?.repo_id
-  emit({ agentId: null, source: 'system', kind: 'auto.parked', payload: { ticket: t.id, key: t.key, why } })
+  emit({ agentId: null, source: 'system', kind: 'auto.parked', payload: { ticket: t.id, key: t.key, why, ...(o.quiet ? { quiet: o.quiet } : {}) } })
   // nothing can merge without a repair of main's tests. One of the test command (Bug 107) is different: main is fine and HQ can still test, so the rest carries on
   if (t.repairs_main && !t.repairs_cmd && repoId) { stopProject(getRepo(repoId)!, `${t.key} couldn't repair the tests: ${why}`); return }
   if (repoId) tellTpm(repoId, `HQ: auto mode parked ${t.key}: ${why} The tickets that don't depend on it carry on.`)
@@ -238,7 +240,7 @@ const moving = (repo: Repo, all: Ticket[]): Ticket[] => {
 const whyFailed = (r: Failed): string => {
   if (r.hung) return `The tests froze and were stopped after ${getSetting('test_timeout_min', DEFAULTS.test_timeout_min)} minutes.`
   const line = failedLine(`${r.earlier}\n${r.output}`).replace(/`/g, "'")
-  return `${line ? `Failed: \`${line}\`` : 'Failed.'}${exitedAnyway(r)}`
+  return `${line ? `Failed: \`${line}\`` : 'Failed.'}${exitedAnyway(r)}${r.hid ?? ''}` // Bug 559: hid, when it read what HQ hid of the main checkout
 }
 const mergingNow = new Set<string>() // repos with a test and merge under way: tests can take minutes, so ticks don't wait for them
 const ref = (repo: Repo): Promise<string> => git(repo.path, 'rev-parse', '--verify', '--quiet', `${mergeBase(repo).ref}^{commit}`).catch(() => '')
@@ -485,6 +487,10 @@ async function testAndMerge(repo0: Repo, t0: Ticket): Promise<void> {
       return fix()
     }
     const cur = still(); if (!cur) return // turned off, stopped or moved on during the test: not merged
+    // Bug 539: a run that counted no tests, or none HQ can read, while the last merge's counted some: its branch may have changed what the tests run (a
+    // "test" script made `true`), and once merged every later ticket would merge untested. The user decides; the rest carries on
+    const counted: Counted = { test: r.test, counts: r.counts, ...(partCounts(r.parts) ? { parts: partCounts(r.parts) } : {}) }
+    const quiet = quietRun(cur.repo, counted); if (quiet) return park(t, quiet, { quiet: counted })
     if (proof?.tests.length) { // a passing run that skipped or never ran a criterion's test proves nothing about it: back to its engineer, like a failure
       const leftOut = repo.test_cmd?.trim() ? [] : stepsOf(repo.id)?.left_out ?? [] // what the saved steps leave out on purpose: a test there says why it can't be seen
       const tests = proof.tests.map((e) => ({ ...e, state: confirm(e, r.names) })), missing = unproven(tests, r.test, r.names.parts, leftOut)
@@ -549,7 +555,8 @@ async function testAndMerge(repo0: Repo, t0: Ticket): Promise<void> {
     const fresh = await ensureFresh(repo.id).catch(() => repo)
     if (await ref(fresh) !== tip) return // main moved during the test: the next tick tests again
     if (await branchMoved(fresh, t, head)) return // Bug 143: the branch moved during the test (or the read)
-    const tested = { ran: 'pass' as const, test: r.test, counts: r.counts, ms: r.ms, on: base.name, at: now(), output: r.output, look } // the run that let it merge (Bug 126)
+    const tested = { ran: 'pass' as const, test: r.test, counts: r.counts, ms: r.ms, on: base.name, at: now(), output: r.output, look, // the run that let it merge (Bug 126)
+      ...(counted.parts ? { parts: counted.parts } : {}) } // Bug 539: each part's count, for the next ticket's
     let m: Awaited<ReturnType<typeof mergeNow>>
     await holdForAutoMerge(repo.id, t.key) // Bug 495: the preview stops first, so the merged code doesn't start on the user's machine by itself
     if (!still()) { void releaseHold(repo.id, t.key); return } // auto went off or stopped while the app stopped: nothing merges

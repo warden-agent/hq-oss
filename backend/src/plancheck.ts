@@ -8,6 +8,7 @@ import { getSetting, now, one, q, run } from './db.ts'
 import { DEFAULTS } from './config.ts'
 import { emit, patch } from './events.ts'
 import { ask } from './checker.ts'
+import { DATA_RULE, fenced } from './fence.ts'
 import { findingLines, planCheckLine, planCheckOf, type Finding, type PlanCheck } from './checks.ts'
 import { criteriaLines, criteriaOf } from './criteria.ts'
 import { answerReview, getReview, getRevision } from './gate.ts'
@@ -27,8 +28,11 @@ Rules:
 - Each finding is about one criterion (give its id, like A2) or is "extra" (something built that no criterion asks for).
 - Each says in one or two plain sentences what is wrong and what the plan should do instead.
 - Nothing about style, naming, or how you would have built it. If you are not sure something is a problem, it is not a finding.
-- verdict is "send_back" only with at least one finding. Otherwise "ok", with no findings.`
-export const planPrompt = (criteria: string, plan: string): string => `## Acceptance criteria\n${criteria}\n\n## The engineer's plan\n${plan}\n`
+- verdict is "send_back" only with at least one finding. Otherwise "ok", with no findings.
+
+${DATA_RULE}`
+/** Bug 552: the plan is the engineer's words, so it goes in a fenced block no line of it can end (fence.ts). */
+export const planPrompt = (criteria: string, plan: string): string => `## Acceptance criteria\n${criteria}\n\n${fenced('## The engineer\'s plan', plan)}\n`
 /** What the engineer is told when its plan goes back: the findings, what to do, and that this happens once. */
 export const sendBackText = (findings: Finding[]): string => 'HQ\'s plan check sent your plan back. A fresh reader saw only the ticket\'s acceptance criteria and your plan, and found:\n'
   + `${findingLines(findings)}\n`

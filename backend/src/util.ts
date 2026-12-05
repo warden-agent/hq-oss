@@ -5,6 +5,11 @@ export const sha = (s: string): string => createHash('sha256').update(s).digest(
 export const short = (s: string): string => sha(s).slice(0, 12)
 /** POSIX shell single-quote quoting (printf %q equivalent for our purposes). */
 export const shq = (s: string): string => `'${s.replace(/'/g, `'\\''`)}'`
+/** Bug 575: a command Claude Code starts (an MCP server) begins in Claude Code's own folder, which HQ's sandboxes hide (the home), and the /bin/sh inside
+ *  the sandbox then prints "getcwd: cannot access parent directories" on the server's stderr before anything else. This starts it from `dir` (a folder it
+ *  may read) instead: a shell outside any sandbox moves there and becomes the command (`exec`: the same process, which Claude Code stops). */
+export const startIn = (dir: string, c: { command: string; args: string[] }): { command: string; args: string[] } =>
+  ({ command: '/bin/sh', args: ['-c', 'cd -- "$0" && exec "$@"', dir, c.command, ...c.args] })
 /** The path with its links resolved, or as given when it can't be (it doesn't exist yet). */
 export const real = (p: string): string => { try { return fs.realpathSync(p) } catch { return p } }
 export const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms))

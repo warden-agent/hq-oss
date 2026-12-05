@@ -8,6 +8,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { emit } from './events.ts'
 import { scrub } from './secrets.ts'
+import { outputBlock } from './fence.ts'
 import { attention, resolveKind } from './attention.ts'
 import { getFeature, getRepo, getTicket, notClearing, type Repo, type Ticket } from './records.ts'
 import { tryable } from './trydata.ts'
@@ -52,6 +53,8 @@ export const portsText = (ports: number[]): string => `Ports for your test runs:
   + `${PREVIEW_PORTS[0]}–${PREVIEW_PORTS.at(-1)}. $PORT is ${ports[0]} in your shell and $HQ_TRY_PORTS lists them all. Use only these for your test `
   + 'servers ("auto" parts): another port may belong to another app on this machine, and HQ stops a test server it finds on one.'
 
+/** Bug 552: what the app printed is anyone's words (the app's, a package's), so it goes in a fenced block no line of it can end (fence.ts), said to be output. */
+export const appOutput = (out: string): string => outputBlock('The app\'s last output', out)
 function prompt(repo: Repo, why: 'first' | 'fix', saved: Recipe | null, output: string, ports: number[], tk?: Ticket & { worktree_path: string },
   reason: Refusal | null = null): string {
   const lines = [`Project: ${repo.name}. Work out how to start its app and save it with save_launch.`, '', portsText(ports)]
@@ -59,7 +62,7 @@ function prompt(repo: Repo, why: 'first' | 'fix', saved: Recipe | null, output: 
     + `Work out the steps from it; once it's merged, ${repo.default_branch} uses the same steps.`)
   if (why === 'fix') {
     lines.push('', reason ? `HQ won't run its start steps any more: ${reason.why}. They were:` : 'The start steps HQ had stopped working. They were:', JSON.stringify(saved, null, 1))
-    if (output.trim()) lines.push('', 'The app\'s last output:', output.trim())
+    if (output.trim()) lines.push('', appOutput(output.trim()))
     lines.push('', 'Find out why and save fixed steps.')
   }
   const npm = detectCommand(tk?.worktree_path ?? repo.path)
@@ -292,12 +295,12 @@ async function followRun(repoId: string, helper: Agent | undefined, since: numbe
   if (cur.status === 'running') {
     if (helper && since) emit({ agentId: helper.id, source: 'system', kind: 'launch.run_answered', // Bugs 332, 360: what launch_ok may confirm
       payload: { repo: getRepo(repoId)?.name ?? repoId, since, recipe: cur.recipe, url: cur.url } })
-    return tell(repoId, helper, `${first}Real run on ${where}: the page answered at ${cur.url}. Last output:\n${out}\n\n`
+    return tell(repoId, helper, `${first}Real run on ${where}: the page answered at ${cur.url}. ${appOutput(out)}\n\n`
       + 'If this looks right, call launch_ok. If the output shows an error or a missing setting, fix the steps and call save_launch again.')
   }
   if (cur.status === 'starting') await stopPreview(repoId).catch(() => {})
   const what = cur.status === 'starting' ? `no page answered on port ${cur.port} within ${RUN_WAIT_MS / 60_000} minutes` : `it ${cur.detail ?? cur.status}`
-  tell(repoId, helper, `${first}Real run on ${where}: ${what}. Last output:\n${out}\n\nFix the steps and call save_launch again.`)
+  tell(repoId, helper, `${first}Real run on ${where}: ${what}. ${appOutput(out)}\n\nFix the steps and call save_launch again.`)
 }
 /** Bug 332: a Stop ended HQ's first run of the OK'd steps before it answered (the user's Stop, or the one-app dialog's, or a Clear). The user's Stop
  *  wins: nothing showed the steps are wrong, so the helper isn't asked to fix them (it only saved the same ones again, and the OK card came back for

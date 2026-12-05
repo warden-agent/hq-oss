@@ -5,6 +5,7 @@
 import { execFileSync } from 'node:child_process'
 import fs from 'node:fs'
 import path from 'node:path'
+import { runDirectly } from './run-directly.mjs'
 import { createRequire } from 'node:module'
 
 const root = path.resolve(import.meta.dirname, '..'), SHRINKWRAP = path.join(root, 'npm-shrinkwrap.json')
@@ -38,7 +39,7 @@ export function shrinkwrap(lock) {
   return { name: lock.name, version: lock.version, lockfileVersion: lock.lockfileVersion, requires: true, packages }
 }
 
-if (process.argv[1] && fs.realpathSync(process.argv[1]) === import.meta.filename) { // run, not imported (by its real path: a temp folder can be a link)
+if (runDirectly(import.meta)) {
   if (process.argv[2] === '--clean') { fs.rmSync(SHRINKWRAP, { force: true }); process.exit(0) }
   const run = (cmd, args, cwd = root) => execFileSync(cmd, args, { cwd, stdio: ['ignore', 'inherit', 'inherit'] })
   run('npm', ['run', 'build'], path.join(root, 'frontend')) // by its folder, not its workspace name

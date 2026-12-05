@@ -11,6 +11,7 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import { allowPorts, startApp } from './appstart.mjs'
+import { CAPS } from './toolcaps.mjs'
 
 const spec = JSON.parse(process.argv[2])
 const { McpServer } = await import(path.join(spec.sdk, 'dist/esm/server/mcp.js'))
@@ -68,7 +69,7 @@ s.registerTool('click', { description: 'Click a button, link or other element. A
 s.registerTool('type', { description: 'Type text into a field (it replaces what is there). Answers with the page as text afterwards.', inputSchema: { ...target, text: z.string() } },
   act('type', (a) => page.getByRole(a.role, { name: a.name }).first().fill(a.text, { timeout: 4000 })))
 const problem = z.object({ criterion: z.string().describe('the criterion it is about, as written in your instructions (for example "T-03 A2")'),
-  what: z.string().describe('what you saw, and what the criterion says should happen'), steps: z.array(z.string()).describe('the steps that show it, in order') })
+  what: z.string().describe('what you saw, and what the criterion says should happen'), steps: z.array(z.string()).max(CAPS.steps).describe('the steps that show it, in order') })
 if (spec.mode === 'map') {
   const { parseMap, mapProblem, mapText } = await import(spec.rules)
   s.registerTool('write_map', { description: 'Finish: the feature map you wrote, as markdown. HQ checks it; if it says what to fix, fix it and call write_map again.',
@@ -78,5 +79,6 @@ if (spec.mode === 'map') {
     state.report = { map: mapText(p.map) }; save(); return text('Taken. Stop now.')
   })
 } else s.registerTool('done', { description: 'Finish. Say what you tried, and each problem you saw with the steps that show it. Call it once, last.',
-  inputSchema: { tried: z.array(z.string()), problems: z.array(problem) } }, async (a) => { state.report = { tried: a.tried, problems: a.problems }; save(); return text('Recorded. Stop now.') })
+  inputSchema: { tried: z.array(z.string()).max(CAPS.tried), problems: z.array(problem).max(CAPS.problems) } },
+  async (a) => { state.report = { tried: a.tried, problems: a.problems }; save(); return text('Recorded. Stop now.') })
 save(); await s.connect(new StdioServerTransport())

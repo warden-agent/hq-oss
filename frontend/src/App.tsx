@@ -4,11 +4,12 @@ import { agentPill, agentPlanWait, answerAsk, api, clearErrors, connectWs, ended
   type Agent, type State, type WsMsg } from './api'
 import { whoIsThere } from './hello'
 import { AgentTerminal } from './Terminal'
+import { Boundary } from './Boundary'
 import { Graph, type Focus } from './Graph'
 import { AttentionList, CheckLine, CheckResults, FreshBtn, MergeAct, ProtectedAllow, ResumeRoleAct, ReviewPanel } from './Nodes'
 import { allowedKinds, PROTECTED } from '../../backend/src/protectedrules.ts'
 import { BoardCtx, buildBoard, clearConfirm, ctxLimit, ctxShare, forRepo, freshBlocker, freshConfirm, kTok, liveEngineer, localOnly, mergeActs, OPEN_PREVIEW, stopOthers, ticketLabel, ticketTone,
-  freshGap, noteTakers, parkWords, removeConfirm, openAuto, openSummary, boardKeeper, turnOn, useBoard, type Board, type Pop, type PopKind } from './board'
+  freshGap, noteTakers, parkWords, removeConfirm, openAuto, openSummary, boardKeeper, boardOr, turnOn, useBoard, type Board, type Pop, type PopKind } from './board'
 import { ActBtn, DownloadsDialog, Elapsed, ErrorBar, GithubAccountDialog, LiveDot, Md, Menu, NewProjectDialog, Pill, StopDialog } from './ui'
 import { ghAccount } from './ghaccount.ts'
 import { useEscape } from './layers.ts'
@@ -138,7 +139,9 @@ export default function App() {
   useEffect(() => { if (holdEnd === null) return; const t = setTimeout(() => setNow(Date.now()), holdEnd - Date.now() + 50); return () => clearTimeout(t) }, [holdEnd])
   const [steady] = useState(boardKeeper) // Bug 98: boxes that came out the same are last time's, so only a changed box is redrawn
   const opened = useOpenDone() // Bug 164: done features the user opened
-  const board = useMemo(() => state ? steady(buildBoard(state, now, state.repos.find((r) => r.id === repoNow?.id) ?? null, opened)) : null, [state, now, repoNow?.id, steady, opened])
+  // Bug 577: a throw while working out the board leaves it with no boxes and shows on the board (its Boundary), not as a blank page
+  const board = useMemo(() => state ? boardOr(() => steady(buildBoard(state, now, state.repos.find((r) => r.id === repoNow?.id) ?? null, opened))) : null,
+    [state, now, repoNow?.id, steady, opened])
   const showNeed = useRef<(n: Need) => void>(() => {}) // set below, once the board is known
   const needs = useAlerts(all, (n) => showNeed.current(n))
   // A clicked notification opens its box when it's in the repo on screen; another repo's is only named (switching parks agents).
@@ -168,7 +171,7 @@ export default function App() {
   const ctx = useMemo(() => state && { state, repo: repoNow, pop, setPop, focus, selected: sel.node }, [state, repoNow, pop, focus, sel.node])
   // Bug 512: the backend no longer prints its link; HQ's start command shows it, and it is in HQ's home (the page can't know an HQ_HOME)
   const connText = conn === 'token'
-    ? "HQ didn't accept this page's sign-in (its link may have been changed). Open HQ's link again: HQ's start command prints it, and it is in the file ui-link in HQ's folder (~/.hq/ui-link)."
+    ? "This page isn't signed in to HQ, or HQ no longer takes its sign-in. Open HQ's link: HQ's start command prints it, and it is in the file ui-link in HQ's folder (~/.hq/ui-link)."
     : conn === 'down' ? "Can't reach the HQ backend. Retrying…"
     : conn === 'other' ? "Another program is answering on HQ's port, not HQ. This page won't send it your login; it waits for HQ." : conn === 'connecting' && state ? 'Reconnecting to HQ…' : ''
   if (!state || !board || !ctx) return <div className={`p-8 ${conn === 'token' || conn === 'down' || conn === 'other' ? 'text-rose-300' : 'text-zinc-400'}`}>{connText || 'Connecting to HQ…'}</div>
@@ -212,6 +215,8 @@ export default function App() {
     <AutoDialog all={all!} />
     <div className="grid h-screen grid-rows-[auto_minmax(0,1fr)]">
       <div>
+      {/* Bug 577: each part of the page that can fail on its own shows what failed in its place (Boundary.tsx); the rest goes on */}
+      <Boundary area="top" resetKey={repo?.id ?? null}>
       <header className="flex flex-wrap items-center gap-x-3 gap-y-1 border-b border-zinc-800 px-3 py-1.5 text-xs">
         <h1 className="font-semibold tracking-wide text-zinc-400">HQ <span className="text-zinc-600" title={liveTip(state)}>· {live(state)} live
           {live(all!) > live(state) ? ` (+${live(all!) - live(state)} in other repos)` : ''}</span></h1>
@@ -232,16 +237,17 @@ export default function App() {
         <Elsewhere all={all!} repo={repo} needs={elsewhere} onRepo={switchRepo} />
         <Bell state={state} board={board} count={here.length} />
       </header>
-      {repo && <AutoBanner all={all!} repo={repo} />}
+      {repo && <AutoBanner all={all!} repo={repo} />}</Boundary>
       <ErrorBar />
       </div>
       <div className="grid min-h-0" style={{ gridTemplateColumns: panel.open ? `minmax(0,1fr) 6px ${panelPx}px` : 'minmax(0,1fr)' }}>
         <main className="grid min-h-0 min-w-0" style={!pvOpen ? { gridTemplateRows: 'minmax(0,1fr)' } : pvBelow ? { gridTemplateRows: `minmax(0,1fr) 6px ${clampH(prefs.h)}px` } : { gridTemplateColumns: `minmax(0,1fr) 6px ${pvW}px` }}>
-          <div className="min-h-0 min-w-0"><Graph nodes={board.nodes} edges={board.edges} fits={board.fits}
-            holds={board.holds} focus={focusReq} onSelect={selectNode} onPane={() => setPop(null)} /></div>
+          <div className="min-h-0 min-w-0"><Boundary area="board" resetKey={repo?.id ?? null} error={board.failed}><Graph nodes={board.nodes} edges={board.edges} fits={board.fits}
+            holds={board.holds} focus={focusReq} onSelect={selectNode} onPane={() => setPop(null)} /></Boundary></div>
           {pvOpen && <><Splitter dir={pvBelow ? 'row' : 'col'} label="Resize preview" size={pvBelow ? clampH(prefs.h) : pvW} def={pvBelow ? Math.round(window.innerHeight * 0.45) : rightWidth(prefs.device)}
             set={(n) => { const c = pvBelow ? clampH(n) : rightWidthIn(n, room); setPrefs(pvBelow ? { h: c } : { w: c }, false); return c }} save={(n) => setPrefs(pvBelow ? { h: n } : { w: n })} />
-            <PreviewPane all={all!} p={pv} repo={repo} prefs={prefs} setPrefs={setPrefs} ws={ws} feed={feed} onRepo={switchRepo} roomRight={roomRight} onEvents={helperEvents} /></>}
+            <Boundary area="app" resetKey={repo?.id ?? null}><PreviewPane all={all!} p={pv} repo={repo} prefs={prefs} setPrefs={setPrefs} ws={ws} feed={feed} onRepo={switchRepo}
+              roomRight={roomRight} onEvents={helperEvents} /></Boundary></>}
         </main>
         {panel.open && <><Splitter dir="col" label="Resize panel" size={panelPx} def={PANEL_DEFAULT} set={(w) => { const c = panelWidth(w, win.w); setPanelW(c); return c }} save={(w) => { try { localStorage.setItem(PANEL_KEY, String(w)) } catch { /* private window: width just isn't remembered */ } }} />
           <aside className="flex min-h-0 min-w-0 flex-col gap-2 p-2">
@@ -250,10 +256,10 @@ export default function App() {
               <button key={t} className={`btn ${t === 'agent' ? 'min-w-0 max-w-full text-left wrap-anywhere' : 'shrink-0 whitespace-nowrap'} ${panel.tab === t ? 'btn-primary' : ''}`}
                 onClick={() => showPanel(true, t)}>{tabLabel[t]}</button>)}</div>
               <button className="btn shrink-0" title="Close the panel" onClick={() => showPanel(false)}>×</button></div>
-            <div className="min-h-0 grow">{panel.tab === 'agent' ? (selAgent ? <AgentPane a={selAgent} ws={ws} feed={feed} /> : <div className="p-4 text-sm text-zinc-500">Click a box on the graph to see its agent here.</div>)
+            <div className="min-h-0 grow"><Boundary area="panel" resetKey={`${panel.tab} ${sel.node} ${sel.agentId} ${sel.ticketId}`}>{panel.tab === 'agent' ? (selAgent ? <AgentPane a={selAgent} ws={ws} feed={feed} /> : <div className="p-4 text-sm text-zinc-500">Click a box on the graph to see its agent here.</div>)
               : panel.tab === 'ticket' ? <TicketInfo t={selTicket} state={state} />
               : panel.tab === 'messages' ? <Messages state={state} featureId={sel.node?.startsWith('f:') ? sel.node.slice(2) : selTicket?.feature_id ?? null} />
-              : <Events log={events} agent={selAgent} ticketKey={selTicket?.key ?? null} ws={ws} />}</div>
+              : <Events log={events} agent={selAgent} ticketKey={selTicket?.key ?? null} ws={ws} />}</Boundary></div>
           </aside></>}
       </div>
     </div>

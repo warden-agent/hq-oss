@@ -26,7 +26,8 @@ export const AGENT_ENV: Row[] = [
   { names: ['TERM', 'COLORTERM', 'TERM_PROGRAM', 'TERM_PROGRAM_VERSION', 'TMUX', 'TMUX_PANE'], why: 'the terminal tmux gives the agent, which Claude Code draws for' },
   { names: ['EDITOR', 'VISUAL'], why: 'the editor Claude Code opens when the user writes a long prompt in the agent\'s terminal' },
   { names: ['HTTP_PROXY', 'HTTPS_PROXY', 'NO_PROXY', 'ALL_PROXY', 'http_proxy', 'https_proxy', 'no_proxy', 'all_proxy'],
-    why: 'a company proxy: Claude Code reaches its API through it (its sandbox gives commands its own proxy in their place)' },
+    why: 'a company proxy: Claude Code reaches its API through it (its sandbox gives commands its own proxy in their place). HQ adds this machine\'s own '
+      + 'addresses to NO_PROXY and no_proxy (LOCAL_HOSTS)' },
   { names: ['SSL_CERT_FILE', 'SSL_CERT_DIR', 'NODE_EXTRA_CA_CERTS', 'REQUESTS_CA_BUNDLE', 'CURL_CA_BUNDLE'], why: 'a company\'s own certificates, for Claude Code and the package tools' },
   { names: ['XDG_CONFIG_HOME', 'XDG_DATA_HOME', 'XDG_CACHE_HOME', 'XDG_STATE_HOME', 'XDG_RUNTIME_DIR', 'XDG_CONFIG_DIRS', 'XDG_DATA_DIRS'],
     why: 'where tools keep settings and data, mostly on Linux' },
@@ -45,6 +46,22 @@ export const AGENT_ENV: Row[] = [
     why: 'Google Vertex\'s login, only when Claude Code uses Vertex' },
   { names: QUIET, why: 'the user\'s own choice to have Claude Code send less (HQ sets none of them itself, and hands on the ones HQ was started with: quietEnv)' },
 ]
+/** Bug 557: this machine's own addresses, which no proxy may carry. HQ's hooks, the mod, HQ's tools relay and hook scripts, and tmux's attach hooks all
+ *  call HQ at 127.0.0.1; behind a company proxy (HTTP_PROXY with no NO_PROXY for them) Claude Code sent its http hooks and the mod its calls to the
+ *  proxy, which can't reach this machine (real 2.1.322, 2026-12-04: axios, Bun's fetch and curl all honour NO_PROXY, `[::1]` included; with the sandbox
+ *  on, the hooks went to the sandbox's own proxy on 127.0.0.1 through the company's). Both spellings of ::1, as tools read one or the other. */
+export const LOCAL_HOSTS = ['127.0.0.1', 'localhost', '::1', '[::1]']
+/** `value` (a NO_PROXY list) with the LOCAL_HOSTS it lacks added at its end: the user's own entries stay as they are, first. */
+export function withLocalHosts(value: string | undefined): string {
+  const v = value ?? '', have = new Set(v.split(',').map((e) => e.replace(/ /g, '')))
+  return [v, ...LOCAL_HOSTS.filter((h) => !have.has(h))].filter(Boolean).join(',')
+}
+/** NO_PROXY and no_proxy for something HQ starts, from `env`: each its own value, else the other spelling's (tools read one or the other first), plus
+ *  LOCAL_HOSTS. The proxy itself stays as the user set it, for everything else. launch.sh does the same in bash (cleanStart), from the terminal's values. */
+export const localNoProxy = (env: Record<string, string | undefined> = process.env): { NO_PROXY: string; no_proxy: string } =>
+  ({ NO_PROXY: withLocalHosts(env.NO_PROXY || env.no_proxy), no_proxy: withLocalHosts(env.no_proxy || env.NO_PROXY) })
+const NO_PROXY_NAMES = ['NO_PROXY', 'no_proxy']
+
 /** What a shell sets for itself: never "held back", it's not the user's. */
 const SHELL_OWN = ['PWD', 'OLDPWD', 'SHLVL', '_']
 const NAME = /^[A-Za-z_][A-Za-z0-9_]*\*?$/
@@ -75,21 +92,25 @@ export function heldNames(env: Record<string, string | undefined>, own: string[]
 export const SANDBOX_HIDDEN = ['HQ_AGENT_ID', 'HQ_BACKEND', 'HQ_TOKEN_FILE', 'GH_TOKEN', 'GITHUB_TOKEN', ...AGENT_ENV.filter((r) => r.secret).flatMap((r) => r.names)]
 
 /** The lines of launch.sh, after it exports HQ's own settings (`own`: their names), that start `command` (already quoted) with those and the kept names
- *  of the terminal's environment only, plus HQ_ENV_HELD: the names left out, split by commas. Bash 3.2 (a Mac's /bin/bash) and later. A value is read
- *  where it is (`${!n}`), so it goes on whole, line breaks and all, and is never written to the file. */
+ *  of the terminal's environment only, plus HQ_ENV_HELD: the names left out, split by commas, and NO_PROXY and no_proxy with LOCAL_HOSTS (Bug 557).
+ *  Bash 3.2 (a Mac's /bin/bash) and later. A value is read where it is (`${!n}`), so it goes on whole, line breaks and all, and is never written to the file. */
 export function cleanStart(own: string[], command: string, extra: string[] = userNames()): string[] {
   const keep = (names: string[]) => `    ${names.join('|')}) keep+=("$n=\${!n}") ;;`
   return [
     'keep=() held=()',
+    // Bug 557: withLocalHosts, in bash 3.2 (a quoted part of a case pattern is matched as it is, so `[::1]` is no bracket expression)
+    `hq_local() { local v="$1" h; for h in ${LOCAL_HOSTS.map((h) => `'${h}'`).join(' ')}; do case ",\${v// /}," in *",$h,"*) ;; *) v="\${v:+$v,}$h" ;; esac; done; printf '%s' "$v"; }`,
     'for n in $(compgen -e); do',
     '  case "$n" in',
     `    ${SHELL_OWN.join('|')}) ;;`,
+    `    ${NO_PROXY_NAMES.join('|')}) ;;`, // set below, from both spellings
     ...(own.length ? [keep(own)] : []),
     keep([...AGENT_ENV.filter((r) => !r.when).flatMap((r) => r.names), ...extra]),
     ...AGENT_ENV.filter((r) => r.when).map((r) => `    ${r.names.join('|')}) if [ -n "\${${r.when}:-}" ]; then keep+=("$n=\${!n}"); else held+=("$n"); fi ;;`),
     '    *) held+=("$n") ;;',
     '  esac',
     'done',
+    'keep+=("NO_PROXY=$(hq_local "${NO_PROXY:-${no_proxy:-}}")" "no_proxy=$(hq_local "${no_proxy:-${NO_PROXY:-}}")")',
     `exec /usr/bin/env -i "\${keep[@]}" HQ_ENV_HELD="$(IFS=,; echo "\${held[*]}")" ${command}`,
   ]
 }

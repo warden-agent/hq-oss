@@ -20,6 +20,7 @@ import { ensureFresh } from './repos.ts'
 import { excludeHqFolders, listWorktrees, seedPackages } from './worktrees.ts'
 import { killUnder } from './procs.ts'
 import { sendMessage } from './delivery.ts'
+import { outputBlock } from './fence.ts'
 import { runnableRecipe, row, repush, serial } from './preview.ts'
 import { runScenario, type ScenarioResult } from './scenario.ts'
 import { CHANGEABLE, checkSetup, mergeSetup, readSetup, setupAsks, setupKey, writeSetup, type SetupDiff, type SetupFile, type TestSetup } from './testsetupstore.ts'
@@ -105,9 +106,11 @@ export async function checkSetupRun(repoId: string, setup: TestSetup): Promise<{
   if (r === 'stopped') return { problem: 'HQ\'s check was stopped (the project was stopped or auto mode went off)', scenario: null, stopped: true }
   if (!('id' in r)) return { problem: r.why, scenario: null }
   const tail = (f: string) => { try { return readPlain(path.join(r.dir, f)).trim().split('\n').slice(-30).join('\n') } catch { return '' } }
-  if (!r.started) return { problem: `${r.why}${tail('start-output.log') ? `\nIts output:\n${tail('start-output.log')}` : ''}`, scenario: r }
+  // Bug 552: what the app printed goes to the helper in a fenced block no line of it can end (fence.ts), said to be output
+  const shown = (what: string, f: string) => { const t = tail(f); return t ? `\n${outputBlock(what, t)}` : '' }
+  if (!r.started) return { problem: `${r.why}${shown('Its output', 'start-output.log')}`, scenario: r }
   const bad = r.steps.findIndex((s) => !s.ok)
-  if (bad >= 0) return { problem: `step ${bad + 1} (${['open the page', 'reset', 'open the page again'][bad]}) failed: ${r.steps[bad]!.why}\nServer output:\n${tail('server.log')}`, scenario: r }
+  if (bad >= 0) return { problem: `step ${bad + 1} (${['open the page', 'reset', 'open the page again'][bad]}) failed: ${r.steps[bad]!.why}${shown('Server output', 'server.log')}`, scenario: r }
   // The reset put back exactly what the start had: the same state, file for file
   const snaps = readPlain(path.join(r.dir, 'snaps.jsonl')).split('\n').filter(Boolean).map((l) => JSON.parse(l) as { label: string; hash: string })
   const first = snaps[0]?.hash, afterReset = snaps.find((s) => s.label === 'reset')?.hash
@@ -117,7 +120,7 @@ export async function checkSetupRun(repoId: string, setup: TestSetup): Promise<{
   const dev = calls.find((c) => /^\/(@vite\/|@react-refresh|@fs\/|__vite|src\/.+\.(tsx?|jsx|vue|svelte)(\?|$))|\/_next\/webpack-hmr|__webpack_hmr|sockjs-node/.test(c.path))
   if (dev) return { problem: `the page loaded ${dev.path}: that's a dev server, which hands out the app's source. Start a production build instead.`, scenario: r }
   const errs = r.flags.filter((x) => x.kind === 'error' && (x.status ?? 0) >= 500)
-  if (errs.length) return { problem: `opening the page got server errors: ${errs.map((x) => `${x.method} ${x.path} → ${x.status}`).join(', ')}\nServer output:\n${tail('server.log')}`, scenario: r }
+  if (errs.length) return { problem: `opening the page got server errors: ${errs.map((x) => `${x.method} ${x.path} → ${x.status}`).join(', ')}${shown('Server output', 'server.log')}`, scenario: r }
   return { problem: null, scenario: r }
 }
 

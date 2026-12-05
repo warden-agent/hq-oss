@@ -9,6 +9,7 @@
 import { gitExec } from './gitsafe.ts'
 import { now } from './db.ts'
 import { ask } from './checker.ts'
+import { DATA_RULE, fenced } from './fence.ts'
 import { findingLines, type DiffCheck, type Finding, type PlanCheck } from './checks.ts'
 import { criteriaLines, LOCKFILES, type Criterion, type Proof } from './criteria.ts'
 
@@ -52,7 +53,9 @@ Rules:
 - Nothing about style, naming, structure, or how you would have built it. No "consider", no "could be more robust", no asking for more tests.
 - The diff may be cut short, and code it doesn't show may handle what you are worried about: never report what you cannot see.
 - If you are not sure something is a problem, it is not a finding.
-- verdict is "send_back" only with at least one finding. Otherwise "ok", with no findings.`
+- verdict is "send_back" only with at least one finding. Otherwise "ok", with no findings.
+
+${DATA_RULE}`
 const MAX_DIFF = 60_000, MAX_OUTPUT = 2000, MAX_TRIES = 2
 /** Files whose diff tells a reader nothing and can be thousands of lines: lockfiles. They are named in the list of changed files, not shown. */
 const NOT_SHOWN = LOCKFILES
@@ -72,8 +75,10 @@ export async function diffFor(repoPath: string, base: string, branch: string): P
 }
 export function diffPrompt(o: { criteria: Criterion[]; diff: string; test: string; output: string }): string {
   const out = o.output.length > MAX_OUTPUT ? `…\n${o.output.slice(-MAX_OUTPUT)}` : o.output
+  const printedHead = `## What the test run printed (\`${o.test}\`, which passed)`
+  // Bug 552: the diff and the run's output are anyone's words (the engineer's code, a test's), each in a fenced block no line of it can end (fence.ts)
   return `## Acceptance criteria\n${o.criteria.length ? criteriaLines(o.criteria) : '(This ticket has no list of criteria: look for bugs only.)'}\n\n`
-    + `## The changes, as a diff against the main branch\n${o.diff}\n\n## What the test run printed (\`${o.test}\`, which passed)\n${out || '(nothing)'}\n`
+    + `${fenced('## The changes, as a diff against the main branch', o.diff)}\n\n${out ? fenced(printedHead, out) : `${printedHead}\n(nothing)`}\n`
 }
 /** What the engineer is told when its ticket goes back: the findings, as the reader wrote them. */
 export const readReport = (findings: Finding[]): string => `What the reader found:\n${findingLines(findings)}`

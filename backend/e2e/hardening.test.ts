@@ -53,7 +53,8 @@ test('UI API: token and Origin checked; the ?token= link only opens the page', a
   assert.equal((await fetch(`${base}/api/state?token=${token}`)).status, 401)
   // Bug 506: the link sets the cookie and goes on to the same address without the token
   const page = await fetch(`${base}/?token=${token}&repo=r1`, { redirect: 'manual' }); assert.equal(page.status, 302)
-  assert.match(page.headers.get('set-cookie') ?? '', /^hq=[^;]+; Path=\/; SameSite=Strict; HttpOnly$/); assert.equal(page.headers.get('location'), `${base}/?repo=r1`)
+  assert.deepEqual(page.headers.getSetCookie(), [`hq=${token}; Path=/api; SameSite=Strict; HttpOnly`, 'hq=; Path=/; Max-Age=0; SameSite=Strict; HttpOnly']) // Bug 544
+  assert.equal(page.headers.get('location'), `${base}/?repo=r1`)
   assert.equal((await fetch(`${base}/api/state`, { headers: { cookie: `hq=${encodeURIComponent(token)}` } })).status, 200)
 })
 
@@ -69,7 +70,7 @@ test('Bug 506: every answer carries the framing, sniffing, referrer and content 
     ['the link, clicked on another site', { path: `/?token=${token}`, headers: { host: me, 'sec-fetch-site': 'cross-site' } }, 200],
     ['a stale token with the cookie', { path: '/?token=old', headers: { host: me, cookie } }, 302],
     ['a wrong token', { path: '/?token=wrong', headers: { host: me } }, 401],
-    ['the page without the cookie', { path: '/', headers: { host: me } }, 401],
+    ['the page without the cookie', { path: '/', headers: { host: me } }, 200], // Bug 544: the page needs no sign-in
     ['the page on localhost', { path: '/', headers: { host: `localhost:${port}` } }, 302],
     ['another host name', { path: '/', headers: { host: `rebound.test:${port}` } }, 403],
     ['the state', { path: '/api/state', headers: { host: me, authorization: bearer } }, 200],
@@ -93,10 +94,12 @@ test('Bug 506: every answer carries the framing, sniffing, referrer and content 
   // The link's answers aren't kept either, and the page from another site moves on by itself, with no script
   const link = await raw(port, { path: `/?token=${token}`, headers: { host: me } }); assert.equal(link.headers['cache-control'], 'no-store')
   const cross = await raw(port, { path: `/?token=${token}&a=1`, headers: { host: me, 'sec-fetch-site': 'cross-site' } })
-  assert.equal(cross.headers['cache-control'], 'no-store'); assert.match(String(cross.headers['set-cookie']), /^hq=[^;]+; Path=\/; SameSite=Strict; HttpOnly$/)
+  assert.equal(cross.headers['cache-control'], 'no-store'); assert.match(String(cross.headers['set-cookie']), /^hq=[^;]+; Path=\/api; SameSite=Strict; HttpOnly,hq=; Path=\/; Max-Age=0;/)
   assert.match(cross.body, new RegExp(`<meta http-equiv="refresh" content="0; url='${base}/\\?a=1'">`)); assert.ok(!cross.body.includes(token)); assert.ok(!/<script/i.test(cross.body))
-  // a stale token with the cookie goes on without it and sets no cookie; a wrong one without the cookie gets nothing
-  const stale = await raw(port, { path: '/?token=old', headers: { host: me, cookie } }); assert.equal(stale.headers.location, `${base}/`); assert.equal(stale.headers['set-cookie'], undefined)
+  // a stale token with the cookie goes on without it; a wrong one without the cookie gets nothing. Bug 544: a cookie that comes with a page load is one set
+  // on `/` before, so it moves to /api
+  const stale = await raw(port, { path: '/?token=old', headers: { host: me, cookie } }); assert.equal(stale.headers.location, `${base}/`)
+  assert.match(String(stale.headers['set-cookie']), /^hq=[^;]+; Path=\/api; .*,hq=; Path=\/; Max-Age=0;/)
   assert.equal((await raw(port, { path: '/?token=wrong', headers: { host: me } })).headers['set-cookie'], undefined)
 })
 
@@ -109,8 +112,8 @@ const raw = (port: number, opts: { method?: string; path: string; headers: Recor
     r.on('error', no); r.end(opts.body)
   })
 /** Whether the WebSocket opens (true) or is refused (false). */
-const wsOpens = (port: number, headers: Record<string, string>) => new Promise<boolean>((ok) => {
-  const w = new WebSocket(`ws://127.0.0.1:${port}/ws`, { headers }); const t = setTimeout(() => { w.terminate(); ok(false) }, 10_000)
+const wsOpens = (port: number, headers: Record<string, string>, at = '/ws') => new Promise<boolean>((ok) => {
+  const w = new WebSocket(`ws://127.0.0.1:${port}${at}`, { headers }); const t = setTimeout(() => { w.terminate(); ok(false) }, 10_000)
   w.once('open', () => { clearTimeout(t); w.close(); ok(true) }); w.once('error', () => { clearTimeout(t); ok(false) })
 })
 
@@ -132,13 +135,36 @@ test('Bug 490: the cookie alone drives nothing from another port; Host checked; 
   assert.equal(await wsOpens(port, { host: `rebound.test:${port}`, authorization: `Bearer ${token}` }), false)
   // The page on localhost goes to 127.0.0.1 and drops a cookie there (previews open on localhost)
   const lh = await raw(port, { path: `/?token=${token}`, headers: { host: `localhost:${port}` } })
-  assert.equal(lh.status, 302); assert.equal(lh.headers.location, `${base}/?token=${token}`); assert.match(String(lh.headers['set-cookie']), /^hq=; .*Max-Age=0/)
+  assert.equal(lh.status, 302); assert.equal(lh.headers.location, `${base}/?token=${token}`)
+  assert.deepEqual(lh.headers['set-cookie'], ['hq=; Path=/api; Max-Age=0; SameSite=Strict; HttpOnly', 'hq=; Path=/; Max-Age=0; SameSite=Strict; HttpOnly']) // Bug 544: both paths
   // NOT refused: HQ's page (what api.ts sends), its WebSocket, and whoever sends the token (curl -d, a ws client)
   assert.equal((await post({ cookie, origin: page, 'content-type': 'application/json', 'x-hq-page': '1' })).status, 200)
   assert.equal(await wsOpens(port, { cookie, origin: page }), true)
   assert.equal((await post({ authorization: `Bearer ${token}`, 'content-type': 'application/x-www-form-urlencoded' })).status, 200)
   assert.equal(await wsOpens(port, { authorization: `Bearer ${token}` }), true)
   assert.equal((await raw(port, { path: '/api/state', headers: { host: `localhost:${port}`, authorization: `Bearer ${token}` } })).status, 200)
+})
+
+// Bug 544: the cookie was on `/`, so a browser sent it with every page load, to whatever answered on HQ's port: a reload while HQ was down handed it
+// to the program there. It is on /api now (the API and the page's socket), and the page needs no sign-in. The real browser: e2e/pagecookie.test.ts.
+test('Bug 544: the page needs no sign-in and sets no cookie; a cookie from before moves to /api; the page\'s socket on /api/ws takes the cookie', async () => {
+  const port = hq.ports.ui, base = `http://127.0.0.1:${port}`, me = `127.0.0.1:${port}`, token = fs.readFileSync(path.join(hq.hqHome, 'ui-token'), 'utf8').trim()
+  const cookie = `hq=${encodeURIComponent(token)}`
+  for (const [what, headers] of [['no cookie', {}], ['a wrong cookie', { cookie: 'hq=nope' }]] as [string, Record<string, string>][]) {
+    const r = await raw(port, { path: '/', headers: { host: me, ...headers } }); assert.equal(r.status, 200, what); assert.equal(r.headers['set-cookie'], undefined, what)
+  }
+  // a page load that still carries a good cookie has the one from before (on `/`): it moves, on the page itself and not on its files
+  const moved = await raw(port, { path: '/?repo=r1', headers: { host: me, cookie } }); assert.equal(moved.status, 200)
+  assert.deepEqual(moved.headers['set-cookie'], [`hq=${token}; Path=/api; SameSite=Strict; HttpOnly`, 'hq=; Path=/; Max-Age=0; SameSite=Strict; HttpOnly'])
+  assert.equal((await raw(port, { path: '/favicon.svg', headers: { host: me, cookie } })).headers['set-cookie'], undefined)
+  // the page's socket: the cookie from HQ's own page opens it; no cookie, or the cookie with no Origin, doesn't. /ws stays for tools that send the token
+  assert.equal(await wsOpens(port, { cookie, origin: base }, '/api/ws'), true)
+  assert.equal(await wsOpens(port, { origin: base }, '/api/ws'), false)
+  assert.equal(await wsOpens(port, { cookie }, '/api/ws'), false)
+  assert.equal(await wsOpens(port, { cookie, origin: 'http://127.0.0.1:3090' }, '/api/ws'), false)
+  assert.equal(await wsOpens(port, { authorization: `Bearer ${token}` }, '/api/ws'), true)
+  assert.equal(await wsOpens(port, { authorization: `Bearer ${token}` }), true)
+  assert.equal(await wsOpens(port, { authorization: `Bearer ${token}` }, '/api/wss'), false)
 })
 
 test('bad verdicts, bad settings and oversized bodies are refused (1 MB; 8 MB for hooks)', async () => {
@@ -210,7 +236,7 @@ test('Bug 507: a stranger\'s junk is answered and closed on all three servers, w
     ['ui: a target naming another host', ui, headOf('GET', '//evil.test/api/state', at(ui)), { status: '400', closed: true }],
     ['ui: absolute-form', ui, headOf('GET', 'http://evil.test/api/state', at(ui)), { status: '400', closed: true }],
     ['ui: the hello behind a bad target', ui, headOf('GET', '//[/api/hello?n=' + 'ab'.repeat(16), at(ui)), { status: '400', closed: true }],
-    ['ui: a broken escape in the cookie, the page', ui, headOf('GET', '/', { ...at(ui), cookie: 'hq=%E0%A4%A' }), { status: '401' }],
+    ['ui: a broken escape in the cookie, the page', ui, headOf('GET', '/', { ...at(ui), cookie: 'hq=%E0%A4%A' }), { status: '200' }], // Bug 544: no sign-in
     ['ui: a broken escape in the cookie, the API', ui, headOf('GET', '/api/state', { ...at(ui), cookie: 'hq=%E0%A4%A' }), { status: '401' }],
     ['ui: a broken escape in the cookie, the WebSocket', ui, headOf('GET', '/ws', { ...at(ui), ...ws, origin: `http://127.0.0.1:${ui}`, cookie: 'hq=%E0%A4%A' }), { status: 'none', closed: true }],
     ['ui: a WebSocket on a bad target', ui, headOf('GET', '//[', { ...at(ui), ...ws, origin: `http://127.0.0.1:${ui}` }), { status: 'none', closed: true }],
@@ -266,6 +292,35 @@ test('Bug 507: a stranger\'s junk is answered and closed on all three servers, w
   assert.equal((await hq.state()).attention.filter((a: any) => a.kind === 'backend_error').length, 0)
   assert.doesNotMatch(hq.log().slice(logBefore), /unhandledRejection|uncaughtException/)
 })
+
+test('Bug 551: one program holds at most 256 connections to the page server, its page sockets among them; past that it is refused in plain words; then all is as before',
+  async () => {
+    const ui = hq.ports.ui, headers = { authorization: `Bearer ${fs.readFileSync(path.join(hq.hqHome, 'ui-token'), 'utf8').trim()}` }
+    const open = (): Promise<WebSocket | string> => new Promise((ok) => {
+      const w = new WebSocket(`ws://127.0.0.1:${ui}/ws`, { headers }); w.once('open', () => ok(w)); w.on('error', () => {})
+      w.once('unexpected-response', (_q, res) => { let b = ''; res.on('data', (c) => { b += c }); res.on('end', () => ok(`${res.statusCode} ${b}`)) })
+    })
+    const held: WebSocket[] = [], refused: string[] = [], words = 'HQ refuses more than 256 connections at once from one program to its page.\n'
+    try {
+      // Until one is refused (this test's earlier calls may still hold a few kept-alive connections of their own)
+      while (!refused.length && held.length < 300) { for (const w of await Promise.all(Array.from({ length: 16 }, open))) { if (typeof w === 'string') refused.push(w); else held.push(w) } }
+      assert.ok(held.length > 230 && held.length <= 256, `${held.length} taken`); assert.deepEqual([...new Set(refused)], [`503 ${words}`])
+      const r = await raw(ui, { path: '/api/state', headers }); assert.equal(r.status, 503); assert.equal(r.body, words)
+      // The agents' servers are not the page's: an agent's tools still answer
+      assert.equal((await hq.mcp(tpm.id, 'list_tickets', {})).isError ?? false, false)
+    } finally { for (const w of held) w.terminate() }
+    // Must not catch: once they are gone, the page's socket opens, a terminal opens on it and shows the agent's screen
+    const w = await waitFor('the page socket again', async () => { const x = await open(); if (typeof x === 'string') return null; return x }, 10_000)
+    try {
+      const screen = new Promise<string>((ok) => {
+        let got = ''; w.on('message', (m) => { const o = JSON.parse(String(m)); if (o.type === 'term' && o.agentId === tpm.id) { got += o.data; if (got.trim()) ok(got) } })
+      })
+      w.send(JSON.stringify({ type: 'term.open', agentId: tpm.id, cols: 120, rows: 30 }))
+      assert.match(await Promise.race([screen, new Promise<string>((ok) => setTimeout(() => ok(''), 15_000))]), /\S/, 'the terminal shows something')
+      w.send(JSON.stringify({ type: 'term.close', agentId: tpm.id }))
+    } finally { w.terminate() }
+    assert.equal((await hq.api('state')).status, 200)
+  })
 
 test('Bug 522: the hooks and tools servers take only their own host\'s name and no web page\'s request, /hello too; refused quietly, the body unread', async () => {
   const { hooks, mcp, ui } = hq.ports, tok = hq.agentToken(eng.id), MB = 1024 * 1024
@@ -369,7 +424,7 @@ test("Bug 513: a ui-token holding no token (empty, spaces, a few characters) is 
     for (const [what, headers] of [['nothing', {}], ['"Bearer"', { authorization: 'Bearer' }], ['"Bearer "', { authorization: 'Bearer ' }], ['an empty cookie', { cookie: 'hq=' }],
       ['what the file held', { authorization: `Bearer ${was}` }], ['what it held, as the cookie', { cookie: `hq=${was}` }]] as [string, Record<string, string>][]) {
       assert.equal(await status('/api/state', headers), 401, `${JSON.stringify(held)}: ${what}`)
-      assert.equal(await status('/', headers), 401, `${JSON.stringify(held)}: ${what}, the page`)
+      assert.equal(await status('/', headers), 200, `${JSON.stringify(held)}: ${what}, the page (Bug 544: it needs no sign-in)`)
       assert.equal(await wsOpens(port, { origin: base, ...headers }), false, `${JSON.stringify(held)}: ${what}, the WebSocket`)
     }
     const empty = await raw(port, { path: '/?token=', headers: { host: me } }); assert.equal(empty.status, 401); assert.equal(empty.headers['set-cookie'], undefined)

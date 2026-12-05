@@ -20,7 +20,7 @@ export type StepLine = { text: string; tone: 'ok' | 'bad' | 'plain' }
 export type CheckStep = { kind: StepKind; state: 'pass' | 'fail' | 'skipped'; words: string; lines?: StepLine[]; output?: string; trouble?: boolean }
 /** What Send to engineer sends: its conflicts (Fix conflicts), or a report of what failed, as auto mode sends one (tickets.ts fixTests; testrun.ts Failed). */
 export type SendBack = { kind: 'conflicts' } | { kind: 'fix'; test: string; output: string; earlier: string; hung?: boolean; unproven?: boolean; missing?: number
-  outside?: number; look?: boolean; review?: boolean; tester?: boolean; basePassed?: boolean; exit0?: Counts } // exit0: Bug 426 (testrun.ts Failed)
+  outside?: number; look?: boolean; review?: boolean; tester?: boolean; basePassed?: boolean; exit0?: Counts; hid?: string } // exit0: Bug 426, hid: Bug 559 (testrun.ts Failed)
 /** Bug 373: what the ticket's engineer did with a check the user sent it, kept on that check once the engineer finishes the ticket again (mergewatch.ts
  *  finishTicket): when, the commit it handed over, the files it changed since the commit HQ tested (`more`: how many more the list leaves out) and what it wrote
  *  in its handoff log meanwhile ('' when nothing). What it found used to stay in its terminal. */

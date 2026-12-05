@@ -100,10 +100,13 @@ test('Bug 487 (local repo): open_pr refuses protected files and says how to take
   const t3 = await p.ticket('CI'); assert.equal((await allow(t3, '.github/workflows/**')).status, 200)
   await hq.api(`tickets/${t3.id}/launch`, {}); const e3 = await engineer(t3)
   const s = JSON.parse(fs.readFileSync(path.join(hq.hqHome, 'agents', e3.id, 'settings.json'), 'utf8'))
-  assert.ok(!s.permissions.deny.includes('Edit(.github/workflows/**)') && s.permissions.deny.includes('Edit(**/CLAUDE.md)'), s.permissions.deny.join(' '))
+  assert.ok(!s.permissions.deny.includes('Edit(.github/workflows/**)') && s.permissions.deny.includes('Edit(CLAUDE.md)'), s.permissions.deny.join(' '))
   const deny: string[] = s.sandbox.filesystem.denyWrite, wt3 = path.join(fs.realpathSync(dir), '.claude', 'worktrees', t3.key)
   assert.ok(deny.includes(path.join(wt3, 'CLAUDE.md')) && deny.includes(path.join(wt3, '.claude')), deny.join(' '))
-  assert.ok(!deny.some((d) => d.includes('workflows')), deny.join(' '))
+  assert.ok(!deny.some((d) => d.includes('.github/workflows')), deny.join(' ')) // (a project folder named workflows/ gets its CLAUDE.md rule: Bug 564)
+  // Bug 564: CLAUDE.md files by the project's own folders, so a package's own in node_modules installs; never one rule for every depth
+  assert.ok(!deny.includes(path.join(wt3, '**/CLAUDE.md')) && deny.includes(path.join(wt3, '[s]rc/**/CLAUDE.md')), deny.join(' '))
+  assert.ok(!s.permissions.deny.includes('Edit(**/CLAUDE.md)'), s.permissions.deny.join(' '))
   // Bugs 527, 528: and main, the user's checkout and what redirects git, in the repo's shared .git; never the ticket's own branch
   const dotGit = path.join(fs.realpathSync(dir), '.git')
   for (const p of ['refs/heads/main', 'HEAD', 'index', 'refs/tags', 'info']) assert.ok(deny.includes(path.join(dotGit, p)), p) // all there (Linux shuts only those)
@@ -163,4 +166,17 @@ test('Bug 487 (auto mode): a finished ticket whose protected files aren\'t allow
   await waitFor('T-01 merged', async () => (await tk(t1))?.status === 'merged', 30_000)
   assert.equal(sh(dir, 'show', 'main:CLAUDE.md'), '# Notes\nAuto.')
   assert.equal((await hq.api(`repos/${p.repo.id}/auto`, { on: false })).status, 200)
+})
+
+// Bug 563: Claude Code's sandbox won't let an engineer make `.github` (it shuts every folder above .github/workflows), so HQ makes it, empty, in the
+// worktree before the engineer starts. What the sandbox then lets through is checked on the real binary (with a throwaway probe)
+test('Bug 563: in a project with no .github, the engineer\'s worktree has an empty one from the start, and an issue template passes open_pr', async () => {
+  const dir = hq.repo('b563g'), p = await feature(dir, 'b563g')
+  const t1 = await p.ticket('Templates')
+  await hq.api(`tickets/${t1.id}/launch`, {}); const e1 = await engineer(t1)
+  assert.ok(fs.lstatSync(path.join(p.wt(t1), '.github')).isDirectory()); assert.deepEqual(fs.readdirSync(path.join(p.wt(t1), '.github')), [])
+  assert.equal(sh(p.wt(t1), 'status', '--porcelain'), '', 'git sees nothing'); assert.equal(fs.existsSync(path.join(dir, '.github')), false, 'the main checkout untouched')
+  commit(p.wt(t1), { '.github/ISSUE_TEMPLATE/bug.md': 'bug\n', '.github/dependabot.yml': 'version: 2\n' })
+  const r = await openPr(e1); assert.equal(r.isError, false, r.text); assert.equal((await tk(t1)).status, 'pr_ready')
+  await hq.api(`agents/${e1.id}/stop`, {})
 })

@@ -26,3 +26,10 @@ test('Bug 48: the state names the build HQ serves; the page is checked every loa
     assert.equal(missing.headers.get('cache-control'), 'no-cache')
   } finally { await hq.stop() }
 })
+
+test("Bug 577: HQ's own page has its error boundaries' words and not the switch that makes a part fail for a test", (t) => {
+  if (!fs.existsSync(INDEX)) return t.skip('frontend not built')
+  const assets = path.join(path.dirname(INDEX), 'assets'), js = fs.readdirSync(assets).filter((f) => f.endsWith('.js')).map((f) => fs.readFileSync(path.join(assets, f), 'utf8')).join('\n')
+  assert.ok(js.includes('hit an error and can')) // the check reads the real page
+  assert.equal(js.includes('hq.test.fail'), false)
+})

@@ -174,17 +174,19 @@ async function runCheck(t0: Ticket, repo: Repo, c: HqCheck, own: { stop: AbortCo
       at('tests'); const b = await testBase(repo.path, c.base_sha, key, repo.test_cmd, signal, show('main'), { steps: stepsOf(repo.id) })
       if (b.kind === 'stopped' || signal.aborted) return stopped()
       const words = r.hung ? `They froze and were stopped after ${getSetting('test_timeout_min', DEFAULTS.test_timeout_min)} minutes`
-        : `They failed: ${failedLine(`${r.earlier}\n${r.output}`)}${exitedAnyway(r)}` // Bug 426: exitedAnyway, when the command exited 0 all the same
+        : `They failed: ${failedLine(`${r.earlier}\n${r.output}`)}${exitedAnyway(r)}${r.hid ?? ''}` // Bug 426: exitedAnyway, when the command exited 0 all the same; Bug 559: hid
       if (b.kind === 'fail') {
         step({ kind: 'tests', state: 'fail', words: `${words} · ${c.base} fails them too, without ${t.key}.`, output: failReport(r, 4000) })
-        return end('error', `${c.base}'s own tests fail, so HQ can't tell whether ${t.key} is fine. Fix ${c.base} first.`)
+        // Bug 559: both failed reading what HQ hid of the main checkout: nothing of main's to fix; the step says what to do
+        return end('error', r.hid && b.hid ? `HQ's test run couldn't read files of the project's main checkout that it hid, with ${t.key} and without it: Tests says why.`
+          : `${c.base}'s own tests fail, so HQ can't tell whether ${t.key} is fine. Fix ${c.base} first.`)
       }
       // Bug 428: main alone passed (or has no tests): the failure is the ticket's. Its run went wrong (`error`): HQ doesn't know, and says so, as its engineer hears
       const basePassed = b.kind === 'pass' || b.kind === 'no_tests', whose = basePassed ? `${c.base} passes them without ${t.key}, so the failure is ${t.key}'s.`
         : `HQ couldn't test ${c.base} without ${t.key}${b.kind === 'error' ? ` (${b.why})` : ''}, so it can't tell whether the failure is ${t.key}'s.`
       step({ kind: 'tests', state: 'fail', words: `${words} · ${whose}`, output: failReport(r, 4000) })
       return end('fail', undefined, fix({ test: r.test, output: r.output, earlier: r.earlier, ...(r.hung ? { hung: true } : {}),
-        ...(basePassed ? { basePassed: true } : {}), ...(r.exit0 ? { exit0: r.exit0 } : {}) })) // Bug 405: as the step says
+        ...(basePassed ? { basePassed: true } : {}), ...(r.exit0 ? { exit0: r.exit0 } : {}), ...(r.hid ? { hid: r.hid } : {}) })) // Bug 405: as the step says
     } else if (r.kind === 'pass') {
       ranTests = r
       step({ kind: 'tests', state: 'pass', words: `\`${r.test}\` passed${r.counts ? `: ${countWords(r.counts)}` : ''} · ${took(r.ms)}` })
@@ -312,7 +314,7 @@ export async function sendCheck(ticketId: string): Promise<{ engineer: string | 
     ...(s.hung ? { hung: true } : {}), ...(s.unproven ? { unproven: true } : {}), ...(s.missing ? { missing: s.missing } : {}), ...(s.outside ? { outside: s.outside } : {}),
     ...(s.look ? { look: true } : {}),
     ...(s.review ? { review: true } : {}),
-    ...(s.tester ? { tester: true } : {}), ...(s.basePassed ? { basePassed: true } : {}), ...(s.exit0 ? { exit0: s.exit0 } : {}) } satisfies Failed)
+    ...(s.tester ? { tester: true } : {}), ...(s.basePassed ? { basePassed: true } : {}), ...(s.exit0 ? { exit0: s.exit0 } : {}), ...(s.hid ? { hid: s.hid } : {}) } satisfies Failed)
   const now0 = getTicket(ticketId), c2 = now0 && checkOf(now0)
   if (c2?.id === c.id) save(ticketId, { ...c2, sent_at: now() })
   emit({ agentId: r.engineer ?? null, source: 'ui', kind: 'check.sent', payload: { ticket: ticketId, key: t.key, check: c.id, kind: s.kind } })

@@ -13,3 +13,5 @@ export function readPlain(file: string, o: { under?: string; encoding: null }): 
 export function writePlain(file: string, data: string | Uint8Array, o?: { append?: boolean }): void
 export function copyPlain(from: string, to: string, o?: { under?: string }): { copied: number; skipped: string[] }
 export function openSqlitePlain(file: string): DatabaseSync
+export function withSidecars(rel: string): string[]
+export function stateHash(paths: string[], root: string): string

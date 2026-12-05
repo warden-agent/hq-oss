@@ -2,6 +2,7 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { BUDGET, cantTry, costOf, HERE, keepPlan, keepReport, knownCriterion, numbered, onPage, PLAN_SCHEMA, PLAN_SYSTEM, planPrompt, scenariosFor, stepOf, stepsOf, stepWords,
   TESTER_SYSTEM, testerPrompt, uiStep, uiTestLines, whatsNew, type Scenario, type UiFinding, type UiTest } from './uitesterrules.ts'
+import { DATA_RULE } from './fence.ts'
 
 const O = 'http://localhost:4321'
 test('steps come from the code the browser ran, in a form a script can replay: role and name, label, text, the value typed, the path opened', () => {
@@ -283,7 +284,8 @@ test('Bug 453: both calls are told where the tester works, in the same few words
   assert.match(flat(HERE), /Its own pages and server must work/)
   // short, and the same for every run (a system prompt with nothing of the run in it is cached): the whole of what Bug 453 added to the tester is about 170 words
   const words = (t: string) => t.trim().split(/\s+/).length
-  assert.ok(words(HERE) <= 80, `${words(HERE)} words`); assert.ok(words(PLAN_SYSTEM) <= 285, `${words(PLAN_SYSTEM)} words`); assert.ok(words(TESTER_SYSTEM) <= 715, `${words(TESTER_SYSTEM)} words`)
+  assert.ok(words(HERE) <= 80, `${words(HERE)} words`); // Bug 552: plus the fenced blocks' rule, the same words in every prompt that has them
+  const rule = words(DATA_RULE); assert.ok(words(PLAN_SYSTEM) <= 285 + rule, `${words(PLAN_SYSTEM)} words`); assert.ok(words(TESTER_SYSTEM) <= 715 + rule, `${words(TESTER_SYSTEM)} words`)
   assert.match(PLAN_SYSTEM, /^You plan how to test/) // the e2e's stand-in Claude Code knows the planning call by these words
 })
 

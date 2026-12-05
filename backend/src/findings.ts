@@ -18,6 +18,7 @@ import { afterCheck, decide, dueForReplay, fromTester, ticketGone, findingLines,
 import { checkRun } from './backendcheck.ts'
 import { judgeRetry, replay, retryGoal, retryOf } from './replay.ts'
 import { autoWork } from './testrun.ts'
+import { CAPS } from './toolcaps.mjs'
 
 const scope = (repoId: string): string => `findings:${repoId}`
 const put = (k: Kept): void => {
@@ -122,7 +123,7 @@ export function findingTools(s: McpServer, repoId: string, log: (tool: string, a
     description: 'Create the fix ticket for a finding the user sent (list_findings). Like create_ticket, plus `finding` (P-3). HQ adds the finding\'s steps and evidence under your spec. '
       + 'Only sent findings, at most two tickets per finding.',
     inputSchema: { finding: z.string(), feature: z.string().optional(), title: z.string(), size: z.enum(['S', 'M', 'L']), spec: z.string(),
-      criteria: z.array(z.object({ id: z.string().optional(), kind: z.string(), text: z.string() })).default([]) },
+      criteria: z.array(z.object({ id: z.string().optional(), kind: z.string(), text: z.string() })).max(CAPS.criteria).default([]) }, // Bug 550
   }, async (a) => { log('create_fix_ticket', a); try { return out(createFixTicket(repoId, a)) } catch (e) { return bad((e as Error).message) } })
 }
 

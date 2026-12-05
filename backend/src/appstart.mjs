@@ -99,7 +99,7 @@ export async function startApp(spec, o = {}) {
 
 /** Every process under `pid`, deepest last. */
 function under(pid) {
-  const r = spawnSync('ps', ['-axo', 'pid=,ppid='], { encoding: 'utf8' }); if (r.error || !r.stdout) return []
+  const r = spawnSync('ps', ['-axo', 'pid=,ppid='], { maxBuffer: 1 << 26, encoding: 'utf8' }); if (r.error || !r.stdout) return []
   const kids = new Map()
   for (const [c, p] of r.stdout.trim().split('\n').map((l) => l.trim().split(/\s+/).map(Number))) kids.set(p, [...(kids.get(p) ?? []), c])
   const out = [], todo = [pid]

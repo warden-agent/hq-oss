@@ -28,7 +28,7 @@ let n = 0
 function orphan(cwd: string): Promise<number> {
   const arg = `61.${process.pid % 1000}${++n}`
   return new Promise((resolve) => spawn('sh', ['-c', `sleep ${arg} &`], { cwd, detached: true, stdio: 'ignore' }).once('exit', () => setTimeout(() => {
-    const pid = Number(execFileSync('ps', ['-axo', 'pid=,args=']).toString().split('\n').map((l) => l.trim()).find((l) => l.endsWith(` sleep ${arg}`))?.split(/\s+/)[0] ?? 0)
+    const pid = Number(execFileSync('ps', ['-axo', 'pid=,args='], { maxBuffer: 1 << 26 }).toString().split('\n').map((l) => l.trim()).find((l) => l.endsWith(` sleep ${arg}`))?.split(/\s+/)[0] ?? 0)
     pids.push(pid); resolve(pid)
   }, 200)))
 }

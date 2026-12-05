@@ -51,7 +51,8 @@ async function finished(p: { id: string; dir: string }): Promise<any> {
 }
 /** The test checkout whose look (fake-look.mjs) is running now: by then HQ has settled the copy's ports. */
 const looking = (dir: string) => waitFor('HQ\'s look to be under way', () => {
-  const at = path.join(dir, '.claude', 'worktrees'), lines = execFileSync('ps', ['-axww', '-o', 'args='], { encoding: 'utf8' }).split('\n').filter((l) => l.includes('fake-look.mjs'))
+  const at = path.join(dir, '.claude', 'worktrees'), lines = execFileSync('ps', ['-axww', '-o', 'args='], { maxBuffer: 1 << 26, encoding: 'utf8' }).split('\n')
+    .filter((l) => l.includes('fake-look.mjs'))
   const wts = fs.existsSync(at) ? fs.readdirSync(at).filter((d) => d.startsWith('hq-test-')).map((d) => path.join(at, d)) : []
   return wts.find((w) => lines.some((l) => l.includes(w))) ?? null
 }, 60_000)

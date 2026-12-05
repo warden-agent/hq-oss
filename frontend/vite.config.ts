@@ -3,6 +3,6 @@ import react from '@vitejs/plugin-react'
 import tailwindcss from '@tailwindcss/vite'
 export default defineConfig({
   plugins: [react(), tailwindcss()],
-  server: { host: '127.0.0.1', port: 5173, proxy: { '/api': 'http://127.0.0.1:4780', '/ws': { target: 'ws://127.0.0.1:4780', ws: true } } },
+  server: { host: '127.0.0.1', port: 5173, proxy: { '/api': { target: 'http://127.0.0.1:4780', ws: true } } }, // the page's socket is /api/ws (Bug 544)
   build: { outDir: 'dist' },
 })

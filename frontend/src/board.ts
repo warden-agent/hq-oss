@@ -47,7 +47,9 @@ export type TicketView = { t: any; eng: Agent | null; review: any | null; hqPlan
 /** `fits`: which boxes the view tries to show, widest first (Bug 119); Graph.tsx shows the first one that is readable in the pane (fit.ts). */
 export type Board = { nodes: Node[]; edges: Edge[]; fits: string[][]; has: (node: string) => boolean; attNode: (a: any) => string | null; agentNode: (agentId: string) => string | null
   /** Boxes whose agent is held up until the user answers: a plan to review, a question (Bug 365: the edge pills say so). */
-  holds: string[] }
+  holds: string[]
+  /** Bug 577: working out the board threw (boardOr): it has no boxes, and the board's error boundary shows this error. */
+  failed?: unknown }
 export type PopKind = 'review' | 'attention' | 'talk' | 'question' | 'criteria' | 'check'
 export type Pop = { node: string; kind: PopKind } | null
 /** What the boxes need from App: the state, the picked repo (its TPM box), the open popover (one at a time) and the actions. */
@@ -521,6 +523,11 @@ function keep<T extends { id: string }>(prev: T[], next: T[]): T[] {
 export function boardKeeper(): (next: Board) => Board {
   let prev: Board | null = null
   return (next) => prev = prev ? { ...next, nodes: keep(prev.nodes, next.nodes), edges: keep(prev.edges, next.edges) } : next
+}
+/** Bug 577: the board `build` works out, or, when that throws (a value nobody expected), one with no boxes that carries the error, so the board's
+ *  error boundary shows what failed and the rest of the page goes on. */
+export function boardOr(build: () => Board): Board {
+  try { return build() } catch (failed) { return { nodes: [], edges: [], fits: [], has: () => false, attNode: () => null, agentNode: () => null, holds: [], failed } }
 }
 /** `opened`: the done features the user opened (Bug 164, donefold.ts): their tickets stay on the board. */
 export function buildBoard(s: State, now = Date.now(), repo: any = s.repos[0] ?? null, opened: ReadonlySet<string> = new Set()): Board {

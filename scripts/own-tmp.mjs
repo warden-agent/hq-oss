@@ -2,8 +2,10 @@
 // hq-* folders in the shared ones, from runs stopped before their own clean-up could run (the test runner kills a test file
 // outright). A run killed along with this script is cleaned up by the next one, found by the pid in the folders' names.
 // TMPDIR is the run's own; HQ_SHORT_TMPDIR is one under /tmp, for unix sockets, whose paths must stay short (a tmux server the run
-// left there is stopped by its socket first); HQ_OUTER_TMPDIR is the shared one, for what must outlive the run; HQ_AGENT_TMP keeps
+// left there is stopped by its socket first); HQ_OUTER_TMPDIR is the shared one, for what must outlive the run; HQ_AGENT_TMP_DIR keeps
 // the agents tests launch in the run's folder too (they'd otherwise get /tmp/hq<id>-<agent> folders, as live HQ's do).
+// Bug 572: a folder, not one prefix for the whole run: each test file (an HQ_HOME of its own) gets its own prefix in it, by the rule
+// live HQs use (config.ts AGENT_TMP), so one file's sweep of ended agents' folders never takes another file's running agents'.
 // Bug 199: TMUX_TMPDIR is the run's own too (and TMUX is dropped), so a tmux call in a test that names no socket of its own reaches
 // a server of this run, never the user's: unit tests sent kill-session and has-session to the live HQ's server, and tmux takes a
 // name that is only the start of a session's name ("hq-" for "hq-backend") as that session.
@@ -69,8 +71,9 @@ const shortTmp = () => { try { return fs.mkdtempSync(path.join(short, `hqt-${pro
 } }
 const tmp = fs.mkdtempSync(path.join(outer, `hqt-${process.pid}-`)), sockets = shortTmp()
 const [cmd, ...args] = testFiles(process.argv.slice(2))
-const env = { ...process.env, TMPDIR: tmp, HQ_SHORT_TMPDIR: sockets, HQ_OUTER_TMPDIR: outer, HQ_AGENT_TMP: path.join(tmp, 'a-'), TMUX_TMPDIR: sockets }
+const env = { ...process.env, TMPDIR: tmp, HQ_SHORT_TMPDIR: sockets, HQ_OUTER_TMPDIR: outer, HQ_AGENT_TMP_DIR: tmp, TMUX_TMPDIR: sockets }
 delete env.TMUX; delete env.TMUX_PANE // inside tmux, TMUX would win over TMUX_TMPDIR
+delete env.HQ_AGENT_TMP // one prefix from outside would win over the folder, and the run's files would share it again (Bug 572)
 const child = spawn(cmd, args, { stdio: 'inherit', env })
 for (const sig of ['SIGINT', 'SIGTERM', 'SIGHUP']) process.on(sig, () => child.kill(sig))
 child.on('exit', (code, sig) => {

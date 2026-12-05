@@ -1,31 +1,33 @@
 // The UI tester's scenario tools (uitester.ts): a small MCP server Claude Code starts beside the browser tools. start_scenario has HQ reset the app and says its
 // address; finish_scenario hands HQ what the tester saw. Both go to the tester's host (uitesthost.mjs) on localhost, each call with the run's control token
-// (Bug 516), read once at start from the file HQ names (`header`, its one line as curl -H @file reads it): the token is never on this server's command line
+// (Bug 516), read once at start from the file HQ names (`header`, its one `name: value` line): the token is never on this server's command line
 // or in its environment, which the app in HQ's test sandbox can read. Only this session's scenarios (`ids`) are taken; nothing here writes a file.
+// Bug 551: the token goes only to a host that proved it is this run's (hostcall.mjs); an app that took the host's port gets nothing, and the tester is told
+// to stop.
 // Bug 453: before the app is reset, start_scenario has the tester's browser closed (uitestbrowser.mjs, asked on its socket), so the scenario starts in a new
 // one that remembers nothing. A browser that can't be closed is a reset that failed: the tester stops, and HQ's summary says why (the host's /cant).
 // Plain Node, no imports from HQ. spec: { sdk, zod, ctrl, header, ids?, ask?, askMs? }   (sdk, zod: where HQ's own @modelcontextprotocol/sdk and zod are; ctrl:
 // the host's port; header: the control token's file; ids: the session's scenarios; ask: the browser relay's socket, when there is one; askMs: how long it
 // has to answer)
-import fs from 'node:fs'
 import net from 'node:net'
 import path from 'node:path'
+import { CAPS } from './toolcaps.mjs'
+import { callHost, readControl } from './hostcall.mjs'
 
 const spec = JSON.parse(process.argv[2])
 const { McpServer } = await import(path.join(spec.sdk, 'dist/esm/server/mcp.js'))
 const { StdioServerTransport } = await import(path.join(spec.sdk, 'dist/esm/server/stdio.js'))
 const { z } = await import(path.join(spec.zod, 'index.js'))
 
-/** The control token's header, as `name: value` on the file's one line; none when the file can't be read, and then the host refuses every call. */
-const control = (() => { try { const m = /^([A-Za-z0-9-]+):\s*(\S+)\s*$/.exec(fs.readFileSync(spec.header, 'utf8').trim()); return m ? { [m[1]]: m[2] } : {} } catch { return {} } })()
+/** The control token's header, from the file's one `name: value` line; none when the file can't be read, and then no call is made. */
+const control = readControl(spec.header)
 const ids = Array.isArray(spec.ids) ? spec.ids : null
 /** Why `id` isn't one of this session's scenarios, or null when it is. */
 const notOurs = (id) => !ids || ids.includes(id) ? null : `${String(id).slice(0, 80)} isn't one of your scenarios in this session (${ids.join(', ')}).`
 const host = async (what, body) => {
-  try {
-    const r = await fetch(`http://127.0.0.1:${spec.ctrl}/${what}`, { method: 'POST', body: JSON.stringify(body), headers: control, signal: AbortSignal.timeout(180_000) })
-    return await r.json()
-  } catch (e) { return { ok: false, why: `HQ didn't answer (${String(e.message).slice(0, 100)})` } }
+  const r = await callHost(spec.ctrl, what, JSON.stringify(body), control, 180_000)
+  if ('refused' in r) return { ok: false, why: r.refused }
+  try { return JSON.parse(r.text) } catch { return { ok: false, why: `HQ's answer wasn't one (${r.status})` } }
 }
 const ASK_MS = Number(spec.askMs) || 20_000
 /** Asks the browser relay once. `nobody`: its socket isn't there (yet), or nothing listens on it. */
@@ -68,7 +70,7 @@ const finding = z.object({
 })
 s.registerTool('finish_scenario', {
   description: 'End a scenario: its outcome, your notes on each hesitation, wrong click or backtrack, its findings, and what you couldn\'t check. Call it once per scenario.',
-  inputSchema: { id: z.string(), outcome: z.enum(['ok', 'problem', 'unspecified', 'couldnt_test']), notes: z.array(z.string()), findings: z.array(finding),
+  inputSchema: { id: z.string(), outcome: z.enum(['ok', 'problem', 'unspecified', 'couldnt_test']), notes: z.array(z.string()).max(CAPS.notes), findings: z.array(finding).max(CAPS.findings),
     couldnt_test: z.string().optional().describe('what the scenario needed that you can\'t do from this browser (change the clock, wait hours, get an email, reach an outside service), '
       + 'so you couldn\'t check it. Never a finding: a finding is about what the app did') },
 }, async (a) => { const no = notOurs(a.id); if (no) return text(no, true)

@@ -48,8 +48,9 @@ export function lineOf(key, kind, n, value) {
 
 /** HQ's side: reads a script's stdout as it comes (`feed`, runSandboxed's onStdout) and keeps, of each kind, the value of the signed line with the highest
  *  count. Anything else on stdout (unsigned, signed with another key, cut off, not JSON, too long) is passed over. `last(kind)`: that value (undefined:
- *  none). `count`: the highest count seen, any kind. `pop(kind)`: `last` once, then forgotten until a newer line of the kind comes. */
-export function resultReader(key) {
+ *  none). `count`: the highest count seen, any kind. `pop(kind)`: `last` once, then forgotten until a newer line of the kind comes. `each(kind, value)`:
+ *  called with every signed line as it comes, for a stream of them (a recording's lines, Bug 541: the caller tells one said again by its own numbers). */
+export function resultReader(key, each) {
   const latest = new Map(); let rest = '', skipping = false, count = 0
   const line = (l) => {
     if (!l.startsWith(`${MARK} `)) return
@@ -59,6 +60,7 @@ export function resultReader(key) {
     const want = Buffer.from(sign(key, json), 'hex'); if (!timingSafeEqual(want, Buffer.from(sig, 'hex'))) return
     let o; try { o = JSON.parse(json) } catch { return }
     if (!o || typeof o.k !== 'string' || !Number.isSafeInteger(o.n) || o.n < 1 || !('v' in o)) return
+    each?.(o.k, o.v)
     const had = latest.get(o.k); if (!had || o.n > had.n) latest.set(o.k, { n: o.n, v: o.v })
     count = Math.max(count, o.n)
   }

@@ -10,6 +10,7 @@ import type http from 'node:http'
 import { badPort } from './badports.ts'
 import { BIND, PORTS } from './config.ts'
 import { portHolders } from './procs.ts'
+import { readState, type HooksAt, type KeeperState } from './keeper.ts'
 
 export type PortName = keyof typeof PORTS
 const ROLE: Record<PortName, string> = { ui: 'the page and its API', hooks: "agents' hooks", mcp: "agents' tools (MCP)" }
@@ -35,12 +36,12 @@ const NO_SUCH_ADDRESS = new Set(['EADDRNOTAVAIL', 'EAFNOSUPPORT', 'EPROTONOSUPPO
 export type Taken = { name: PortName; port: number; code: string; host?: string }
 /** HQ's ports that can't be listened on now, with why, one each: on 127.0.0.1 for any reason, on another address only when a program holds it there
  *  (`host` says which address). */
-export async function takenPorts(ports: Record<PortName, number> = PORTS, hosts: readonly string[] = ADDRESSES): Promise<Taken[]> {
+export async function takenPorts(ports: Partial<Record<PortName, number>> = PORTS, hosts: readonly string[] = ADDRESSES): Promise<Taken[]> {
   const out: Taken[] = []
   for (const name of Object.keys(ports) as PortName[]) {
     for (const host of hosts) {
-      const code = await cantListen(ports[name], host)
-      if (code && (host === BIND || code === 'EADDRINUSE')) { out.push({ name, port: ports[name], code, ...(host === BIND ? {} : { host }) }); break }
+      const port = ports[name]!, code = await cantListen(port, host)
+      if (code && (host === BIND || code === 'EADDRINUSE')) { out.push({ name, port, code, ...(host === BIND ? {} : { host }) }); break }
     }
   }
   return out
@@ -71,18 +72,26 @@ export function refusedMessage(refused: { name: PortName; port: number }[]): str
     `Start HQ with ${one ? 'that variable' : 'those variables'} set to another port, or unset to use the default.`,
     'Refused ports include 6000, 6665–6669 and 10080 (the Fetch standard\'s list of bad ports).'].join('\n')
 }
-/** Says why and ends the process. A sync write: the backend's output goes through `| tee`, and `process.exit` drops async writes. */
-async function stop(taken: Taken[]): Promise<never> {
-  const holder = async (port: number) => { const h = (await portHolders(port)).find((x) => x.pid !== process.pid); return h ? `${h.cmd} (pid ${h.pid})` : null } // not HQ's own 127.0.0.1
-  const withHolder = await Promise.all(taken.map(async (t) => ({ ...t, holder: t.code === 'EADDRINUSE' ? await holder(t.port).catch(() => null) : null })))
+/** Not HQ itself: this backend, or its hooks port's keeper (Bug 543), which holds 127.0.0.1 and ::1 of that port. */
+const notHq = (pid: number): boolean => pid !== process.pid && pid !== readState()?.pid
+/** Says why and ends the process. A sync write: the backend's output goes through `| tee`, and `process.exit` drops async writes. A port taken on
+ *  127.0.0.1 names whoever holds it there (the keeper of an HQ that runs already, too); one on all addresses (`host`) names the program beside HQ's. */
+export async function stop(taken: Taken[]): Promise<never> {
+  const holder = async (t: Taken) => {
+    const h = (await portHolders(t.port)).find((x) => t.host ? notHq(x.pid) : x.pid !== process.pid); return h ? `${h.cmd} (pid ${h.pid})` : null // not HQ's own 127.0.0.1
+  }
+  const withHolder = await Promise.all(taken.map(async (t) => ({ ...t, holder: t.code === 'EADDRINUSE' ? await holder(t).catch(() => null) : null })))
   fs.writeSync(2, takenMessage(withHolder) + '\n')
   process.exit(PORT_TAKEN_EXIT)
 }
 /** Before HQ touches anything (database, agents, leftovers): a second HQ on the same home must not recover or sweep the first's agents. A refused port
- *  stops it first, without a listen. */
-export async function stopIfPortsTaken(): Promise<void> {
+ *  stops it first, without a listen. Bug 543: `kept`, HQ's own keeper holds the hooks port (keeper.ts keptHooksPort) and no backend is behind it, so
+ *  only a program on all addresses beside it counts there (a Mac lets one listen). With a backend behind it, `kept` is null: the port counts as taken. */
+export async function stopIfPortsTaken(o: { kept?: KeeperState | null } = {}): Promise<void> {
   const refused = refusedPorts(); if (refused.length) { fs.writeSync(2, refusedMessage(refused) + '\n'); process.exit(PORT_TAKEN_EXIT) } // Bug 434
-  const taken = await takenPorts(); if (taken.length) await stop(taken)
+  const taken = await takenPorts(o.kept ? { ui: PORTS.ui, mcp: PORTS.mcp } : PORTS)
+  if (o.kept) taken.push(...await othersOnPorts({ hooks: PORTS.hooks }))
+  if (taken.length) await stop(taken)
 }
 /** Bug 491: the same server on ::1 as well, so no other program can listen there and get what is sent to localhost: each connection made there is handed to
  *  `srv` as its own (requests and WebSocket upgrades alike). On a machine without IPv6 its listen fails, and `listening` takes that as fine. */
@@ -99,21 +108,24 @@ const listening = (srv: net.Server, name: PortName, port: number, host?: string)
   const onListening = () => { srv.off('error', onError); resolve(null) }
   srv.once('error', onError); srv.once('listening', onListening)
 })
-/** Waits until each server listens, on 127.0.0.1 and (Bug 491) on ::1. A port taken since `stopIfPortsTaken` ends HQ the same way, before any loop starts. */
-export async function listeningOrStop(servers: Record<PortName, http.Server>): Promise<void> {
+/** Waits until each server listens, on 127.0.0.1 and (Bug 491) on ::1. A port taken since `stopIfPortsTaken` ends HQ the same way, before any loop starts.
+ *  Bug 543: the hooks server listens on its keeper's socket instead when `hooksAt` says so: the keeper holds the port on both addresses. */
+export async function listeningOrStop(servers: Record<PortName, http.Server>, hooksAt: HooksAt = { port: PORTS.hooks }): Promise<void> {
   const names = Object.keys(servers) as PortName[]
+  const onPort = (name: PortName) => name !== 'hooks' || 'port' in hooksAt
   const results = await Promise.all(names.flatMap((name) => [listening(servers[name], name, PORTS[name]),
-    listening(alsoOnV6(servers[name], PORTS[name]), name, PORTS[name], '::1')]))
+    ...(onPort(name) ? [listening(alsoOnV6(servers[name], PORTS[name]), name, PORTS[name], '::1')] : [])]))
   const taken = results.filter((r) => r !== null); if (taken.length) await stop(taken)
 }
 /** Bug 491: on a Mac a program can start listening on HQ's port on all addresses (0.0.0.0 or ::) while HQ runs: it gets nothing until HQ is next down,
  *  then everything. Who does, now, by port: a quick listen on each of those addresses, which HQ's own listeners (127.0.0.1, ::1) don't block there
  *  (measured on macOS 15). Not on Linux: there a listener on 127.0.0.1 keeps every other program off 0.0.0.0 and :: on that port. */
-export async function othersOnPorts(ports: Record<PortName, number> = PORTS, platform = process.platform): Promise<Taken[]> {
+export async function othersOnPorts(ports: Partial<Record<PortName, number>> = PORTS, platform = process.platform): Promise<Taken[]> {
   if (platform !== 'darwin') return []
   const out: Taken[] = []
   for (const name of Object.keys(ports) as PortName[]) {
-    for (const host of ['::', '0.0.0.0']) { if (await cantListen(ports[name], host) === 'EADDRINUSE') { out.push({ name, port: ports[name], code: 'EADDRINUSE', host }); break } }
+    const port = ports[name]!
+    for (const host of ['::', '0.0.0.0']) { if (await cantListen(port, host) === 'EADDRINUSE') { out.push({ name, port, code: 'EADDRINUSE', host }); break } }
   }
   return out
 }
@@ -136,7 +148,7 @@ export function watchOtherAddresses(found: (message: string) => void, gone: () =
     if (busy) return; busy = true
     try {
       const now = await othersOnPorts(ports); if (!now.length) { said = null; return gone() }
-      const holder = async (port: number) => { const h = (await portHolders(port, 'listening').catch(() => [])).find((x) => x.pid !== process.pid); return h ? `${h.cmd} (pid ${h.pid})` : null }
+      const holder = async (port: number) => { const h = (await portHolders(port, 'listening').catch(() => [])).find((x) => notHq(x.pid)); return h ? `${h.cmd} (pid ${h.pid})` : null }
       const words = othersMessage(await Promise.all(now.map(async (t) => ({ ...t, holder: await holder(t.port) })))); if (words !== said) { said = words; found(words) }
     } finally { busy = false; looks++ }
   }

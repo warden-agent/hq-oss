@@ -4,20 +4,21 @@ import { changedWords, checkOf, testedFor } from './hqcheckrules.ts'
 import path from 'node:path'
 import { attention, resolveAttention, resolveForTicket, resolveKind, resolveKindForTicket, type Attention } from './attention.ts'
 import { branchMerged, parseGithubRemote, type SyncOpts } from './reposync.ts'
-import { decidingPr, mergePr, openOrLink, prsForBranch, pushBranch, type Pr } from './github.ts'
+import { decidingPr, LoginChanged, mergePr, openOrLink, prsForBranch, pushBranch, type Pr } from './github.ts'
 import { FINISHED, readyDependents } from './readiness.ts'
 import { one, q, run, now } from './db.ts'
 import { bus, emit } from './events.ts'
 import { beat } from './beats.ts'
 import { j } from './util.ts'
 import { conflictsWith, mergeIntoMain, names } from './localmerge.ts'
-import { backWords, clearConflict, clearStalled, fixButton, fixWords, forTests, mergeBase, notedSince, sentBack, SENT_BACK_SQL, setConflict, stalledKind, testsFailed,
+import { backWords, mergeStep, clearConflict, clearStalled, fixButton, fixWords, forTests, mergeBase, notedSince, sentBack, SENT_BACK_SQL, setConflict, stalledKind, testsFailed,
   whoMergedFirst } from './conflicts.ts'
 import { getAgent, stopAgent, type Agent } from './agents.ts'
 import { displayName, dropOldQuestions, openQuestions, sendMessage, type QuestionView } from './delivery.ts'
 import { autoGoing, getFeature, getRepo, getTicket, keepCheck, sweepNotices, setTicket, ticketForAgent, tickets, usesGithub, type Feature, type MergeTest, type Repo, type Ticket, liveTpm,
   closedWhy, hqMoves } from './records.ts'
 import { countWords, took } from './testcounts.ts'
+import { keepLastMerge } from './lastmerge.ts'
 import { git, syncRepo } from './repos.ts'
 import { ghOpts, ghOptsOrNull, noAccount } from './ghaccount.ts'
 import { releaseWorktree } from './slots.ts'
@@ -27,6 +28,7 @@ import { planWords } from './planwords.ts'
 import { canLaunch } from './scheduler.ts'
 import { applyMapOnMerge, mapWanted, markUnchanged, pendingMapChange } from './mapstore.ts'
 import { protectedRefusal, ProtectedRefused } from './protectedpaths.ts'
+import { emitBaseMerge, mergeBaseForTicket } from './basemerge.ts'
 
 /** Bug 184: the part of a ticket HQ has merged already: it merged the commit an open_pr handed over, and the branch got more after it (more than once, even).
  *  `sha`: the newest commit of the branch HQ merged that way; `from`: main as it was before the first such merge, where the ticket's work counts from. Found
@@ -61,8 +63,11 @@ export async function finishTicket(agent: Agent, title: string, body: string, na
   if (!ahead) throw new Error(`${t.branch} has no commits beyond ${repo.default_branch}. Commit your work, then call open_pr again.`)
   const conflicts = await conflictsWith(repo.path, base.ref, `refs/heads/${t.branch}`) // main moved on while this was built
   if (conflicts?.length) {
-    throw new Error(`${t.branch} conflicts with ${base.name} in ${names(conflicts)}: ${repo.default_branch} has moved on. Merge it in (git merge --no-edit ${base.name};`
-      + " merge, never rebase), keep both sides' intent, run the tests, commit, then call open_pr again.")
+    // Bug 556: main changed files the engineer can't write, so its own merge would fail: HQ starts it (the engineer waits on this call, its worktree clean)
+    const hq = await mergeBaseForTicket(t, repo, t.worktree_path); emitBaseMerge(t, agent.id, base.name, hq)
+    const moved = `${t.branch} conflicts with ${base.name} in ${names(conflicts)}: ${repo.default_branch} has moved on.`
+    if (hq.done !== 'none') throw new Error(`${moved} ${mergeStep(base.name, false, hq)} Keep both sides' intent, run the tests, commit, then call open_pr again.`)
+    throw new Error(`${moved} Merge it in (git merge --no-edit ${base.name}; merge, never rebase), keep both sides' intent, run the tests, commit, then call open_pr again.`)
   }
   const shut = await protectedRefusal(t, repo.path, base, sha || `refs/heads/${t.branch}`, 'push'); if (shut) throw new Error(shut.engineer) // Bug 487: before any push
   // The test named for each acceptance criterion, checked with git before anything changes (criteria.ts, proof.ts). Left out on a ticket that was finished
@@ -104,7 +109,8 @@ export async function finishTicket(agent: Agent, title: string, body: string, na
     bus.emit('slot.freed') // its parallel slot is free now (listeners.ts)
     return w.reply
   }
-  try { await pushBranch(repo.path, slug, t.branch, ghOpts(`push ${t.branch}`)) } catch (e) {
+  // Bug 546: the commit its protected-files check read, not the branch as it is by now: a commit that lands meanwhile waits for the next check
+  try { await pushBranch(repo.path, slug, t.branch, { ...ghOpts(`push ${t.branch}`), sha: sha || undefined }) } catch (e) {
     attention('push_failed', `${t.key}: ${(e as Error).message}`, { agentId: agent.id, ticketId: t.id })
     throw new Error(`HQ could not push ${t.branch}: ${(e as Error).message}. The user has been told; stop and wait for a message.`)
   }
@@ -216,8 +222,9 @@ export async function makePr(ticketId: string): Promise<Ticket> {
   const o = ghOpts(`open a PR for ${t.key}`) // Bug 492: none set → said plainly, nothing asked of GitHub
   const closed = t.pr_state === 'closed' && ['pr_ready', 'pr_open'].includes(t.status) // Bug 301: its PR was closed on GitHub, so it has none open
   if ((t.status !== 'pr_ready' && !closed) || !t.branch) throw new Error(t.status === 'pr_open' ? `${t.key} already has PR #${t.pr_number}.` : `${t.key} isn't finished yet (${t.status}).`)
-  const no = await protectedRefusal(t, repo.path, mergeBase(repo), `refs/heads/${t.branch}`, 'pr'); if (no) throw new Error(no.user) // Bug 487
-  if (closed) { await pushBranch(repo.path, slug, t.branch, o); pushed(t) } // GitHub's Delete branch sits by a closed PR; never forced (as Merge pushes)
+  const head = await tipOf(repo.path, t.branch) // Bug 546: read once; what's checked is what's pushed
+  const no = await protectedRefusal(t, repo.path, mergeBase(repo), head || `refs/heads/${t.branch}`, 'pr'); if (no) throw new Error(no.user) // Bug 487
+  if (closed) { await pushBranch(repo.path, slug, t.branch, { ...o, sha: head || undefined }); pushed(t) } // GitHub's Delete branch sits by a closed PR; never forced (as Merge pushes)
   const { title, body } = prText(t), pr = await openTicketPr(t, repo, slug, title, body, o)
   if (!pr) throw new Error(`GitHub wouldn't open the PR for ${t.key}. ${FORM_WORDS}`) // the button board.ts mergeActs gives a refused one (Bug 244)
   return getTicket(t.id)!
@@ -275,7 +282,12 @@ async function checkOnce(): Promise<void> {
     else if (await branchMerged(repo.path, t.branch, `refs/remotes/origin/${repo.default_branch}`)) { markMerged(t, null); continue } // merged without a PR
     else if (prs && t.status === 'pr_ready' && t.pr_state === 'not_opened' && !hqMoves(getRepo(repo.id) ?? repo, getTicket(t.id) ?? t)) { // retry; 'waiting' waits for the user
       const p = prText(t) // on auto HQ opens it as it merges (Bug 247): two tries at once would clash. Bug 487: never one HQ wouldn't push
-      if (!await protectedRefusal(t, repo.path, mergeBase(repo), `refs/heads/${t.branch}`, 'pr')) await openTicketPr(t, repo, slug, p.title, p.body, o)
+      if (!await protectedRefusal(t, repo.path, mergeBase(repo), `refs/heads/${t.branch}`, 'pr')) {
+        await openTicketPr(t, repo, slug, p.title, p.body, o).catch((e) => { // Bug 549: gh's login changed: said on the ticket; the other tickets are still checked
+          if (!(e instanceof LoginChanged)) throw e
+          attention('pr_failed', `${t.key}: ${(e as Error).message}`, { agentId: t.assignee_agent_id, ticketId: t.id })
+        })
+      }
     }
     await checkConflict(t, repo, pr?.state === 'OPEN' ? pr : undefined)
   }
@@ -327,6 +339,7 @@ function saveMergeTest(ticketId: string, m: MergeTest, output: string | null): v
   if (output !== null) run('INSERT INTO docs(scope, key, text, updated_at) VALUES (?,?,?,?) ON CONFLICT(scope, key) DO UPDATE SET text = excluded.text, updated_at = excluded.updated_at',
     `ticket:${ticketId}`, 'merge_test_output', output, now())
   setTicket(ticketId, { merge_test: JSON.stringify(m) })
+  const t = getTicket(ticketId); if (t) keepLastMerge(t, m) // Bug 539: what the next ticket's run is measured against
 }
 /** Bug 293: HQ is about to merge `t` itself (the user's Merge, or auto mode's, `tested` by it). Kept in the events log: a backend restart between git (or GitHub)
  *  merging it and HQ hearing so leaves the merge for the watcher to notice at start-up, and it is still HQ's merge, not one made outside HQ. */
@@ -413,7 +426,8 @@ export function mergeTicket(ticketId: string): Promise<{ merged: true; sha: stri
   if (!t0 || !repo) return Promise.reject(new Error('unknown ticket'))
   const closed = closedWhy(repo.id); if (closed) return Promise.reject(new Error(closed))
   return inMergeQueue(repo.id, async () => {
-    // Bug 212: the branch as it is now, by its commit, and the branch looked at again after: a commit that lands while it merges is said, never left unsaid
+    // Bug 212: the branch as it is now, by its commit, and the branch looked at again after: a commit that lands while it merges is said, never left unsaid.
+    // Bug 546: that commit is the one checked for protected files, pushed and merged (mergeNow), local or GitHub
     const t = getTicket(ticketId), head = t?.branch ? await tipOf(repo.path, t.branch) : ''
     // "Have HQ test this" passed on these very commits, the ticket's and main's: the merge records that test, as auto mode's merge records its own (Bug 126)
     const baseSha = await git(repo.path, 'rev-parse', '--verify', '--quiet', `${mergeBase(repo).ref}^{commit}`).catch(() => '')

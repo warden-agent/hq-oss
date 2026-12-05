@@ -2,7 +2,8 @@
 // checkout of main inside its test sandbox (localhost only, none of the user's credentials), drives HQ's headless browser through the given steps, records
 // everything (recorder.mjs) and puts it in one timeline (timeline.ts). Steps are given, not chosen: no model, no tokens. The UI tester (Part 4) chooses its
 // own steps and uses the recorder the same way; a replay is this with the steps it saved.
-// Everything is kept in HQ's own folder for the project: ~/.hq/projects/<repo>/scenarios/<id>/, the raw logs next to timeline.md. The checkout goes.
+// Everything is kept in HQ's own folder for the project: ~/.hq/projects/<repo>/scenarios/<id>/, the raw logs next to timeline.md. The checkout goes. HQ
+// writes the raw logs there itself, from the recorder's signed lines (Bug 541, recsink.ts); only the snapshots of the app's data come from the checkout.
 import fs from 'node:fs'
 import path from 'node:path'
 import { PATHS } from './config.ts'
@@ -20,6 +21,7 @@ import { buildTimeline, type Flag, type Row } from './timeline.ts'
 import { mergeSetup, readSetup, type TestSetup } from './testsetupstore.ts'
 import { copyPlain, writePlain } from './safefs.mjs'
 import { lastWords, newKey, resultReader } from './resultline.mjs'
+import { recordingSink } from './recsink.ts'
 import { asObject, id, shq } from './util.ts'
 import type { Recipe } from './apprun.ts'
 
@@ -41,7 +43,7 @@ const STEP_MS = 5000, SETTLE_MAX_MS = 10_000
 const KEEP = 50
 export const scenariosDir = (repoId: string): string => path.join(PATHS.projects, repoId, 'scenarios')
 
-type Said = { started: boolean; why: string | null; output: string | null; steps: StepResult[]; expect?: StepResult[] }
+type Said = { started: boolean; why: string | null; output: string | null; steps: StepResult[]; expect?: StepResult[]; rec?: { e: number; lines: number } }
 /** What the scenario runner said (scenariorun.mjs, a signed line on its own stdout: resultline.mjs), as HQ takes it, or null when it isn't a scenario's result.
  *  Checked here all the same, as it is put into words and drives a replay's verdict (Bug 501): each step's ok a true boolean, every word cut, at most one
  *  result per step and expectation HQ gave, nothing else kept. */
@@ -55,7 +57,9 @@ export function saidOf(v: unknown, steps: number, expects: number): Said | null 
   if (typeof o.started !== 'boolean' && o.started !== null) return null
   const stepsDone = results(o.steps, steps), expect = o.expect === undefined ? undefined : results(o.expect, expects)
   if (!stepsDone || expect === null) return null
-  return { started: o.started === true, why: words(o.why, 300), output: words(o.output, 3000), steps: stepsDone, ...(expect ? { expect } : {}) }
+  const r = asObject(o.rec), whole = (x: unknown): x is number => Number.isSafeInteger(x) && (x as number) >= 0
+  const rec = whole(r.e) && whole(r.lines) ? { e: r.e, lines: r.lines } : undefined // how many lines its recording had (Bug 541)
+  return { started: o.started === true, why: words(o.why, 300), output: words(o.output, 3000), steps: stepsDone, ...(expect ? { expect } : {}), ...(rec ? { rec } : {}) }
 }
 
 /** What the recorder is told (recorder.mjs's spec), for an app checked out at `wt`: the start steps' parts, each run as the test setup's production start
@@ -118,15 +122,22 @@ export async function runScenario(repoId: string, steps: Step[], o: { name?: str
     const spec = { ...recordingSpec(wt, here, setup, out), steps, stepMs: STEP_MS, ...(o.expect?.length ? { expect: o.expect } : {}) }
     // a reset starts the app again; a build may take a while
     const limit = spec.startMs * 2 + 10 * 60_000 + steps.length * (STEP_MS * 3 + SETTLE_MAX_MS) + (o.expect?.length ?? 0) * STEP_MS + 60_000
-    // How the steps went comes as a signed line on the runner's own stdout, never a file in the checkout, which the app and its seed can write (Bug 501)
-    const key = newKey(), heard = resultReader(key)
+    // How the steps went comes as a signed line on the runner's own stdout, never a file in the checkout, which the app and its seed can write (Bug 501).
+    // So does every line of the recording: HQ writes them in `dest`, its own folder, as they come (Bug 541)
+    fs.mkdirSync(dest, { recursive: true })
+    const key = newKey(), sink = recordingSink((tag) => tag === '' ? dest : null), heard = resultReader(key, (kind, v) => { if (kind === 'rec') sink.take(v) })
     const run = await runSandboxed(wt, `${browsersPrefix()}${shq(process.execPath)} ${shq(STAND_IN() ?? RUNNER)} ${shq(JSON.stringify(spec))}`,
-      { network: false, timeoutMs: limit, signal, block: blocked(here), input: key, onStdout: heard.feed })
+      { network: false, timeoutMs: limit, signal, block: blocked(here), input: key, onStdout: heard.feed }).finally(() => sink.close())
     if (signal.aborted) return 'stopped'
-    // Sandboxed code wrote `out` (the recordings): only its plain files and folders come over, never a link it planted there (Bug 484)
-    fs.mkdirSync(path.dirname(dest), { recursive: true }); copyPlain(out, dest, { under: wt }); fs.mkdirSync(dest, { recursive: true })
-    let res: { started: boolean | null; why: string | null; output?: string | null; steps: StepResult[]; expect?: StepResult[] } | null = saidOf(heard.last('scenario'),
-      steps.length, o.expect?.length ?? 0)
+    // The snapshots of the app's data are the one part sandboxed code wrote: only plain files and folders come over, never a link planted there (Bug 484)
+    copyPlain(path.join(out, 'snapshots'), path.join(dest, 'snapshots'), { under: wt })
+    let res: { started: boolean | null; why: string | null; output?: string | null; steps: StepResult[]; expect?: StepResult[]; rec?: { e: number; lines: number } } | null =
+      saidOf(heard.last('scenario'), steps.length, o.expect?.length ?? 0)
+    // A recording HQ didn't get whole (a line never came, a snapshot copy changed since it was taken) can't say what happened: no verdict rests on it
+    if (res?.started && !(sink.complete('', res.rec) && sink.snapshotsHold('', dest, setup.snapshot))) {
+      fs.rmSync(dest, { recursive: true, force: true })
+      return { why: 'part of what HQ\'s recorder saw never reached HQ as it was, so the recording can\'t be trusted' }
+    }
     if (!res) {
       const said = lastWords(run.output)?.slice(0, 200)
       res = { started: false, why: run.timedOut ? `the scenario took over ${Math.round(limit / 60_000)} minutes` : `the scenario ended with no result${said ? ` (${said})` : ''}`, steps: [] }

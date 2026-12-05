@@ -13,6 +13,7 @@ import { createHash } from 'node:crypto'
 import fs from 'node:fs'
 import { builtinModules } from 'node:module'
 import path from 'node:path'
+import { runDirectly } from './run-directly.mjs'
 import { withoutComments } from './tmux-socket.mjs'
 
 const root = path.resolve(import.meta.dirname, '..')
@@ -92,7 +93,7 @@ export function needed(page) {
     'frontend/dist/index.html', ...assets]
 }
 
-if (process.argv[1] && fs.realpathSync(process.argv[1]) === import.meta.filename) { // run, not imported (by its real path: a temp folder can be a link)
+if (runDirectly(import.meta)) {
   const pkg = JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf8'))
   const npm = (args, opts = {}) => execFileSync('npm', [...args, '--offline'], { cwd: root, encoding: 'utf8', maxBuffer: 64 << 20, ...opts })
   const sw = path.join(root, 'npm-shrinkwrap.json')

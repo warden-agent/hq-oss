@@ -15,6 +15,18 @@ let polling = false
 let followUp = false // Bug 135: an empty answer may be followed by one ask at once; each tick of the clock allows one more
 let atTool = false // Bug 297: the agent's own last model request asked for a tool (a turn that ends there ended on a refusal or an Escape, not an answer)
 let reports = [] // Bug 140: batch reports HQ hasn't answered yet: on their way, or `late` (HQ was away, most likely a restart)
+// Bug 566: and kept in the session's $.state, which outlives a hot reload of this module (a deploy that changes the mod; module variables
+// start over). HQ is away during a deploy, so the reports the old copy couldn't send are exactly the ones that matter: a prompt that went
+// in, a turn that ended. The new copy sends them, marked late, before its first ask. Checked on the real 2.1.322: a reload waits for the
+// agent's turn to end, a prompt the old copy queued goes in first, and nothing the old copy waits for (its clock, a request) comes back to it.
+const KEPT = { plugin: 'hq', key: 'reports' }
+let saving = Promise.resolve()
+// Claude Code checks this module's source as it loads it: a noun of $ is only ever spelled out in a call ($.state.set(...)), never tested or passed.
+// A Claude Code without $.state throws there, inside the catch: the reports are then kept in this copy only, as before.
+/** Writes `reports` as they are now to $.state, one write after another (none of an older list lands after a newer one). */
+function keep($) {
+  saving = saving.then(() => $.state.set(KEPT, reports)).catch(() => {})
+}
 
 const hex = (b) => Array.from(b, (x) => x.toString(16).padStart(2, '0')).join('')
 const sha256 = async (b) => new Uint8Array(await crypto.subtle.digest('SHA-256', b))
@@ -53,8 +65,8 @@ function post($, path, obj) {
 // mod's next ask (sendLate), marked `late`. `handed` names the hand-out, so HQ can tell a resend that comes after the batch was handed
 // out again. A batch that went in while HQ was away is acked by the resend (its prompt's UserPromptSubmit hook was lost as well).
 function report($, obj) {
-  reports.push(obj)
-  return post($, 'event', obj).then((r) => { if (r) reports = reports.filter((x) => x !== obj); else obj.late = true })
+  reports.push(obj); keep($)
+  return post($, 'event', obj).then((r) => { if (r) reports = reports.filter((x) => x !== obj); else obj.late = true; keep($) })
 }
 // Bugs 297, 298: the start and end of the agent's own turn are reports too. While HQ is away the Stop hook of a turn that ends is
 // lost (the TPM's reply), and so is the sign of an Escape (HQ then hands its next batch to a prompt that drops it). Only the latest
@@ -63,10 +75,16 @@ function turnStarted($, obj) {
   reports = reports.filter((x) => x.kind !== 'turn.start' && x.kind !== 'turn.complete') // on their way too: one that fails now isn't sent again
   return report($, obj)
 }
+// Bug 578: when a turn of the agent's own started, by this machine's clock (HQ's as well). The report of the start can reach HQ after the
+// turn's Stop hook (it waits for HQ's hello first, or for HQ to be back), so HQ tells this turn's Stop from the one before by the time, not by
+// the order the two came in. null where the clock gives nothing usable: HQ then goes by the order, as before.
+function clockNow() {
+  try { const t = Date.now(); return Number.isFinite(t) ? t : null } catch (err) { return null }
+}
 async function sendLate($) {
   for (const obj of reports.filter((x) => x.late)) {
     if (!(await post($, 'event', obj))) return false
-    reports = reports.filter((x) => x !== obj)
+    reports = reports.filter((x) => x !== obj); keep($)
   }
   return true
 }
@@ -109,6 +127,9 @@ export function register(on) {
     try { token = (await $.fs.read(tokenFile)).trim() } catch (err) { token = '' }
     keyFile = tokenFile.replace(/[/][^/]+[/][^/]+$/, '/hello-key') // hqhello.mjs keyFileFor
     try { key = (await $.fs.read(keyFile)).trim() } catch (err) { key = null }
+    // Bug 566: what an earlier copy of this module left unsent in this session (a reload). None of it was answered as far as anyone here
+    // knows, so all of it is late: HQ takes a resend only for its own hand-out (Bug 140) or a turn it hasn't heard end (Bug 297)
+    try { const was = (await $.state.get(KEPT)).value; if (Array.isArray(was)) reports = was.map((x) => ({ ...x, late: true })).concat(reports) } catch (err) { /* none */ }
     let usage = null
     try { usage = await $.session.usage() } catch (err) { usage = { error: String(err) } }
     await post($, 'event', { kind: 'session.start', sessionId: await $.session.id(), model: await $.session.model(), cwd: await $.session.cwd(), usage, hasToken: !!token, checksHq: key !== null })
@@ -123,7 +144,7 @@ export function register(on) {
   })
   on('turn.start', async ($, e, next) => {
     if (e.agentId) post($, 'event', { kind: 'turn.start', turnId: e.turnId, agentId: e.agentId })
-    else { atTool = false; turnStarted($, { kind: 'turn.start', turnId: e.turnId, agentId: null }) }
+    else { atTool = false; turnStarted($, { kind: 'turn.start', turnId: e.turnId, agentId: null, at: clockNow() }) }
     return next(e)
   })
   on('turn.step', async function* ($, e, next) {
@@ -141,6 +162,7 @@ export function register(on) {
     if (!e.agentId) for (const x of reports) if (x.kind === 'batch_submitted' && x.interrupted === undefined) x.interrupted = !!e.isAborted
     // Bug 346: a start HQ hasn't heard yet is of a turn that has ended now, so HQ doesn't show it working (this turn.complete comes after it)
     if (!e.agentId) for (const x of reports) if (x.kind === 'turn.start' && x.turnId === e.turnId) x.over = true
+    keep($)
     const done = { kind: 'turn.complete', turnId: e.turnId, agentId: e.agentId || null, isAborted: !!e.isAborted, reason: e.reason || null, durationMs: e.durationMs }
     if (e.agentId) post($, 'event', { ...done, answer: String(e.answer || '').slice(0, 300) })
     else report($, { ...done, atTool, answer: String(e.answer || '').slice(0, 8000) }) // Bug 297: the whole answer, HQ's record of a reply whose Stop it missed

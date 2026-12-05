@@ -21,7 +21,7 @@ const KINDS = ['stubborn', 'slow', 'detached', 'daemon', 'jobctl'] as const
 const TAG = `hq77x${process.pid}`
 let apps = 0
 /** The pids of the helpers of `kind` (of app `n`, or of any) still running, found by the tag on their command line. */
-const tagged = (kind: string, n: number | '' = ''): number[] => execFileSync('ps', ['-axo', 'pid=,args='], { encoding: 'utf8' }).split('\n').map((l) => l.trim())
+const tagged = (kind: string, n: number | '' = ''): number[] => execFileSync('ps', ['-axo', 'pid=,args='], { maxBuffer: 1 << 26, encoding: 'utf8' }).split('\n').map((l) => l.trim())
   .filter((l) => l.includes(` ${kind}-${TAG}-${n}`) && !l.includes('set -m')).map((l) => Number(l.split(/\s+/)[0]))
 const alive = (pid: number) => { try { process.kill(pid, 0); return true } catch { return false } }
 const IDLE = 'setInterval(()=>{},1e6)'
@@ -54,7 +54,7 @@ const helpers = async (n: number, kinds: readonly string[]) => waitFor('the help
 const left = (n: number, kinds: readonly string[]) => kinds.filter((k) => tagged(k, n).length)
 /** Every process of app `n` now: its supervisor and all under it, and its tagged helpers (those that left it too). */
 function appPids(id: string, n: number): Set<number> {
-  const ps = execFileSync('ps', ['-axo', 'pid=,ppid=,args='], { encoding: 'utf8' }).split('\n').map((l) => l.trim().split(/\s+/))
+  const ps = execFileSync('ps', ['-axo', 'pid=,ppid=,args='], { maxBuffer: 1 << 26, encoding: 'utf8' }).split('\n').map((l) => l.trim().split(/\s+/))
   const sup = ps.find((f) => f.includes(path.join(hq.hqHome, 'previews', id, 'spec.json')) && f.some((x) => x.endsWith('supervise.mjs')))
   const tree = new Set<number>(), todo = sup ? [Number(sup[0])] : []
   while (todo.length) { const p = todo.pop()!; if (tree.has(p)) continue; tree.add(p); todo.push(...ps.filter((f) => Number(f[1]) === p).map((f) => Number(f[0]))) }
@@ -117,7 +117,8 @@ test('what an app left while HQ was down goes when HQ starts again; a running ap
 test('an app whose supervisor is killed reads as stopped, and what it left is stopped', async () => {
   const { dir, n } = app(KINDS), mine = users(dir)
   const { id } = await launch(dir); await helpers(n, KINDS)
-  const sup = Number(execFileSync('ps', ['-axo', 'pid=,args='], { encoding: 'utf8' }).split('\n').find((l) => l.includes('supervise.mjs') && l.includes(`/previews/${id}/`))?.trim().split(/\s+/)[0])
+  const sup = Number(execFileSync('ps', ['-axo', 'pid=,args='], { maxBuffer: 1 << 26, encoding: 'utf8' }).split('\n')
+    .find((l) => l.includes('supervise.mjs') && l.includes(`/previews/${id}/`))?.trim().split(/\s+/)[0])
   assert.ok(sup > 1); process.kill(sup, 'SIGKILL') // nothing of HQ's is left to end the app
   const p = await waitFor('HQ to see it stopped', async () => { const x = (await hq.state()).previews.find((y: any) => y.id === id); return x.status === 'crashed' ? x : null }, 15_000)
   assert.match(p.detail, /137/)

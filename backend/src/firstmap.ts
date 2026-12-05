@@ -18,7 +18,8 @@ import { getRepo, notClearing } from './records.ts'
 import { git } from './repos.ts'
 import { lookHow, prepareApp, startWhy, type LookPlan } from './smoke.ts'
 import { browseOutcome, notStarted, serverCommand, testerModel } from './tester.ts'
-import { inCheckout, ownTmp, runSandboxed } from './testrun.ts'
+import { inCheckout, ownTmp, runMark, runSandboxed } from './testrun.ts'
+import { endMarked } from './procs.ts'
 import { readPlain } from './safefs.mjs'
 
 // Bug 496: beside this file, as this file is: featuremap.ts in a checkout, featuremap.js in the published package's build (dist/)
@@ -103,12 +104,13 @@ async function writeFirst(repoId: string, p: LookPlan, stop: AbortSignal): Promi
     const got = await prepareApp(wt, p, { signal, run: runSandboxed })
     if (got.kind === 'stopped' || signal.aborted) return 'stopped'
     if (got.kind !== 'ready') return { ok: false, why: got.kind === 'no_start' ? `the app couldn't be started (${got.why})` : got.why }
-    const out = path.join(wt, '.hq-tester.json'), own = ownTmp(), said = toolCalls()
+    const out = path.join(wt, '.hq-tester.json'), own = ownTmp(), said = toolCalls(), mark = runMark()
     try {
       const more = { mode: 'map', rules: RULES, cap: MAP_ACTIONS, pageMax: PAGE_MAX }
-      const servers = { mcpServers: { browse: { type: 'stdio', ...serverCommand(wt, got.plan, out, own.tmp, more) } } }
+      const servers = { mcpServers: { browse: { type: 'stdio', ...serverCommand(wt, got.plan, out, own.tmp, more, mark) } } }
       const c = await call({ args: ['--model', testerModel(repoId), '--tools', '', '--strict-mcp-config', '--mcp-config', JSON.stringify(servers), '--allowedTools', TOOLS, ...STREAMED,
         '--system-prompt', MAPPER_SYSTEM], prompt: mapperPrompt(MAP_ACTIONS, new Date().toISOString().slice(0, 10)), signal, timeoutMs: TIMEOUT_MS, onEvent: said.onEvent })
+      if (mark) await endMarked(mark) // Bug 547: the app and anything it started, before HQ reads what they left
       if (c.kind === 'stopped' || stop.aborted) return 'stopped'
       // The map is what the session gave the tools and they took, as Claude Code told HQ; the tools' own file only explains a session that gave none (Bug 501)
       let seen: Out | null = null; try { seen = JSON.parse(readPlain(out)) as Out } catch { /* the server never wrote one, or not as a plain file (Bug 484) */ }
@@ -123,7 +125,7 @@ async function writeFirst(repoId: string, p: LookPlan, stop: AbortSignal): Promi
       const now0 = mapOf(repoId) // a ticket that merged meanwhile may have started one: its screens stay as it wrote them
       saveMap(repoId, [...now0, ...map.filter((s) => !now0.some((x) => x.screen.toLowerCase() === s.screen.toLowerCase()))], 'HQ\'s first-map session')
       return { ok: true, chars: mapText(map).length, ms: c.kind === 'result' ? c.ms : 0, tokens: c.kind === 'result' ? c.tokens : 0 }
-    } finally { await own.done() }
+    } finally { if (mark) await endMarked(mark); await own.done() }
   })
   return r
 }

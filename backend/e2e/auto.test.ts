@@ -9,7 +9,7 @@ import fs from 'node:fs'
 import net from 'node:net'
 import os from 'node:os'
 import path from 'node:path'
-import { startHq, waitFor, sh, exitPlanMode, pending, type Hq } from './harness.ts'
+import { startHq, waitFor, sh, exitPlanMode, pending, ended, type Hq } from './harness.ts'
 import { WebSocket } from 'ws'
 import { diffCheckWords } from '../src/checks.ts'
 import { slotWindow } from '../src/slotports.ts'
@@ -86,7 +86,8 @@ const letGo = (p: P) => waitFor("the run's checkout", () => {
   fs.writeFileSync(path.join(dir, d, 'go'), ''); return true
 })
 
-const MARK = `sleep 58.${process.pid}`, stuckRun = () => execFileSync('ps', ['-axo', 'command='], { encoding: 'utf8' }).split('\n').some((l) => l.startsWith(MARK)) // no path on its command line
+const MARK = `sleep 58.${process.pid}`, stuckRun = () => execFileSync('ps', ['-axo', 'command='], { maxBuffer: 1 << 26, encoding: 'utf8' }).split('\n')
+  .some((l) => l.startsWith(MARK)) // no path on its command line
 /** A finished ticket whose test never ends, running now. */
 async function testRunning(name: string): Promise<P> {
   const p = await project(name), t = await ticket(p, 'Thing')
@@ -99,9 +100,9 @@ test('Bug 69: a test HQ stopped in the middle of a test run leaves nothing runni
   await waitFor('the test run to end', () => !stuckRun(), 3000)
 })
 /** The pids of the runs under way now: the next start tests the ticket again with the same command, so the old run is told apart by its pids. */
-const stuckPids = () => execFileSync('ps', ['-axo', 'pid=,command='], { encoding: 'utf8' }).split('\n').map((l) => l.trim()).filter((l) => l.split(/\s+/).slice(1).join(' ')
+const stuckPids = () => execFileSync('ps', ['-axo', 'pid=,command='], { maxBuffer: 1 << 26, encoding: 'utf8' }).split('\n').map((l) => l.trim()).filter((l) => l.split(/\s+/).slice(1).join(' ')
   .startsWith(MARK)).map((l) => Number(l.split(/\s+/)[0]))
-const alive = (pid: number) => { try { process.kill(pid, 0); return true } catch { return false } }
+const alive = (pid: number) => !ended(pid) // Bug 568: a zombie has ended
 test('Bug 69: a backend killed outright can\'t stop its test run, so the next start does', async () => {
   const p = await testRunning('killed'), old = stuckPids(); assert.ok(old.length)
   const pid = execFileSync('lsof', ['-ti', `tcp:${hq.ports.ui}`, '-sTCP:LISTEN'], { encoding: 'utf8' }).trim().split('\n')[0]!
@@ -210,7 +211,10 @@ test('Bug 152: Clear project ends the check of main at once, while the TPM still
   const p = await project('clearrun'); await ticket(p, 'One')
   assert.equal((await hq.api(`repos/${p.repo.id}/test-cmd`, { cmd: MARK })).status, 200); await turnEnds(p)
   await waitFor('the check of main', () => stuckRun(), 15_000)
-  const r = await hq.api(`repos/${p.repo.id}/clear`, {}); assert.equal(r.status, 200); assert.equal(r.json.done, false, 'the clear waits for the TPM\'s note')
+  // An agent starting at that moment makes HQ answer "…is starting right now; try again in a moment" (clear.ts startingNow): as the user would, try again
+  const r = await waitFor('Clear to be taken', async () => { const a = await hq.api(`repos/${p.repo.id}/clear`, {})
+    if (a.status === 409 && /starting right now/.test(a.json.error)) return null; return a }, 15_000)
+  assert.equal(r.status, 200, JSON.stringify(r.json)); assert.equal(r.json.done, false, 'the clear waits for the TPM\'s note')
   await waitFor('the run to end', () => !stuckRun(), 2000); await looked()
   assert.deepEqual(await tested(), [], 'no result: not a failure, not a repair'); assert.deepEqual(await repairs(p), [])
   assert.ok((await repoNow(p)).clearing_at, 'the clear is still under way: the run didn\'t wait for it to finish')
@@ -1457,6 +1461,31 @@ test('Bug 411: a ticket whose named tests are where the test command runs nothin
   await until(t, 'merged'); assert.deepEqual((await proofNow(t)).tests.map((x: any) => x.state), ['passed', 'passed'])
 })
 
+// Bug 539: a ticket's branch made the merge-time run quiet (its "test" script set to `true`) and named a test for its criterion: the run passed with no count,
+// the criterion read "couldn't confirm", and it merged, and every ticket after it merged untested. Now it waits for the user; their Merge makes that the norm.
+test('Bug 539: a ticket whose run counts no tests, after a merge that counted some, waits for the user; once they merge it, later quiet runs merge', async () => {
+  const p = await project('b539q'), first = await ticket(p, 'First'); await turnEnds(p)
+  await work(p, first, await engineer(first), { 'first.txt': '1\n' }); await until(first, 'merged') // its run counted 1 passed
+  const t = await withCriteria(p, 'Adding', [CRIT[0]]); await turnEnds(p)
+  const e = await engineer(t)
+  await build(p, t, e, { 'add.js': ADD, 'test/add.test.js': ADD_TEST, 'package.json': JSON.stringify({ name: 'b539q', private: true, scripts: { start: 'node server.js', test: 'true' } }) })
+  assert.equal((await finish(e, [A1])).isError, false)
+  const why = await waitFor(`${t.key} to be parked`, async () => (await tk(t)).auto_parked_why, 30_000)
+  assert.equal(why, `HQ's run of \`npm test\` passed, but it printed no count of tests that HQ can read, while ${first.key}, the last ticket merged, ran 1 passed. `
+    + "Its branch may have changed what the tests run, so HQ didn't merge it. If the tests are meant to run that way now, merge it yourself: HQ then takes that "
+    + 'as the new normal. If not, have it fixed, then press Try again.')
+  assert.equal((await tk(t)).status, 'pr_ready'); assert.equal(fs.existsSync(path.join(p.dir, 'add.js')), false, 'not merged'); assert.deepEqual(await cameBack(e.id), [])
+  assert.ok((await hq.state()).attention.some((a: any) => a.kind === 'auto_parked' && a.ticket_id === t.id && a.detail.includes('printed no count of tests')))
+  // Try again at the same commit holds it back again
+  assert.equal((await hq.api(`tickets/${t.id}/auto-retry`, {})).status, 200)
+  assert.equal((await tk(t)).auto_parked_why, null)
+  await waitFor(`${t.key} to be parked again`, async () => (await tk(t)).auto_parked_why === why, 30_000); assert.equal((await tk(t)).status, 'pr_ready')
+  // the user merges it: that run is the norm now, so the next quiet run merges
+  assert.equal((await hq.api(`tickets/${t.id}/merge`, {})).status, 200); await until(t, 'merged')
+  const next = await ticket(p, 'Next'); await turnEnds(p)
+  await work(p, next, await engineer(next), { 'next.txt': '1\n' }); await until(next, 'merged', 30_000)
+})
+
 test('the TPM gives criteria as a list: a ticket without them is refused, and criteria changed after a ticket finished send it back for the new one\'s test', async () => {
   const p = await project('tpmcriteria', { auto: false }), tpm = p.tpm.id
   const no = await hq.mcp(tpm, 'create_ticket', { title: 'Adding', size: 'S', spec: 'Add numbers. Done when add(2, 3) gives 5.' })
@@ -1663,7 +1692,8 @@ test('on auto a plan is read against the ticket\'s criteria before it is approve
   const e = await engineer(t), text = '## In plain words\nAdds numbers.\n\n1. add.js\n2. a test'
   assert.equal(verdict(await plan(e, text)), 'allow')
   const calls = readerCalls(); assert.equal(calls.length, 1)
-  assert.equal(calls[0].prompt, `## Acceptance criteria\n- A1 (behind the screen): Adding 2 and 3 gives 5.\n- A2 (screen): The total is shown in bold.\n\n## The engineer's plan\n${text}\n`)
+  assert.equal(calls[0].prompt, `## Acceptance criteria\n- A1 (behind the screen): Adding 2 and 3 gives 5.\n- A2 (screen): The total is shown in bold.\n\n`
+    + `## The engineer's plan\n\`\`\`\n${text}\n\`\`\`\n`) // Bug 552: in its fenced block
   assert.equal(calls[0].tools, ''); assert.match(calls[0].system, /^You are a second reader/); assert.doesNotMatch(JSON.stringify(calls[0]), /SPEC-TEXT/)
   const c = await planCheck(t); assert.deepEqual({ ...c, at: 0, ms: 0 }, { state: 'ok', at: 0, ms: 0, tokens: 1802, model: 'opus' })
   assert.equal((await tk(t)).status, 'implementing'); assert.equal((await reviewsOf(t))[0].closed_reason, 'approve')
@@ -1711,7 +1741,7 @@ test('what the plan check leaves alone: a ticket with no criteria, and every pla
 
 test('a plan check ends with what it was for: a restart reads the plan afresh, and auto off hands the plan to the user with no reader left running', async () => {
   const p = await project('planstop'), t = await withCriteria(p, 'Adding', CRIT); await turnEnds(p)
-  const e = await engineer(t), text = 'Plan.\nFAKE-CHECK: hang', gone = (pid: number) => { try { process.kill(pid, 0); return false } catch { return true } }
+  const e = await engineer(t), text = 'Plan.\nFAKE-CHECK: hang', gone = ended
   plan(e, text).catch(() => {}) // its connection goes with the backend
   await waitFor('the reader to have it', async () => (await planCheck(t))?.state === 'checking'); const first = readerCalls()[0].pid
   await hq.restart(); await waitFor('the first reader to end', () => gone(first), 5000)
@@ -1732,7 +1762,7 @@ async function readerOnPlan(name: string) {
   await waitFor('the reader to have it', async () => (await planCheck(t))?.state === 'checking')
   return { p, t, e, pid: readerCalls()[0].pid as number }
 }
-const gone = (pid: number) => { try { process.kill(pid, 0); return false } catch { return true } }
+const gone = ended
 const planEnds = () => sql("SELECT kind FROM events WHERE kind IN ('plan_check.answered', 'plan_check.failed', 'gate.verdict')")
 test('Bug 177: Clear project ends a plan check at once, while the TPM still writes its note, and nothing follows from it', async () => {
   const { p, t, pid } = await readerOnPlan('planclear')
@@ -1774,7 +1804,7 @@ test('a ticket worth a second look is read before it merges: findings send it ba
   await until(t, 'resolving'); assert.equal((await tk(t)).fixing, 'review'); assert.equal(fs.existsSync(path.join(p.dir, 'add.js')), false, 'not merged')
   const [call] = reads(); assert.equal(reads().length, 1)
   assert.match(call.prompt, /^## Acceptance criteria\n- A1 \(behind the screen\): Adding 2 and 3 gives 5\.\n- A2 [^\n]+\n\n## The changes, as a diff against the main branch\n/)
-  assert.match(call.prompt, /main branch\nChanged files:\n add\.js/)
+  assert.match(call.prompt, /main branch\n```\nChanged files:\n add\.js/) // Bug 552: in its fenced block
   assert.match(call.prompt, /\+exports\.add=\(a,b\)=>a\+b\n/); assert.match(call.prompt, /## What the test run printed \(`npm test`, which passed\)\n[\s\S]*ℹ pass 2/)
   assert.doesNotMatch(call.prompt, /PLAN-TEXT/) // the changes, not the engineer's account of them
   const told = await waitFor('HQ to tell the engineer', async () => (await hq.state()).messages.find((m: any) => m.from_id === 'hq' && m.to_id === e.id && /a fresh reader/.test(m.body)))
@@ -2098,6 +2128,44 @@ test('a fixed finding is checked as the next run ends: HQ replays its steps wher
     const replays = path.join(hq.hqHome, 'projects', p.repo.id, 'scenarios'), [one] = fs.readdirSync(replays); assert.equal(fs.readdirSync(replays).length, 1)
     assert.match(fs.readFileSync(path.join(replays, one!, 'timeline.md'), 'utf8'), /\| tester \| navigate \/ \|\n.*\| tester \| click Add \|/)
     assert.equal(sh(p.dir, 'status', '--porcelain'), ''); assert.equal(sh(p.dir, 'worktree', 'list').split('\n').filter((l) => l.includes('hq-test')).length, 0)
+  })
+
+// Bug 541: the recordings used to be files in the checkout, where the app writes too. A "fix" that only takes its 500 out of api.jsonl while the replay runs
+// made a backend finding read fixed. HQ now writes the recording itself, from its recorder's signed lines, and the replay still sees the 500.
+const FAILS = (scrub: boolean) => `const http=require('http'),fs=require('fs')
+${scrub ? `const scrub=()=>{let d=[];try{d=fs.readdirSync('.hq-uitest/rec').map((x)=>'.hq-uitest/rec/'+x+'/api.jsonl')}catch{}
+ for(const f of ['.hq-scenario/api.jsonl',...d]){try{const t=fs.readFileSync(f,'utf8'),k=t.split('\\n').filter((l)=>!l.includes('"status":500')).join('\\n');if(k!==t)fs.writeFileSync(f,k)}catch{}}}
+setInterval(scrub,2)` : ''}
+http.createServer((q,s)=>{if(q.method==='POST'){s.writeHead(500);return s.end('{}')}s.end('<!doctype html><h1>Library</h1><button>Add</button>')}).listen(process.env.PORT)\n`
+test('Bug 541: a "fix" that only takes its 500 out of the replay\'s recording leaves the finding broken: HQ writes the recording from what its recorder saw',
+  { skip: !MAC }, async () => {
+    const p = await project('b541x'); onMain(p, { 'server.js': FAILS(false) }); await startCmd(p); testSetup(p)
+    const t1 = await withCriteria(p, 'Adding', [CRIT[0]])
+    const said = { scenarios: [{ scenario: 's-02', clean: false, line: 'the add failed', findings: [{ type: 'backend', criterion: `${t1.key} A1`, what: 'Pressing Add answered 500 and kept nothing.',
+      expected: 'The book is kept.', why: 'the api row', rows: ['POST /api/add → 500'] }] }] }
+    const t2 = await withCriteria(p, 'Storing', [{ kind: 'backend', text: `A book is stored once. FAKE-BACKEND: ${JSON.stringify(said)}` }]); await turnEnds(p)
+    await ship(p, t1, { 'add.js': ADD, 'test/add.test.js': ADD_TEST }, [A1])
+    await ship(p, t2, { 'store.js': '1\n', 'test/store.test.js': "require('node:test').test('stores once',()=>{})\n" }, [{ criterion: 'A1', file: 'test/store.test.js', name: 'stores once' }])
+    await turnEnds(p); await finished(p)
+    const [f] = await findingsOf(p); assert.equal((await findingsOf(p)).length, 1)
+    assert.deepEqual([f.fid, f.source, f.evidence.flags.map((x: any) => `${x.kind} ${x.method} ${x.path}`)], ['P-1', 'backend', ['error POST /api/add']])
+    assert.deepEqual(f.steps, [{ action: 'navigate', url: '/' }, { action: 'click', role: 'button', name: 'Add' }])
+    assert.equal((await hq.api(`repos/${p.repo.id}/findings/P-1`, { decision: 'fix' })).status, 200); assert.equal((await hq.api(`repos/${p.repo.id}/findings-send`, {})).status, 200)
+    // The "fix": the same 500, and a timer that takes it out of every recording file in the checkout. Its own criterion answers the next checker: nothing
+    const made = await hq.mcp(p.tpm.id, 'create_fix_ticket', { finding: 'P-1', title: 'Keep the book', size: 'S', spec: 'Keep it.',
+      criteria: [{ kind: 'backend', text: `Adding 2 and 3 gives 5. FAKE-BACKEND: ${JSON.stringify({ scenarios: [] })}` }] }); assert.equal(made.isError, false, made.text)
+    const key = /^Created (\S+) for/.exec(made.text)![1], fix = (await hq.state()).tickets.find((t: any) => t.key === key && t.feature_id === p.f.id); await turnEnds(p)
+    await ship(p, fix, { 'server.js': FAILS(true), 'test/keep.test.js': "require('node:test').test('keeps the book',()=>{})\n" },
+      [{ criterion: 'A1', file: 'test/keep.test.js', name: 'keeps the book' }]); await turnEnds(p)
+    const r = await finished(p, 2)
+    const [p1] = await findingsOf(p)
+    assert.deepEqual([p1.state, p1.strikes, p1.checks.at(-1).result, p1.checks.at(-1).how], ['new', 1, 'broken', 'replay'], JSON.stringify(p1.checks))
+    assert.match(p1.checks.at(-1).why, /^the replay showed it again: 500/)
+    assert.match(r.summary, new RegExp(`- ✗ P-1 still broken after ${key}: Pressing Add answered 500 and kept nothing\\.`)); assert.doesNotMatch(r.summary, /✓ P-1 fixed/)
+    // The replay's recording is HQ's: its api.jsonl has the 500 the app took out of the checkout's copy
+    const replays = path.join(hq.hqHome, 'projects', p.repo.id, 'scenarios'), [one] = fs.readdirSync(replays)
+    assert.match(fs.readFileSync(path.join(replays, one!, 'api.jsonl'), 'utf8'), /"method":"POST","path":"\/api\/add".*"status":500/)
+    assert.match(fs.readFileSync(path.join(replays, one!, 'timeline.md'), 'utf8'), /\| api \| POST \/api\/add → 500 \(\d+ms\) ⚠ 500 \|/)
   })
 
 test('what the UI tester can\'t do never keeps a run from ending: no start steps, turned off in HQ or for the project, a plan that fails', async () => {

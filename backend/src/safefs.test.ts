@@ -82,6 +82,38 @@ test('Bug 509: plainFolder, plainWay and realUnder; `under` refuses a root that 
   assert.equal(realUnder(wt, path.join(wt, 'missing')), false); assert.deepEqual(d.state(), d.before)
 })
 
+// Bug 547: a program a run started may outlive it (on a Mac) and the UI tester's app runs while HQ copies its recordings: either can swap a folder for a
+// link between HQ's look at it and its read in it. The swap is made here at that very moment, by standing in for fs's own call (safefs.mjs uses this fs)
+function swapAt(call: 'readdirSync' | 'openSync', when: (n: number, at: string) => boolean, swap: () => void): () => void {
+  const real = fs[call] as (...a: unknown[]) => unknown; let n = 0, done = false
+  ;(fs as unknown as Record<string, unknown>)[call] = (...a: unknown[]) => { if (!done && when(++n, String(a[0]))) { done = true; swap() } return real(...a) }
+  return () => { (fs as unknown as Record<string, unknown>)[call] = real }
+}
+test('Bug 547: a folder swapped for a link while HQ copies or reads in it is never followed; one that goes meanwhile is left out (must not catch: the rest)', () => {
+  const base = fresh('swap'), d = dummies(base), wt = path.join(base, 'wt'), snaps = path.join(wt, 'out', 'snapshots'), one = path.join(snaps, '0001')
+  fs.writeFileSync(path.join(d.folder, 'data.json'), SECRET)
+  const make = () => { fs.rmSync(wt, { recursive: true, force: true }); fs.mkdirSync(one, { recursive: true }); fs.writeFileSync(path.join(one, 'data.json'), '{}')
+    fs.mkdirSync(path.join(snaps, '0002')); fs.writeFileSync(path.join(snaps, '0002', 'data.json'), '{"n":2}') }
+  const swap = () => { fs.renameSync(one, `${one}.x`); fs.symlinkSync(d.folder, one) }
+  // The copy: 0001 is swapped after HQ saw it is a folder, as HQ lists it (the second listing; the first is snapshots')
+  for (const under of [wt, undefined]) {
+    make(); const dst = path.join(base, `dst-${under ? 'under' : 'bare'}`), undo = swapAt('readdirSync', (n) => n === 2, swap)
+    let r; try { r = copyPlain(snaps, dst, under ? { under } : {}) } finally { undo() }
+    assert.ok(!tree(dst).includes('0001/inside.txt'), `nothing of where the link leads: ${tree(dst)}`)
+    assert.deepEqual(tree(dst), ['0001/', '0001/data.json', '0002/', '0002/data.json'], 'the folder HQ saw, wherever it went, and the rest as they were')
+    assert.equal(fs.readFileSync(path.join(dst, '0001', 'data.json'), 'utf8'), '{}'); assert.equal(r.copied, 2)
+  }
+  // The read: the folder above the file is swapped after HQ checked the way to it, as HQ opens the file
+  make(); fs.mkdirSync(path.join(one, 'db')); fs.writeFileSync(path.join(one, 'db', 'data.json'), 'PLAIN')
+  const db = path.join(one, 'db'), undo = swapAt('openSync', (_n, at) => at.endsWith('data.json'), () => { fs.renameSync(db, `${db}.x`); fs.symlinkSync(d.folder, db) })
+  let got: string | Error; try { got = readPlain(path.join(db, 'data.json'), { under: wt }) } catch (e) { got = e as Error } finally { undo() }
+  assert.equal(got, 'PLAIN', 'the file in the folder HQ checked, never the dummy')
+  // A folder that is gone by the time HQ lists it is left out, not an error that ends the copy
+  make(); const gone = swapAt('readdirSync', (n) => n === 2, () => fs.rmSync(one, { recursive: true }))
+  let r2; try { r2 = copyPlain(snaps, path.join(base, 'dst-gone'), { under: wt }) } finally { gone() }
+  assert.equal(r2.copied, 1); assert.deepEqual(tree(path.join(base, 'dst-gone')), ['0001/', '0002/', '0002/data.json'])
+  assert.deepEqual(d.state(), d.before)
+})
 test('readPlain and writePlain never go through a link, a hard link or a pipe; plain files, and a root under a link, work as before (must not catch)', () => {
   const base = fresh('rw'), d = dummies(base), wt = path.join(base, 'wt'); fs.mkdirSync(path.join(wt, 'out'), { recursive: true })
   const at = (n: string) => path.join(wt, 'out', n)
@@ -140,27 +172,35 @@ test('the UI tester: a console log named by a path, or linked, isn\'t read; link
   const ref = (file: string) => `${JSON.stringify({ at: 1, file, from: 1, to: 2, action: 1 })}\n`
   fs.writeFileSync(path.join(rec, 'console-refs.jsonl'), ref('console-1.log') + ref('../dummies/secret.log') + ref(d.log) + ref('console-2.log') + ref('..'))
   assert.deepEqual(_forTests.consoleErrors(path.join(rec, 'console-refs.jsonl'), b).map((x) => x.text), ['boom from the page'])
-  // The host's recording, with links planted in it: HQ keeps its plain files, and its own appends and rewrites go to its copy
-  const line = (o: object) => `${JSON.stringify(o)}\n`
-  fs.writeFileSync(path.join(rec, 'actions.jsonl'), line({ at: 1, phase: 'start', label: 'click', action: 1 }) + line({ at: 2, phase: 'end', label: 'click', action: 1, ok: true }))
-  fs.symlinkSync(d.config, path.join(rec, 'browser.jsonl')); fs.symlinkSync(d.log, path.join(rec, 'server.log')); fs.symlinkSync(d.secret, path.join(rec, 'timeline.md'))
-  const setup = { start: [], snapshot: ['data'], seed: 'true', endpoints: [], notes: '' }, s = { id: 's-01', kind: 'basic' as const, title: 'Add', goal: 'g' }
+  // The host's recording: its lines come to HQ on the host's own output (Bug 541) and HQ writes them in its own folder; the files planted in the host's folder
+  // (links to dummies) are never read or kept. Only the snapshots come from there, and only plain ones
   const to = path.join(base, 'kept', 's-01.rec'); fs.mkdirSync(path.dirname(to))
-  assert.equal(_forTests.keepRecording(rec, to, b, setup, s, new Map([[1, 'click button "Add"']]), wt), true)
+  const said1 = _forTests.hostWords((tag) => tag === 's-01' ? to : null), recLines = (said: typeof said1, n0: number, lines: [string, object][]) =>
+    said.take(lines.map(([file, o], i) => lineOf(said.key, 'rec', n0 + i, { f: 's-01', e: 1, s: i + 1, file, line: JSON.stringify(o) })).join(''))
+  recLines(said1, 1, [['actions', { at: 1, phase: 'start', label: 'click', action: 1 }], ['actions', { at: 2, phase: 'end', label: 'click', action: 1, ok: true }],
+    ['console-refs', { at: 1, file: 'console-1.log', from: 1, to: 2, action: 1 }], ['console-refs', { at: 1, file: '../dummies/secret.log', from: 1, to: 2, action: 1 }]])
+  said1.take(lineOf(said1.key, 'scenario/s-01', 5, { id: 's-01', log: [], report: null, rec: { e: 1, lines: 4 } }))
+  fs.symlinkSync(d.config, path.join(rec, 'browser.jsonl')); fs.symlinkSync(d.log, path.join(rec, 'server.log')); fs.symlinkSync(d.secret, path.join(rec, 'timeline.md'))
+  fs.symlinkSync(d.dir, path.join(rec, 'snapshots'))
+  const setup = { start: [], snapshot: ['data'], seed: 'true', endpoints: [], notes: '' }, s = { id: 's-01', kind: 'basic' as const, title: 'Add', goal: 'g' }
+  assert.equal(_forTests.keepRecording(said1, s, rec, to, b, setup, new Map([[1, 'click button "Add"']]), wt), true)
   assert.deepEqual(tree(to), ['actions.jsonl', 'browser.jsonl', 'console-refs.jsonl', 'data.jsonl', 'timeline.md'])
   const md = fs.readFileSync(path.join(to, 'timeline.md'), 'utf8')
   assert.match(md, /click button "Add"/); assert.match(md, /console error: boom from the page/); assert.doesNotMatch(md, new RegExp(SECRET))
-  // Bug 501: the host's result files (linked to dummies, or plain) are no longer read at all: what it says comes on its own output. A linked folder's recording
-  // is still neither kept nor read
+  // Bug 501: the host's result files (linked to dummies, or plain) are no longer read at all: what it says comes on its own output. A linked folder's
+  // snapshots are neither kept nor read, and a recording that had one isn't kept
   fs.symlinkSync(d.json, path.join(out, 's-01.json')); fs.symlinkSync(d.json, path.join(out, 'reset-failed.json'))
   const none = _forTests.hostWords()
   assert.equal(_forTests.resultOf(s, none, 'http://localhost:1', [], 'never begun').outcome, 'not_run'); assert.equal(_forTests.ranOf(s, none, 'http://localhost:1').size, 0)
   assert.equal(_forTests.resetFailed(none), null)
-  const w2 = path.join(base, 'wt2'); fs.mkdirSync(w2); fs.mkdirSync(path.join(d.dir, 'rec', 's-01'), { recursive: true })
-  fs.cpSync(rec, path.join(d.dir, 'rec', 's-01'), { recursive: true })
+  const w2 = path.join(base, 'wt2'); fs.mkdirSync(w2); fs.mkdirSync(path.join(d.dir, 'rec', 's-01', 'snapshots', '0000', 'data'), { recursive: true })
   const out2 = path.join(w2, '.hq-uitest'); fs.symlinkSync(d.dir, out2)
-  assert.equal(_forTests.keepRecording(path.join(out2, 'rec', 's-01'), path.join(base, 'kept', 's-02.rec'), b, setup, s, new Map(), w2), false)
-  assert.equal(fs.existsSync(path.join(base, 'kept', 's-02.rec')), false)
+  const to2 = path.join(base, 'kept', 's-02.rec'), said2 = _forTests.hostWords((tag) => tag === 's-01' ? to2 : null)
+  said2.take(lineOf(said2.key, 'rec', 1, { f: 's-01', e: 1, s: 1, file: 'actions', line: '{"at":1,"phase":"start","label":"reset","action":1}' })
+    + lineOf(said2.key, 'rec', 2, { f: 's-01', e: 1, s: 2, file: 'snaps', line: '{"n":0,"at":1,"label":"reset","changed":true,"hash":"0","action":1}',
+      snap: { n: 0, hash: 'a'.repeat(64) } }) + lineOf(said2.key, 'scenario/s-01', 3, { id: 's-01', log: [], report: null, rec: { e: 1, lines: 2 } }))
+  assert.equal(_forTests.keepRecording(said2, s, path.join(out2, 'rec', 's-01'), to2, b, setup, new Map(), w2), false)
+  assert.equal(fs.existsSync(path.join(to2, 'snapshots', '0000')), false)
   assert.deepEqual(d.state(), d.before)
   // Must not catch: what the host says on its own output, signed with the run's key, is read
   const said = _forTests.hostWords()

@@ -6,6 +6,7 @@ import { test, beforeEach, afterEach } from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import path from 'node:path'
+import { execFileSync } from 'node:child_process'
 import { startHq, waitFor, sh, exitPlanMode, type Hq } from './harness.ts'
 import { checkHeadline, checkOf } from '../src/hqcheckrules.ts'
 
@@ -244,6 +245,27 @@ test('Bug 411: an engineer at work hears the project\'s test command when the st
   assert.equal((await hq.api(`repos/${p.repo.id}/remove`, {})).status, 200)
   await waitFor('the helper to be stopped', async () => { const a = (await hq.state()).agents.find((x: any) => x.id === h2.id); return !a || a.status === 'exited' })
   await gone(p); await waitFor('what HQ kept for the project to go, and stay gone', () => !fs.existsSync(path.dirname(kept)))
+})
+
+// Bug 576: HQ's clean-up of the helper's worktree stops what still runs there, by the worktree's path as HQ made it. lsof names a program's folder by its real
+// path, so when that path goes through a link (here the project's .claude is one, kept elsewhere) the program was missed and outlived the worktree
+test('Bug 576: a Stop ends what the helper left running in its worktree, in a plain project and in one whose .claude is a link', async () => {
+  const plain = await project('b576plain', WEB), linked = await project('b576link', WEB), away = path.join(hq.root, 'b576away'), own = path.join(linked.dir, '.claude')
+  if (fs.existsSync(own)) fs.renameSync(own, away); else fs.mkdirSync(away)
+  fs.symlinkSync(away, own) // what HQ already put there goes along
+  const alive = (pid: number) => { try { process.kill(pid, 0); return true } catch { return false } }
+  for (const p of [plain, linked]) {
+    assert.equal((await hq.api(`repos/${p.repo.id}/test-steps`, {})).status, 200)
+    const h = await helper(p); await nextBatch(h.id)
+    const [name] = leftovers(p); assert.match(name ?? '', /^teststeps-/); const wtp = path.join(p.dir, '.claude', 'worktrees', name!)
+    const pid = await hq.spawn(h.id, `cd '${wtp}' && exec sleep 576`) // a server its command put in the background (its own group, no terminal)
+    const cmd = () => { try { return execFileSync('ps', ['-o', 'command=', '-p', String(pid)]).toString() } catch { return '' } }
+    await waitFor('the program to run in the worktree', () => /sleep 576/.test(cmd()))
+    assert.equal((await hq.api(`repos/${p.repo.id}/test-steps`, { action: 'dismiss' })).status, 200)
+    await over(p); await gone(p)
+    await waitFor(`what ran in ${path.basename(p.dir)}'s helper worktree to stop`, () => !alive(pid), 10_000)
+  }
+  assert.ok(fs.existsSync(path.join(away, 'worktrees')) && !fs.readdirSync(path.join(away, 'worktrees')).some((x) => x.startsWith('teststeps-')))
 })
 
 // Bug 416: a project whose install by HQ's own rules fails on main: a uv project whose uv.lock uv can't read, so the rules' `uv sync` fails (as it does where

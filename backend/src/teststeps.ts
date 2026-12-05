@@ -190,7 +190,7 @@ export async function checkStepsRun(repo: Repo, steps: DraftSteps, sha: string, 
   const r = await testBase(repo.path, sha, `steps-${repo.id.slice(-6)}`, null, signal, { repoId: repo.id, ticketId: null, what: 'steps_check' }, { steps: { parts: all } })
   if (r.kind === 'stopped' || signal.aborted) return { problem: 'HQ\'s check was stopped', words: '', stopped: true }
   if (r.kind === 'error') return { problem: r.why, words: '' }
-  if (r.kind === 'fail') return { problem: `\`${r.test}\` failed${r.hung ? ' (it ran out of time)' : exitedAnyway(r)}. ${printed(failReport(r, 3000))}`, words: '' }
+  if (r.kind === 'fail') return { problem: `\`${r.test}\` failed${r.hung ? ' (it ran out of time)' : exitedAnyway(r)}.${r.hid ?? ''} ${printed(failReport(r, 3000))}`, words: '' } // hid: Bug 559
   if (r.kind !== 'pass') return { problem: `HQ couldn't run the steps (${r.kind})`, words: '' }
   const none = (r.parts ?? []).find((p) => p.counts && ranCount(p.counts) === 0)
   if (none) return { problem: `\`${none.cmd}\` passed but ran no tests: its command has to run that folder's test suite`, words: '' }

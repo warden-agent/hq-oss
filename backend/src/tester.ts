@@ -12,9 +12,10 @@ import { DEFAULTS, PATHS } from './config.ts'
 import { modelsOf } from './roles.ts'
 import { call, STREAMED, toolCalls, type ToolCall } from './checker.ts'
 import { appSpec, blocked, browsersPrefix, prepareApp, startWhy, type LookPlan } from './smoke.ts'
-import { cleanEnv, inCheckout, ownTmp, runCache, runSandboxed, sandboxCommand } from './testrun.ts'
+import { cleanEnv, inCheckout, ownTmp, runCache, runMark, runSandboxed, sandboxCommand } from './testrun.ts'
+import { endMarked, RUN_MARK } from './procs.ts'
 import { keepReport, testerPrompt, TESTER_SYSTEM, type ToTry, type Tried } from './testerrules.ts'
-import { shq } from './util.ts'
+import { shq, startIn } from './util.ts'
 import { readPlain } from './safefs.mjs'
 
 const MCP = path.join(import.meta.dirname, 'testermcp.mjs')
@@ -44,12 +45,15 @@ export const notStarted = (seen: { started?: unknown; why?: unknown } | null): s
 /** The command Claude Code starts the browser tools with: HQ's test sandbox around the MCP server, in `wt`, with the clean environment a test run gets
  *  (Claude Code starts its MCP servers bare). `out`: where the server writes what the agent did, in the checkout, the one folder HQ and it both reach.
  *  `plan`: as prepareApp left it for this checkout (a port it moved is refused to the sandbox, Bug 374). */
-export function serverCommand(wt: string, plan: LookPlan, out: string, tmp: string | null, more: Record<string, unknown> = {}): { command: string; args: string[] } {
+export function serverCommand(wt: string, plan: LookPlan, out: string, tmp: string | null, more: Record<string, unknown> = {}, mark: string | null = null):
+  { command: string; args: string[] } {
   const spec = { ...appSpec(wt, plan), sdk: sdk(), zod: zod(), cap: TESTER_ACTIONS, out, ...more } // more: the first-map session's mode, cap and rules (firstmap.ts)
   const inner = `cd ${shq(wt)} && ${browsersPrefix()}exec ${shq(process.execPath)} ${shq(MCP)} ${shq(JSON.stringify(spec))}`
   const cache = runCache(wt, tmp, false) // Bug 517: its project's package caches, which it may only read
   const box = sandboxCommand(wt, inner, { network: false, block: blocked(plan), tmp, cache }) // Bug 498: its own temp folder, the one it may write
-  return { command: '/usr/bin/env', args: ['-i', ...Object.entries(cleanEnv(tmp, null, cache)).map(([k, v]) => `${k}=${v}`), box.bin, ...box.args] }
+  const env = { ...cleanEnv(tmp, null, cache), ...(mark ? { [RUN_MARK]: mark } : {}) } // Bug 547: `mark` (runMark) on all it starts, ended with endMarked
+  // Bug 575: from the checkout, not from Claude Code's folder, which the sandbox hides
+  return startIn(wt, { command: '/usr/bin/env', args: ['-i', ...Object.entries(env).map(([k, v]) => `${k}=${v}`), box.bin, ...box.args] })
 }
 /** Tries one feature on `sha` (main as the run leaves it). `stopped`: auto mode went off or stopped meanwhile; nothing is kept. Everything it starts (the
  *  checkout, the call, the sandboxed server with the app and the browser under it) ends with it, however it ends. */
@@ -61,13 +65,14 @@ export function tryFeature(o: { repoPath: string; repoId: string; sha: string; p
     if (got.kind === 'stopped') return 'stopped'
     if (got.kind !== 'ready') return skipped(got.kind === 'no_start' ? `the app couldn't be started (${got.why})` : got.why)
     const plan = got.plan
-    const out = path.join(wt, '.hq-tester.json'), own = ownTmp(), said = toolCalls()
+    const out = path.join(wt, '.hq-tester.json'), own = ownTmp(), said = toolCalls(), mark = runMark()
     try {
-      const servers = { mcpServers: { browse: { type: 'stdio', ...serverCommand(wt, plan, out, own.tmp) } } }
+      const servers = { mcpServers: { browse: { type: 'stdio', ...serverCommand(wt, plan, out, own.tmp, {}, mark) } } }
       const m = testerModel(o.repoId), today = new Date().toISOString().slice(0, 10)
       const c = await call({ args: ['--model', m, '--tools', '', '--strict-mcp-config', '--mcp-config', JSON.stringify(servers), '--allowedTools', TOOLS, ...STREAMED,
         '--system-prompt', TESTER_SYSTEM],
         prompt: testerPrompt(f, TESTER_ACTIONS, today), signal, timeoutMs: TIMEOUT_MS, onEvent: said.onEvent })
+      if (mark) await endMarked(mark) // Bug 547: the app and anything it started, before HQ reads what they left
       if (c.kind === 'stopped') return 'stopped'
       let seen: Out | null = null; try { seen = JSON.parse(readPlain(out)) as Out } catch { /* the server never wrote one, or not as a plain file (Bug 484) */ }
       keep(o.repoId, o.runId, f.handle, seen)
@@ -75,7 +80,7 @@ export function tryFeature(o: { repoPath: string; repoId: string; sha: string; p
       const got = browseOutcome(said.calls(), 'done'), down = notStarted(seen)
       if (!got.report) return skipped(down ? startWhy(down, plan) : 'the tester ended without saying what it found')
       return { ...base, state: 'tried', ...keepReport(got.report, f.criteria.map((x) => x.id)), actions: got.actions, ms: c.ms, tokens: c.tokens, model: m }
-    } finally { await own.done() }
+    } finally { if (mark) await endMarked(mark); await own.done() }
   })
 }
 /** What the tester did on a feature, step by step, kept in HQ's own folder for the project (never in the user's repo): the record a later replay would start

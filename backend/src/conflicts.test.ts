@@ -162,6 +162,20 @@ test('Bug 426: a failure whose command exited 0 says so, to the engineer, to the
   keepTestsFailed(t, failed); assert.deepEqual(testsFailed(t, null), { ...failed, hung: false })
   run("DELETE FROM docs WHERE scope = ? AND key = 'tests_failed'", `ticket:${t.id}`)
 })
+// Bug 559: a run that failed reading what HQ hid of the main checkout (testrun.ts hidWords): the engineer hears it, and that its ticket can't change it;
+// an engineer that takes over gets the same. A failure with nothing hidden reads as before
+test('Bug 559: a failure that read what HQ hid of the main checkout says so to the engineer, and to an engineer that takes over', () => {
+  const t = getTicket('shop')!, hid = ' HQ hid the folder `logs` of the project\'s main checkout (`/p`) whole from this run.'
+  const failed = { kind: 'fail' as const, test: 'yarn test', output: "EPERM: operation not permitted, open '/p/logs/a'", earlier: '', hid }
+  const text = fixTestsText({ t, base: 'main', failed })
+  assert.ok(text.includes(`Another ticket may have merged first.${hid} Nothing in your ticket can change that: if it is what failed, call report_blocked and say so.`
+    + ' `yarn test` said:'), text)
+  const { hid: _, ...plain } = failed
+  assert.doesNotMatch(fixTestsText({ t, base: 'main', failed: plain }), /HQ hid|Nothing in your ticket/)
+  keepTestsFailed(t, failed); assert.deepEqual(testsFailed(t, null), { ...failed, hung: false })
+  keepTestsFailed(t, plain); assert.equal('hid' in testsFailed(t, null), false)
+  run("DELETE FROM docs WHERE scope = ? AND key = 'tests_failed'", `ticket:${t.id}`)
+})
 test('a finished ticket whose spec changed: its own words, notice and instructions, apart from tests and conflicts', () => {
   assert.deepEqual(fixWords('changes', 'main'), { to: 'build the change to its spec', ing: 'building the change to its spec' })
   assert.deepEqual(['changes', 'tests', 'tests_hung', null].map((f) => forTests(f as never)), [false, true, true, false])

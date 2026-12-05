@@ -68,6 +68,7 @@ test('what the tab leaves out: the other half of a tool call, HQ\'s plumbing, a 
   // and what it must not leave out: a failed tool call is not the other half of one, and an unknown kind shows by name
   assert.equal(eventLine('hook.PostToolUseFailure:Bash', { error: 'Exit code 1\nFAILED (failures=2)' }), 'Bash failed: Exit code 1 FAILED (failures=2)')
   assert.equal(eventLine('hook.PreToolUse:mcp__hq__update_handoff', {}), 'Asked HQ: update handoff')
+  assert.equal(eventLine('hook.PreToolUse:TaskStop', { input: '{"task_id":"b9laqlth3"}' }), 'Stopped a command it had running in the background') // Bug 555
   assert.equal(eventLine('some.new_kind', {}), 'some.new_kind')
   assert.equal(eventLine('hook.PermissionRequest:Bash', {}), null) // HQ answers it: the tool call itself is the line
   assert.equal(eventLine('hook.PreToolUse:Bash', { input: '{"command":"cd \\"/w/my repo/.claude/worktrees/A-1\\" && npm test"}' }), 'Command: npm test')

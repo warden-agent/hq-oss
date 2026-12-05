@@ -9,6 +9,7 @@
 import { execFileSync } from 'node:child_process'
 import fs from 'node:fs'
 import path from 'node:path'
+import { runDirectly } from './run-directly.mjs'
 import { withoutComments } from './tmux-socket.mjs'
 
 const CALL = /\b(execFileSync|execFile|spawnSync|spawn|execSync|exec)\s*\(\s*(['"`])git(?:\2|\s)/g
@@ -29,7 +30,7 @@ export function verdict(found) {
   return { lines, fails }
 }
 
-if (process.argv[1] && path.resolve(process.argv[1]) === import.meta.filename) {
+if (runDirectly(import.meta)) {
   const files = codeFiles(), found = files.flatMap((f) => gitCalls(fs.readFileSync(path.join(root, f), 'utf8')).map((line) => ({ f, line })))
   const v = verdict(found)
   console.log(v.lines.join('\n'))

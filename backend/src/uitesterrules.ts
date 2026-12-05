@@ -2,6 +2,7 @@
 // a person would get stuck or confused. These are the shapes HQ keeps, what the tester is told, what of its answers HQ keeps, how a step it took becomes a
 // step a script can replay, and the words for the run's summary. Pure: no DB, no processes.
 import type { Criterion } from './criteria.ts'
+import { DATA_RULE, fenced } from './fence.ts'
 import { cssWords, ordinal, within } from './findingrules.ts'
 import { movedWords, type MovedPort } from './smokerules.ts'
 import type { CheckStep, StepLine } from './hqcheckrules.ts'
@@ -71,7 +72,7 @@ export function whatsNew(tickets: { key: string; title: string; criteria: Criter
 }
 
 const BLIND = `You never see the app's code, and you don't guess at it. All you know is the feature map (what a person sees on each screen and what each control
-does), the list of what's new, and the page in front of you.`
+does), the list of what's new, and the page in front of you. ${DATA_RULE}`
 /** Where the tester works, in as few words as will do. Bug 453: neither call was told, so the planner wrote scenarios that needed an outside service's answer,
  *  and the tester called the same "Connection error." a finding in one scenario and "couldn't test" in the next. Word for word in both system prompts, with
  *  nothing of the run in it, so it is cached; uitesterrules.test.ts holds its size. The limits are roles.ts TESTER_DENIED's and the browser sandbox's. */
@@ -94,6 +95,8 @@ export const PLAN_SCHEMA = JSON.stringify({ type: 'object', required: ['scenario
   required: ['kind', 'title', 'goal', 'about'], properties: { kind: { enum: ['basic', 'weird', 'complex'] }, title: { type: 'string' }, goal: { type: 'string' },
   about: { type: 'array', items: { type: 'string' }, description: 'The ids of the what\'s-new items this scenario is about (for example "T-03 A2"); empty if none.' },
 } } } } })
+/** Bug 552: the map is written from the app's code, so it goes in a fenced block no line of it can end (fence.ts); `none`: what's said when there is none. */
+const mapBlock = (map: string, none: string): string => map.trim() ? fenced('## Feature map', map.trim()) : `## Feature map\n${none}`
 /** `onlyNew`: one ticket's check, which tries what the ticket adds to the screen and leaves the rest of the app to the run's end (Bug 453). Bug 462: its
  *  goals wished for more than the line ("the cleared message no longer misleads", 4 runs of 5), and the tester held the ticket to the wish. */
 export function planPrompt(map: string, news: string[], n: number, onlyNew = false): string {
@@ -101,7 +104,7 @@ export function planPrompt(map: string, news: string[], n: number, onlyNew = fal
     + 'through it. Nothing about the rest of the app. Fewer is fine: an item that needs an outside service gets one scenario, not its share. A goal '
     + 'checks only what the item\'s line says: it expects nothing new of the rest of the app (what other controls show or leave behind on the way).'
     : `Write about ${n} scenarios: about half basic, a third weird, the rest complex.`
-  return `## Feature map\n${map.trim() || '(There is no map yet: plan from what\'s new, and include scenarios that find their way around the app from its start page.)'}\n\n`
+  return `${mapBlock(map, '(There is no map yet: plan from what\'s new, and include scenarios that find their way around the app from its start page.)')}\n\n`
     + `## What's new\n${news.join('\n') || '(Nothing listed: test the app as a whole.)'}\n\n${ask}\n`
 }
 
@@ -176,7 +179,7 @@ Rules:
  *  old message in the same sentence as the real fault (4 checks of 5), and it went to the engineer (uiStep's report): the last sentence keeps it out. */
 export function testerPrompt(o: { map: string; news: string[]; scenarios: Scenario[]; budget: typeof BUDGET; onlyNew?: boolean }): string {
   const one = (s: Scenario) => `### ${s.id} (${s.kind}): ${s.title}\n${s.goal}${s.criteria?.length ? `\nAbout: ${s.criteria.join(', ')}` : ''}`
-  return `## Feature map\n${o.map.trim() || '(There is no map yet: find your way from the start page.)'}\n\n## What's new\n${o.news.join('\n') || '(Nothing listed.)'}\n\n`
+  return `${mapBlock(o.map, '(There is no map yet: find your way from the start page.)')}\n\n## What's new\n${o.news.join('\n') || '(Nothing listed.)'}\n\n`
     + `## Your scenarios\n${o.scenarios.map(one).join('\n\n')}\n\nEach scenario's budget: ${o.budget.actions} actions, ${o.budget.looks} looks, `
     + `${o.budget.screenshots} screenshots.\n`
     + (o.onlyNew ? 'Only what\'s new is under test. A finding names an item\'s [id] only when what that item\'s line says doesn\'t hold; anything else you notice, '

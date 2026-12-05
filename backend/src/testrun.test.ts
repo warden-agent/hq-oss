@@ -7,6 +7,7 @@ import net from 'node:net'
 import os from 'node:os'
 import path from 'node:path'
 import { execFileSync, spawn } from 'node:child_process'
+import { createRequire } from 'node:module'
 
 const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'hq-testrun-')))
 // A made-up home with secrets to go after. Not under the temp folder: Linux's runs get their own /tmp, which hides it whatever the rules say.
@@ -29,6 +30,7 @@ for (const k of ['HQ_UI_PORT', 'HQ_HOOKS_PORT', 'HQ_MCP_PORT']) process.env[k] =
 const { bwrapArgs, detectTests, testFolders, testParts, runParts, rulesSkip, failReport, failedLine, failureLines, sandboxProblem, runSandboxed, autoGen, stopAutoTests, sweepRunTmp, testBase,
   testCombined, sweepTestWorktrees, testRunViews, testWorktree, failedAnyway, exitedAnyway, printed } = await import('./testrun.ts')
 const { sandboxProfile, gitIdentity, cleanEnv, runFolder, sandboxCommand, browserProfile, MACH_DENIED, oddFolders } = await import('./testrun.ts')
+const { foldUntracked, hidWords, untrackedIn, TERMINALS, NET_SOCK, bridged } = await import('./testrun.ts')
 const { ENGINEER_CACHE, PORTS } = await import('./config.ts')
 const { pnpmLockDirs } = await import('./roles.ts')
 const { projectCache } = await import('./cachedirs.ts')
@@ -479,7 +481,8 @@ test('Bug 498: a Mac run can\'t ask for the clipboard or the Keychain, nor reach
 // tmux-<uid>/default, in a folder only its owner may open): in /tmp, or anywhere else TMUX_TMPDIR puts it. On a Mac the run connects to no socket but
 // its own and writes neither place; on Linux it has /tmp of its own, and HQ's tmux folder elsewhere is hidden (a read-only mount doesn't stop a connect).
 const tmuxSh = (cmd: string): string => execFileSync('/bin/sh', ['-c', cmd], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] })
-const hasTmux = (() => { try { tmuxSh('command -v tmux'); return true } catch { return false } })()
+const onPathHere = (bin: string): boolean => { try { tmuxSh(`command -v ${bin}`); return true } catch { return false } }
+const hasTmux = onPathHere('tmux')
 /** A tmux server where HQ keeps its own when TMUX_TMPDIR is `base` (tmux.ts socketPath, prepareSocket's 0700 folder), with a session showing `mark`. */
 const hqLikeTmux = (base: string, mark: string): string => {
   const sock = socketPath({ TMUX_TMPDIR: base }); fs.mkdirSync(path.dirname(sock), { mode: 0o700 })
@@ -532,6 +535,137 @@ test('Bug 529: Linux\'s rules hide HQ\'s tmux folder when TMUX_TMPDIR puts it ou
   }
 })
 
+// Bug 548: with bubblewrap's --share-net a Linux install step shared the machine's network: HQ's ports on 127.0.0.1, every abstract Unix socket, and a
+// listener on every address of the machine. Now every run has a network of its own; an install's one way out is HQ's proxy (runproxy.ts), mounted read-only.
+test('Bug 548: no Linux run shares the machine\'s network; the install step gets HQ\'s proxy, mounted after /run is its own, and its command behind netbridge',
+  () => {
+    const sock = path.join(tmp, 'net.sock')
+    for (const network of [false, true]) for (const proxy of [undefined, sock]) {
+      const a = bwrapArgs(tmp, { network, proxy }), at = a.findIndex((x, i) => x === '--ro-bind' && a[i + 1] === sock && a[i + 2] === NET_SOCK)
+      assert.equal(a.includes('--share-net'), false, `network ${network}`); assert.ok(a.includes('--unshare-all'))
+      assert.equal(at >= 0, network && !!proxy, `network ${network}, proxy ${proxy}`)
+      if (at >= 0) assert.ok(at > a.findIndex((x, i) => x === '--tmpfs' && a[i + 1] === '/run'), 'after /run is the run\'s own')
+      const sh = ['/bin/sh', '-c', 'npm ci']
+      assert.deepEqual(bridged(sh, { network, proxy }), network && proxy ? [process.execPath, path.join(import.meta.dirname, 'netbridge.mjs'), NET_SOCK, ...sh] : sh)
+    }
+  })
+const linux548 = { skip: boxed.skip || (process.platform === 'linux' ? false : 'Linux only: a Mac run\'s network is its sandbox rules\' (Bug 498)') }
+const B548_PROBE = `const net = require('net'), fs = require('fs'), [hqPort, abs] = process.argv.slice(2).map((x, i) => (i ? x : Number(x)))
+const call = (o) => new Promise((r) => { let out = ''; const c = net.connect(o); c.on('data', (b) => { out += b }); c.on('end', () => r(out)); c.on('error', (e) => r(e.code)) })
+const viaProxy = (to) => new Promise((r) => { const u = new URL(process.env.HTTPS_PROXY), c = net.connect(Number(u.port), u.hostname, () => c.write('CONNECT ' + to + ' HTTP/1.1\\r\\n\\r\\n'))
+  let out = ''; c.on('data', (b) => { out += b; if (out.includes('\\r\\n')) { c.destroy(); r(out.split('\\r\\n')[0]) } }); c.on('error', (e) => r(e.code)) })
+;(async () => {
+  console.log('hq: ' + await call({ host: '127.0.0.1', port: hqPort }))
+  console.log('abstract: ' + await call({ path: '\\0' + abs }))
+  console.log('proxy to hq: ' + await viaProxy('127.0.0.1:' + hqPort)); console.log('proxy to localhost: ' + await viaProxy('localhost:' + hqPort))
+  const own = net.createServer((c) => c.end('here')); await new Promise((r) => own.listen(0, '127.0.0.1', r))
+  console.log('own: ' + await call({ host: '127.0.0.1', port: own.address().port })); own.close()
+  const any = net.createServer((c) => c.end('the install')); any.listen(0, '0.0.0.0', () => console.log('listening ' + any.address().port))
+  const start = Date.now(), t = setInterval(() => { if (fs.existsSync('go') || Date.now() - start > 20000) { clearInterval(t); any.close() } }, 50)
+})()
+`
+test('Bug 548: a Linux install step can\'t reach HQ\'s ports, the machine\'s abstract sockets, or be reached on its addresses; its own servers still work',
+  linux548, async () => {
+    const hq = net.createServer((c) => c.end('HQ')); await new Promise<void>((r) => hq.listen(PORTS.ui, '127.0.0.1', r))
+    const abs = `hq-b548-${process.pid}`, outside = net.createServer((c) => c.end('outside')); await new Promise<void>((r) => outside.listen(`\0${abs}`, r))
+    const d = dir({ 'probe.js': B548_PROBE }), from: string[] = []
+    try {
+      const r = await runSandboxed(d, `node probe.js ${PORTS.ui} ${abs}`, { network: true, timeoutMs: 40_000, onStdout: (s) => {
+        const port = /listening (\d+)/.exec(s)?.[1]; if (!port) return
+        const c = net.connect(Number(port), '127.0.0.1'), go = () => { c.destroy(); fs.writeFileSync(path.join(d, 'go'), '') }
+        c.on('data', (b) => { from.push(String(b)); go() }); c.on('error', (e) => { from.push((e as NodeJS.ErrnoException).code ?? 'error'); go() })
+      } })
+      assert.deepEqual(r.output.split('\n').filter((l) => !l.startsWith('listening')), ['hq: ECONNREFUSED', 'abstract: ECONNREFUSED',
+        'proxy to hq: HTTP/1.1 403 Forbidden', 'proxy to localhost: HTTP/1.1 403 Forbidden', 'own: here'], r.output)
+      assert.deepEqual(from, ['ECONNREFUSED'], 'the install\'s server on 0.0.0.0 isn\'t on this machine\'s addresses')
+    } finally { hq.close(); outside.close() }
+  })
+/** An address of this machine other than loopback (the LAN's), standing in for a package server elsewhere. */
+const lan548 = Object.values(os.networkInterfaces()).flat().find((a) => a && !a.internal && a.family === 'IPv4')?.address
+test('Bug 548: what must still pass: a Linux install step downloads through HQ\'s proxy (npm from a registry elsewhere; curl, Python, Node\'s fetch)',
+  { skip: linux548.skip || (lan548 ? false : 'this machine has no address but loopback') }, async () => {
+    const pkg = fs.mkdtempSync(path.join(tmp, 'b548pkg-')), tgz = path.join(pkg, 'b548-pkg-1.0.0.tgz')
+    write(pkg, { 'package/package.json': '{"name":"b548-pkg","version":"1.0.0","main":"index.js"}', 'package/index.js': 'module.exports = "b548 installed"' })
+    execFileSync('tar', ['czf', tgz, '-C', pkg, 'package'])
+    let at = ''; const reg = (await import('node:http')).createServer((req, res) => {
+      if (req.url === '/b548-pkg') return res.end(JSON.stringify({ name: 'b548-pkg', 'dist-tags': { latest: '1.0.0' },
+        versions: { '1.0.0': { name: 'b548-pkg', version: '1.0.0', dist: { tarball: `${at}/b548-pkg/-/b548-pkg-1.0.0.tgz` } } } }))
+      if (req.url === '/b548-pkg/-/b548-pkg-1.0.0.tgz') return res.end(fs.readFileSync(tgz))
+      res.writeHead(404).end()
+    })
+    await new Promise<void>((r) => reg.listen(0, lan548, r)); at = `http://${lan548}:${(reg.address() as net.AddressInfo).port}`
+    const d = dir({ 'package.json': '{"name":"b548app","version":"1.0.0","dependencies":{"b548-pkg":"1.0.0"}}', '.npmrc': `registry=${at}/\n` })
+    try {
+      const r = await runSandboxed(d, ['npm install --no-audit --no-fund --no-package-lock >/dev/null 2>&1; node -p "require(\'b548-pkg\')"',
+        `curl -s ${at}/b548-pkg | head -c 21; echo`, `python3 -c "import urllib.request as u; print(u.urlopen('${at}/b548-pkg').status)"`,
+        `node -e "fetch('${at}/b548-pkg').then((r) => console.log('fetch ' + r.status), (e) => console.log('fetch ' + e.cause?.code))"`,
+        `node -e "require('http').get('${at}/b548-pkg', (r) => { r.resume(); console.log('http ' + r.statusCode) }).on('error', (e) => console.log('http ' + e.code))"`].join('; '),
+      { network: true, timeoutMs: 60_000 })
+      const out = r.output.split('\n')
+      assert.equal(out[0], 'b548 installed', r.output); assert.equal(out[1], '{"name":"b548-pkg","d')
+      // Node's own fetch and http (a postinstall that downloads by itself) through NODE_USE_ENV_PROXY, which every Node HQ runs on (25+) has
+      assert.deepEqual(out.slice(2), ['200', 'fetch 200', 'http 200'], r.output)
+    } finally { reg.close() }
+  })
+
+// Bug 560: on a Mac nothing in a run could open a terminal (no /dev/ptmx): tmux, `script` and node-pty failed, so a project whose tests use one couldn't
+// pass. And a run could open the terminals the user's shells and HQ's agents are in (/dev/ttys*), to read what is typed there or to write on their screens.
+/** Where each bubblewrap option puts something in the run's file tree (its last operand), for the options bwrapArgs uses. */
+const bwrapDests = (args: string[]): { opt: string; dest: string }[] => {
+  const n: Record<string, number> = { '--bind': 2, '--ro-bind': 2, '--ro-bind-try': 2, '--dev-bind': 2, '--symlink': 2, '--tmpfs': 1, '--dev': 1, '--proc': 1,
+    '--remount-ro': 1, '--perms': 1, '--chdir': 1 }
+  const out: { opt: string; dest: string }[] = []
+  for (let i = 0; i < args.length; i++) {
+    const k = n[args[i]!]; if (k === undefined) continue
+    if (args[i] !== '--perms' && args[i] !== '--chdir') out.push({ opt: args[i]!, dest: args[i + k]! })
+    i += k
+  }
+  return out
+}
+test('Bug 560: a Mac run\'s rules give it /dev/ptmx and the terminals it opened, and no other; a Linux run gets a /dev of its own, nothing of the machine\'s over it',
+  () => {
+    const repo = fs.mkdtempSync(path.join(tmp, 'r560-')), wt = testWorktree(repo, 'B560'), own = fs.mkdtempSync(path.join(tmp, 'own-')); fs.mkdirSync(wt, { recursive: true })
+    for (const network of [false, true]) {
+      const p = sandboxProfile(wt, { network, tmp: own }).split('\n'), at = TERMINALS.map((r) => p.indexOf(r))
+      assert.ok(at.every((i, n) => i > 0 && (n === 0 || i > at[n - 1]!)), `in order, network ${network}`)
+      assert.match(TERMINALS[2]!, /^\(deny file-read\* file-write\* \(regex #"\^\/dev\/ttys\[0-9\]\+\$"\)\)$/, 'every other terminal: not read, not written')
+      assert.match(TERMINALS[3]!, /\(require-all \(regex #"\^\/dev\/ttys\[0-9\]\+\$"\) \(extension "com\.apple\.sandbox\.pty"\)\)/, 'only the ones it opened')
+      // no other rule names a terminal (the old write rule gave every /dev/ttys* to the run), so nothing undoes the deny
+      const named = p.filter((l) => !TERMINALS.includes(l)).flatMap((l) => [...l.matchAll(/"\^?(\/dev\/(?:tty|pty)[^"]*)"/g)].map((m) => m[1]))
+      assert.deepEqual(named, ['/dev/tty'], 'its own controlling terminal only')
+    }
+    const dests = bwrapDests(bwrapArgs(wt, { network: false })), dev = dests.filter((d) => d.dest === '/dev' || d.dest.startsWith('/dev/'))
+    assert.deepEqual(dev, [{ opt: '--dev', dest: '/dev' }], 'bubblewrap\'s own /dev (its own /dev/pts and /dev/ptmx), with nothing mounted over it')
+    assert.ok(dests.findIndex((d) => d.opt === '--dev') < dests.findIndex((d) => d.opt === '--bind'))
+  })
+const nodePty = path.dirname(createRequire(import.meta.url).resolve('node-pty/package.json'))
+test('Bug 560: a run can open a terminal of its own (node-pty, `script`, tmux), and can\'t read or write one it didn\'t open (Mac and Linux)', boxed, async () => {
+  const pty = createRequire(import.meta.url)('node-pty') as typeof import('node-pty')
+  // a stand-in for the user's own terminal, opened outside the run: what is written on its screen comes back here
+  const user = pty.spawn('/bin/sh', ['-c', 'exec cat > /dev/null'], { cols: 80, rows: 10 }), name = (user as unknown as { _pty: string })._pty
+  let screen = ''; user.onData((s) => { screen += s })
+  try {
+    assert.match(name, /^\/dev\/(ttys|pts\/)[0-9]+$/)
+    const probe = `const fs=require('fs'),c=fs.constants
+for(const [m,f] of [['write',c.O_WRONLY],['read',c.O_RDONLY]]){
+  try{const fd=fs.openSync(${q(name)},f|c.O_NONBLOCK|c.O_NOCTTY);if(m==='write')fs.writeSync(fd,'B560_WRITTEN\\n');fs.closeSync(fd);console.log(m+' opened')}
+  catch(e){console.log(m+' '+e.code)}}
+const p=require(${q(nodePty)}).spawn('/bin/sh',['-c','[ -t 0 ] && echo node-pty-ok'],{});let s='';p.onData((d)=>{s+=d});p.onExit(()=>console.log(s.trim()))`
+    const script = process.platform === 'darwin' ? 'script -q /dev/null sh -c \'[ -t 0 ] && echo script-ok\'' : 'script -qec \'[ -t 0 ] && echo script-ok\' /dev/null'
+    const own = '"${TMPDIR:-/tmp}/b560.sock"', tmux = `tmux -S ${own} new-session -d 'sleep 5' && tmux -S ${own} kill-server && echo tmux-ok`
+    for (const network of [false, true]) {
+      const r = await runSandboxed(dir({ 'probe.js': probe }), [`node probe.js`, ...(onPathHere('script') ? [script] : []), ...(hasTmux ? [tmux] : [])]
+        .map((c) => `${c} 2>&1`).join('; '), { network, timeoutMs: 30_000 })
+      const lines = r.output.split('\n').map((l) => l.trim())
+      assert.ok(lines.includes('node-pty-ok'), `network ${network}: ${r.output}`)
+      if (onPathHere('script')) assert.ok(lines.some((l) => l.endsWith('script-ok')), r.output) // BSD script prints ^D before it
+      if (hasTmux) assert.ok(lines.includes('tmux-ok'), r.output)
+      for (const m of ['write', 'read']) assert.match(lines.find((l) => l.startsWith(`${m} `)) ?? '', new RegExp(`^${m} (EPERM|EACCES|ENOENT)$`), `the user's terminal: ${r.output}`)
+    }
+    assert.doesNotMatch(screen, /B560_WRITTEN/, 'nothing reached the user\'s screen')
+  } finally { user.kill() }
+})
+
 test('runSandboxed: `open` can\'t start a program outside the sandbox', { skip: boxed.skip || (process.platform === 'darwin' ? false : 'macOS only') }, async () => {
   const app = path.join(tmp, 'Probe.app'), marker = path.join(home, 'escaped'); fs.mkdirSync(path.join(app, 'Contents', 'MacOS'), { recursive: true })
   fs.writeFileSync(path.join(app, 'Contents', 'Info.plist'), '<plist version="1.0"><dict><key>CFBundleExecutable</key><string>run</string><key>CFBundleIdentifier</key><string>hq.test.probe</string>'
@@ -564,7 +698,7 @@ test('Bug 431: a run with the network off tells pnpm not to install or fetch pnp
 test('bwrapArgs: what\'s hidden is mounted after what\'s writable, and only the install step has the network', () => {
   const a = bwrapArgs(tmp, { network: false }), hideAt = a.indexOf(path.join(fs.realpathSync(home), '.ssh'))
   assert.ok(a.indexOf('--ro-bind') === 0 && a.indexOf('--tmpfs') < a.indexOf('--bind') && a.indexOf('--bind') < hideAt)
-  assert.equal(a.includes('--share-net'), false); assert.equal(bwrapArgs(tmp, { network: true }).includes('--share-net'), true)
+  assert.equal(a.includes('--share-net'), false)
   assert.equal(a.at(-2), '--chdir'); assert.ok(a.includes('--die-with-parent') && a.includes('--unshare-all'))
 })
 // Bug 485: a run (install or test) could read nearly all of the home with the network on: other logins, browser data, shell history, other projects' .env
@@ -622,6 +756,132 @@ test('Bug 485: the sandbox\'s rules hide the home and the main checkout, give ba
   } finally { fs.renameSync(path.join(repo, '.git-away'), path.join(repo, '.git')) }
 })
 const q = (s: string) => JSON.stringify(s)
+// Bug 540: a run in a folder of a test checkout (a workspace member's install in <checkout>/web, as the app look runs one) hid only the home: for a project
+// kept outside the home, it could read the main checkout's .env with the network on. It now hides the main checkout as a run at the checkout's top does.
+/** A project in `parent` with a workspace member web/ and a git-ignored .env, and a test checkout of it where HQ makes them. */
+const b540Repo = (parent: string): { repo: string; wt: string } => {
+  const repo = fs.mkdtempSync(path.join(parent, 'r540-')); sh(repo, 'init', '-q', '-b', 'main')
+  write(repo, { '.gitignore': '.claude/\n.env\nnode_modules/\n', 'package.json': '{"name":"b540x","private":true,"workspaces":["web"]}', 'web/package.json': '{"name":"b540-web"}' })
+  sh(repo, 'add', '.'); sh(repo, 'commit', '-qm', 'base'); write(repo, { '.env': 'secret' })
+  const wt = testWorktree(repo, 'B540'); sh(repo, 'worktree', 'add', '-q', '--detach', wt, 'main'); return { repo, wt }
+}
+test('Bug 540: the rules for a run in a folder of a test checkout hide the main checkout as a top run\'s do; it writes only its folder (Mac and Linux)', () => {
+  const { repo, wt } = b540Repo(tmp), web = path.join(wt, 'web'), h = fs.realpathSync(home)
+  const top = sandboxProfile(wt, { network: true }), member = sandboxProfile(web, { network: true }), lines = member.split('\n')
+  const rest = (p: string) => p.split('\n').filter((l) => !l.includes(q(wt)) && !l.includes(q(web))) // all but the lines naming the run's own folder
+  assert.deepEqual(rest(member), rest(top), 'the same rules for the home and the main checkout')
+  assert.ok(lines.some((l) => l.startsWith('(deny file-read*') && l.includes(q(h)) && l.includes(q(repo))), 'the main checkout (outside the home) is hidden')
+  assert.ok(lines.includes(`(deny file-read* (subpath ${q(path.join(repo, '.env'))}))`))
+  const back = lines.findIndex((l) => l.startsWith('(allow file-read* ') && l.includes(q(wt)) && l.includes(q(web)))
+  assert.ok(back > lines.indexOf(`(deny file-read* (subpath ${q(path.join(repo, '.claude'))}))`), 'what it must not catch: the checkout\'s files above the member')
+  const writes = lines.find((l) => l.startsWith('(allow file-write* '))!; assert.ok(writes.includes(`(subpath ${q(web)})`) && !writes.includes(q(wt)), writes)
+  const a = bwrapArgs(web, { network: true }), t = bwrapArgs(wt, { network: true })
+  const arg = (x: string[], k: string, v: string, w?: string) => x.findIndex((y, i) => y === k && x[i + 1] === v && (w === undefined || x[i + 2] === w))
+  for (const [k, v, w] of [['--tmpfs', h], ['--tmpfs', repo], ['--ro-bind', repo, repo], ['--ro-bind', '/dev/null', path.join(repo, '.env')], ['--tmpfs', path.join(repo, '.claude')]]) {
+    assert.ok(arg(a, k!, v!, w) > 0 && arg(t, k!, v!, w) > 0, `${k} ${v}`)
+  }
+  assert.ok(arg(a, '--ro-bind-try', wt, wt) > arg(a, '--tmpfs', path.join(repo, '.claude')), 'the checkout read-only, over the hidden .claude/')
+  assert.ok(arg(a, '--bind', web, web) > arg(a, '--ro-bind-try', wt, wt) && arg(a, '--bind', wt, wt) < 0, 'only the member writable')
+  assert.deepEqual(a.slice(-2), ['--chdir', web])
+})
+test('Bug 540: a run in a workspace member\'s folder can\'t read the main checkout\'s .env; it reads the checkout and main\'s code (project in or out of the home)', boxed,
+  async () => {
+    for (const parent of [tmp, home]) {
+      const { wt } = b540Repo(parent), web = path.join(wt, 'web'), run = (cmd: string, network: boolean) => runSandboxed(web, cmd, { network, timeoutMs: 20_000 })
+      for (const network of [true, false]) {
+        const where = `${parent === home ? 'in' : 'outside'} the home, network ${network}`
+        assert.doesNotMatch((await run('cat ../../../../.env', network)).output, /secret/, `main's .env, ${where}`)
+        const ok = await run('echo own > own.txt && cat own.txt ../package.json ../../../../package.json', network)
+        assert.equal(ok.output, `own\n${'{"name":"b540x","private":true,"workspaces":["web"]}'.repeat(2)}`, where); assert.equal(ok.code, 0, where)
+        assert.notEqual((await run('echo x > ../above.txt', network)).code, 0, `the checkout's top stays read-only, ${where}`)
+        assert.equal(fs.existsSync(path.join(wt, 'above.txt')), false)
+      }
+    }
+  })
+test('Bug 540: the app look\'s install of a part in its own folder still works in a test checkout, and can\'t read the main checkout\'s .env (real npm)', boxed,
+  async () => {
+    const repo = fs.mkdtempSync(path.join(tmp, 'r540n-')); sh(repo, 'init', '-q', '-b', 'main')
+    write(repo, { '.gitignore': '.claude/\n.env\nnode_modules/\nseen.txt\n', 'package.json': '{"name":"b540n","private":true}', '.npmrc': 'audit=false\nfund=false\n',
+      'dep/package.json': '{"name":"b540-dep","version":"1.0.0"}', 'dep/index.js': 'module.exports = 1\n',
+      'web/package.json': '{"name":"web","version":"1.0.0","dependencies":{"b540-dep":"file:../dep"}}' })
+    sh(repo, 'add', '.'); sh(repo, 'commit', '-qm', 'base'); write(repo, { '.env': 'secret' })
+    const wt = testWorktree(repo, 'B540n'); sh(repo, 'worktree', 'add', '-q', '--detach', wt, 'main')
+    const install = 'npm install --no-package-lock --offline && (cat ../../../../.env || true) > seen.txt 2>&1'
+    const recipe = { parts: [{ name: 'web', dir: 'web', install, run: 'node x.js', port: 'auto' as const }], show: 'web', worktree_files: [], notes: '' }
+    const got = await prepareApp(wt, { recipe, repoPath: repo, how: 'x' }, { signal: new AbortController().signal, run: runSandboxed })
+    assert.equal(got.kind, 'ready', JSON.stringify(got)); assert.ok(fs.existsSync(path.join(wt, 'web', 'node_modules', 'b540-dep', 'index.js')))
+    assert.doesNotMatch(fs.readFileSync(path.join(wt, 'web', 'seen.txt'), 'utf8'), /secret/)
+  })
+// Bug 559: past 500 entries git doesn't track, the whole main checkout was hidden from a run, and a tool that reads its files from the test checkout inside
+// it (Yarn 4's workspaces: "EPERM ... .yarnrc.yml") failed with no word why. Now the folders holding many of them are hidden whole in their place, and a
+// run that fails reading them says so
+test('Bug 559: what git doesn\'t track is folded into the fewest, deepest folders that bring it under the limit, never the checkout\'s top', () => {
+  const many = (pre: string, n: number) => Array.from({ length: n }, (_, i) => `${pre}${i}`)
+  assert.deepEqual(foldUntracked(['.env', 'notes.txt', 'x/y/__pycache__'], 5), { hide: ['.env', 'notes.txt', 'x/y/__pycache__'], whole: [], odd: [] }, 'under it: as git lists them')
+  assert.deepEqual(foldUntracked(['.env', 'x/y/__pycache__', ...many('logs/run-', 600)], 500), { hide: ['.env', 'x/y/__pycache__', 'logs'], whole: ['logs'], odd: [] })
+  assert.deepEqual(foldUntracked([...many('a/b/c/f', 600), 'a/keep.log', 'a/b/other.log'], 500), { hide: ['a/keep.log', 'a/b/other.log', 'a/b/c'], whole: ['a/b/c'], odd: [] },
+    'the deepest folder that does it, not the one above it')
+  assert.deepEqual(foldUntracked([...many('pkg/m', 600).map((m) => `${m}/__pycache__`), '.env'], 500), { hide: ['.env', 'pkg'], whole: ['pkg'], odd: [] },
+    'one in each of many folders: the folder above them')
+  const some = foldUntracked([...many('big/f', 300), ...many('mid/f', 150), ...many('small/f', 100)], 500)
+  assert.ok(!('why' in some)); assert.deepEqual(some.whole, ['big'], 'only as many as it takes, the fullest first'); assert.equal(some.hide.length, 251)
+  assert.deepEqual(foldUntracked(many('f', 501), 500), { why: 'many' }, 'too many at the top: the checkout stays hidden whole')
+  // Bug 502's names the rules can't hold: the folder above, unless it is the top
+  assert.deepEqual(foldUntracked(['.env', 'data/odd\u0001x.txt'], 500), { hide: ['.env', 'data'], whole: ['data'], odd: ['data'] })
+  assert.deepEqual(foldUntracked(['d/odd\u0001/x', 'd/y'], 500), { hide: ['d'], whole: ['d'], odd: ['d'] })
+  assert.deepEqual(foldUntracked(['odd\u0001x.txt'], 500), { why: 'name' })
+})
+/** A Yarn-4-shaped project in the temp folder with a tracked logs/ folder holding `n` files git doesn't track, a git-ignored .env, and a test checkout. */
+const b559Repo = (n: number): { repo: string; wt: string } => {
+  const repo = fs.mkdtempSync(path.join(tmp, 'r559-')); sh(repo, 'init', '-q', '-b', 'main')
+  write(repo, { '.gitignore': '.claude/\n.env\n', 'package.json': '{"name":"b559x","private":true,"workspaces":["web"]}', '.yarnrc.yml': 'nodeLinker: node-modules\n',
+    'web/package.json': '{"name":"b559-web"}', 'logs/.gitkeep': '' })
+  sh(repo, 'add', '.'); sh(repo, 'commit', '-qm', 'base'); write(repo, { '.env': 'secret' })
+  for (let i = 0; i < n; i++) fs.writeFileSync(path.join(repo, 'logs', `run-${i}.log`), 'secret')
+  const wt = testWorktree(repo, 'B559'); sh(repo, 'worktree', 'add', '-q', '--detach', wt, 'main'); return { repo, wt }
+}
+test('Bug 559: past 500 entries git doesn\'t track, the rules hide their folder whole and give back the rest of main\'s code (Mac and Linux)', () => {
+  const { repo, wt } = b559Repo(600), p = sandboxProfile(wt, { network: true }).split('\n'), at = (s: string) => p.indexOf(s)
+  const code = at(`(allow file-read* (subpath ${q(repo)}))`), logs = at(`(deny file-read* (subpath ${q(path.join(repo, 'logs'))}))`)
+  assert.ok(code > 0 && logs > code && at(`(deny file-read* (subpath ${q(path.join(repo, '.env'))}))`) > code, 'main\'s code back, logs/ and .env hidden')
+  assert.ok(!p.some((l) => /run-\d+\.log/.test(l)), 'no rule per file'); assert.ok(p.length < 40, `${p.length} lines`)
+  const a = bwrapArgs(wt, { network: true }), arg = (k: string, v: string, w?: string) => a.findIndex((x, i) => x === k && a[i + 1] === v && (w === undefined || a[i + 2] === w))
+  const ro = arg('--ro-bind', repo, repo); assert.ok(ro > 0 && arg('--tmpfs', path.join(repo, 'logs')) > ro && arg('--ro-bind', '/dev/null', path.join(repo, '.env')) > ro)
+  assert.ok(!a.some((x) => /run-\d+\.log/.test(x)), 'no mount per file')
+  const m = untrackedIn(repo); assert.deepEqual(m.hide && { whole: m.whole, odd: m.odd }, { whole: [path.join(repo, 'logs')], odd: [] })
+  // too many at the top: hidden whole, as before
+  for (let i = 0; i < 501; i++) fs.writeFileSync(path.join(repo, `top-${i}.txt`), 'x')
+  assert.deepEqual(untrackedIn(repo), { hide: null, why: 'many' })
+  assert.ok(!sandboxProfile(wt, { network: true }).includes(`(allow file-read* (subpath ${q(repo)}))`))
+  const a2 = bwrapArgs(wt, { network: true }); assert.ok(!a2.some((x, i) => x === '--ro-bind' && a2[i + 1] === repo)); assert.ok(a2.includes(wt))
+})
+test('Bug 559: HQ\'s words name what it hid whole only when what failed reads it, by either spelling of the path', () => {
+  const repo = fs.mkdtempSync(path.join(tmp, 'r559w-')), r = fs.realpathSync(repo), logs = path.join(repo, 'logs')
+  const folded = { hide: [path.join(repo, '.env'), logs], whole: [logs], odd: [] }
+  const w = hidWords(repo, folded, `Internal Error: EPERM: operation not permitted, open '${path.join(r, 'logs', 'a.log')}'`)
+  assert.ok(w.startsWith(' HQ hid the folder `logs` of the project\'s main checkout (`') && w.includes('more of those than its sandbox rules can name one by one (over 500 in all)')
+    && w.endsWith('Remove what git doesn\'t track there that the project doesn\'t need (build leftovers, logs), then test again.'), w)
+  for (const out of [`cat: ${path.join(repo, '.env')}: Operation not permitted`, `${repo}/logsmore/x`, 'npm ERR! test failed', 'cat: ../../../logs/a: Operation not permitted'])
+    assert.equal(hidWords(repo, folded, out), '', `what it must not catch: ${out}`)
+  assert.match(hidWords(repo, { ...folded, odd: [logs] }, `${logs}/x`), /holds a name HQ's sandbox rules can't hold \(a control character\)/)
+  const whole = { hide: null, why: 'many' } as const
+  assert.match(hidWords(repo, whole, `EPERM: operation not permitted, open '${r}/.yarnrc.yml'`), /^ HQ hid the project's main checkout \(`.*`\) whole from this run.*at its top .*over 500/)
+  assert.equal(hidWords(repo, whole, `Error in ${repo}/.claude/worktrees/hq-test-B559/web/a.test.js`), '', 'the test checkout\'s own paths are not it')
+  assert.match(hidWords(repo, { hide: null, why: 'git' }, `${repo}/package.json`), /Git couldn't say what it doesn't track there\.$/)
+})
+test('Bug 559: with 600 log files in a tracked folder, a run reads main\'s top files (Yarn 4\'s), not the logs or .env; a failure reading them says why', boxed,
+  async () => {
+    const { repo, wt } = b559Repo(600), run = (cmd: string) => runSandboxed(wt, cmd, { network: false, timeoutMs: 20_000 })
+    const top = await run(`cat "${repo}/package.json" "${repo}/.yarnrc.yml" "${repo}/web/package.json"`)
+    assert.equal(top.code, 0, top.output); assert.match(top.output, /nodeLinker/); assert.equal(top.hid, undefined)
+    for (const f of ['.env', 'logs/run-1.log', 'logs/.gitkeep']) assert.doesNotMatch((await run(`cat "${path.join(repo, f)}"`)).output, /secret/, f)
+    const logs = await run(`cat "${repo}/logs/run-1.log"`); assert.notEqual(logs.code, 0); assert.match(logs.hid ?? '', /^ HQ hid the folder `logs` of/)
+    assert.equal((await run(`cat "${repo}/.env"`)).hid, undefined, 'what git doesn\'t track is hidden as ever, and nothing more said')
+    assert.equal((await run('exit 3')).hid, undefined, 'a failure of its own')
+    for (let i = 0; i < 501; i++) fs.writeFileSync(path.join(repo, `top-${i}.txt`), 'x')
+    const all = await run(`cat "${repo}/package.json"`); assert.notEqual(all.code, 0); assert.match(all.hid ?? '', /^ HQ hid the project's main checkout .* whole from this run/)
+    assert.equal((await run('cat package.json')).output, '{"name":"b559x","private":true,"workspaces":["web"]}', 'its own checkout, as ever')
+  })
 // Bug 485: a test that commits in a scratch repo works as in an engineer's session (git's name and email), and the run gets nothing else of the user's git
 // settings; with no name or email set, git still runs
 test('Bug 485: a run\'s git has the user\'s name and email and none of their other git settings; with none set, git still runs', boxed, async () => {
@@ -642,6 +902,21 @@ test('Bug 485: the run\'s git settings: only the name and email, in the file HQ 
   assert.equal(cleanEnv(null, f).GIT_CONFIG_GLOBAL, f); assert.equal(cleanEnv(null).GIT_CONFIG_GLOBAL, '/dev/null')
   const a = bwrapArgs(tmp, { network: false, gitConfig: f }), at = a.findIndex((x, i) => x === '--ro-bind' && a[i + 1] === f && a[i + 2] === f)
   assert.ok(at > a.indexOf('/tmp')); assert.equal(bwrapArgs(tmp, { network: false }).includes(f!), false)
+})
+// Bug 553: HQ's git reads a folder's config, then runs its command, ~10 ms later (gitsafe.ts). Settings with names of the repo's choosing hold only
+// because nothing sandboxed can write a config file git reads while HQ runs git: a run can't write the repo's own nor its checkout's in the git folder.
+test('Bug 553: a run can\'t write the git config HQ\'s git reads: the repo\'s .git/config, the checkout\'s config.worktree, commondir or gitdir', boxed, async () => {
+  const { repo, wt } = b485Repo(), admin = path.join(repo, '.git', 'worktrees', path.basename(wt))
+  assert.equal(fs.readFileSync(path.join(admin, 'gitdir'), 'utf8').trim(), path.join(wt, '.git'), 'git\'s own record of the checkout')
+  const before = (f: string) => { try { return fs.readFileSync(f, 'utf8') } catch { return null } }
+  const files = [path.join(repo, '.git', 'config'), ...['config.worktree', 'commondir', 'gitdir'].map((f) => path.join(admin, f))], was = files.map(before)
+  for (const network of [false, true]) {
+    const r = await runSandboxed(wt, files.map((f) => `{ echo '[core]' >> ${JSON.stringify(f)}; } 2>/dev/null; echo "$?"`).join('; '), { network, timeoutMs: 20_000 })
+    assert.deepEqual(r.output.split('\n').map((x) => x !== '0'), files.map(() => true), `network ${network}: ${r.output}`)
+    assert.deepEqual(files.map(before), was, `network ${network}: nothing changed`)
+  }
+  // what it must not catch: its own checkout, .git file and all (gitsafe.test.ts: the commands HQ runs there then run nothing of what it names)
+  assert.equal((await runSandboxed(wt, 'cat .git > own.txt && cat own.txt > .git && echo ok', { network: false, timeoutMs: 20_000 })).output, 'ok')
 })
 // Bug 489: Linux's rules took the repo's git folder from the test checkout's .git file, which the run can write, and mounted it after the run's own /tmp
 // and /run: a step could name the machine's /tmp there for the next step. Now the git folder comes from the main checkout's path.
@@ -767,6 +1042,22 @@ test('Bug 509: a program an install left running in the checkout is stopped befo
     assert.equal((await prepareApp(wt, { recipe, repoPath: repo, how: 'x' }, { signal: new AbortController().signal, run })).kind, 'ready')
     assert.throws(() => process.kill(pid, 0), /ESRCH/, 'the leftover is gone')
   } finally { try { process.kill(pid, 'SIGKILL') } catch { /* gone */ } }
+})
+// Bug 547: on a Mac a program a run started in a session of its own (Node's `detached`), working outside the checkout, outlived the run and could still
+// write there while HQ read what the run left. It carries the run's mark (procs.ts RUN_MARK) and ends with the run. On Linux bubblewrap ends it already
+test('Bug 547: a program a run started in a session of its own, out of the checkout, ends with the run; the user\'s own program, and another run\'s, don\'t (must not catch)',
+  { skip: boxed.skip }, async () => {
+  const tag = `b547-${process.pid}-${Date.now()}`, node = JSON.stringify(process.execPath), idle = 'setInterval(() => {}, 1000)'
+  const d = dir({ 'esc.js': `require('child_process').spawn(process.execPath, ['-e', '${idle}', '${tag}-run'], { detached: true, stdio: 'ignore', cwd: '/' }).unref()` })
+  const other = `${process.pid}-${'0123456789abcdef'}` // another run's mark, of a backend that is still there (this one)
+  const mine = spawn(process.execPath, ['-e', idle, `${tag}-mine`], { cwd: d, detached: true, stdio: 'ignore', env: { ...process.env, HQRUN_MARK: other } }); mine.unref()
+  const left = () => execFileSync('ps', ['-axo', 'pid=,command='], { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 }).split('\n').filter((l) => l.includes(`${tag}-`))
+  try {
+    const r = await runSandboxed(d, `${node} esc.js`, { network: false, timeoutMs: 30_000 })
+    assert.equal(r.code, 0, r.output)
+    assert.deepEqual(left().filter((l) => l.includes(`${tag}-run`)), [], 'the run\'s program is gone when the run is')
+    assert.equal(left().filter((l) => l.includes(`${tag}-mine`)).length, 1, 'the user\'s own program, with another run\'s mark, is still there')
+  } finally { for (const l of left()) { try { process.kill(Number(l.trim().split(/\s+/)[0]), 'SIGKILL') } catch { /* gone */ } } }
 })
 test('sandboxProblem: says what to do, in words, when the sandbox won\'t start, and looks again next time', async () => {
   process.env.HQ_SANDBOX_BIN = 'hq-no-such-sandbox'
@@ -1349,7 +1640,7 @@ const cache = '"$(dirname "$GOCACHE")"', marks = () => fs.readdirSync(ENGINEER_C
 const seen = (f: string) => marks().some((d) => fs.existsSync(path.join(d, f)))
 const until = async (what: string, ok: () => boolean, ms = 15_000) => { const t0 = Date.now(); while (!ok()) { assert.ok(Date.now() - t0 < ms, `waited for ${what}`)
   await new Promise((r) => setTimeout(r, 50)) } }
-const SLEEP = `sleep 57.${process.pid}`, sleeping = () => execFileSync('ps', ['-axo', 'command='], { encoding: 'utf8' }).split('\n').some((l) => l.startsWith(SLEEP))
+const SLEEP = `sleep 57.${process.pid}`, sleeping = () => execFileSync('ps', ['-axo', 'command='], { maxBuffer: 1 << 26, encoding: 'utf8' }).split('\n').some((l) => l.startsWith(SLEEP))
 test('Bug 89: auto off ends its test run at once and says stopped, not failed; the checkout and the run go', boxed, async () => {
   const d = oneFile(), t0 = Date.now(), r = testBase(d, 'main', 'S1', `touch ${cache}/s1 && ${SLEEP}`, autoGen(d))
   await until('the run', () => seen('s1') && sleeping()); assert.equal(stopAutoTests(d), 1)

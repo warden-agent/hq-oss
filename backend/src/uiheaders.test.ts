@@ -2,7 +2,9 @@
 // carries one (frontend tokenurl.ts). The real server is checked in e2e/hardening.test.ts, the page in a real browser in e2e/uisweep.test.ts.
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { leaveTokenLink, pageFile, pagePolicy, uiHeaders, withoutToken } from './uiheaders.ts'
+import fs from 'node:fs'
+import path from 'node:path'
+import { COOKIE_PATH, leaveTokenLink, pageFile, pagePolicy, signInCookies, signOutCookies, uiHeaders, withoutToken, WS_PATHS } from './uiheaders.ts'
 import { addressWithoutToken } from '../../frontend/src/tokenurl.ts'
 
 const parts = (policy: string) => new Map(policy.split(';').map((p) => p.trim().split(/\s+/)).map(([k, ...v]) => [k!, v]))
@@ -72,4 +74,28 @@ test('Bug 526: the page\'s files come from inside its own folder only, never a s
   assert.equal(pageFile(dist, '/assets/index-abc123.js'), `${dist}/assets/index-abc123.js`)
   assert.equal(pageFile(dist, '/favicon.svg'), `${dist}/favicon.svg`)
   for (const p of ['/../dist-old/secret.txt', '/../dist2/x', '/../../backend/src/ui.ts', '/..']) assert.equal(pageFile(dist, p), null, p)
+})
+
+/** A browser's rule for which requests a cookie's Path goes with (RFC 6265 5.1.4, the same in every browser). */
+const pathMatch = (cookiePath: string, reqPath: string): boolean => reqPath === cookiePath
+  || (reqPath.startsWith(cookiePath) && (cookiePath.endsWith('/') || reqPath[cookiePath.length] === '/'))
+const pathOf = (setCookie: string) => /; Path=([^;]+)/.exec(setCookie)![1]!
+
+test('Bug 544: the sign-in cookie goes with the API and the page\'s socket, and with no page load, so a reload sends the program on HQ\'s port nothing', () => {
+  const [on, dropOld] = signInCookies('t/k=n')
+  assert.equal(on, 'hq=t%2Fk%3Dn; Path=/api; SameSite=Strict; HttpOnly')
+  assert.equal(pathOf(on!), COOKIE_PATH)
+  assert.equal(dropOld, 'hq=; Path=/; Max-Age=0; SameSite=Strict; HttpOnly') // the cookie of before, which went with every page load
+  for (const p of ['/api/state', '/api/agents/a1/message', '/api/hello', '/api/ws']) assert.ok(pathMatch(COOKIE_PATH, p), p) // NOT left out: what the page asks
+  for (const p of ['/', '/index.html', '/assets/index-abc.js', '/favicon.svg', '/sw.js', '/apix', '/ws', '/x/api/state']) assert.ok(!pathMatch(COOKIE_PATH, p), p)
+  assert.deepEqual(signOutCookies(), ['hq=; Path=/api; Max-Age=0; SameSite=Strict; HttpOnly', dropOld])
+})
+
+test('Bug 544: the page opens its socket on a path HQ answers and the cookie goes with', () => {
+  const src = fs.readFileSync(path.resolve(import.meta.dirname, '../../frontend/src/api.ts'), 'utf8')
+  const at = [...src.matchAll(/new WebSocket\(`\$\{proto\}:\/\/\$\{location\.host\}([^`]*)`\)/g)].map((m) => m[1]!)
+  assert.deepEqual(at, ['/api/ws'])
+  assert.ok(WS_PATHS.includes(at[0]!) && pathMatch(COOKIE_PATH, at[0]!))
+  const proxy = fs.readFileSync(path.resolve(import.meta.dirname, '../../frontend/vite.config.ts'), 'utf8') // Vite's dev server passes it on (HQ_DEV_UI)
+  assert.match(proxy, /'\/api': \{ target: 'http:\/\/127\.0\.0\.1:4780', ws: true \}/)
 })

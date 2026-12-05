@@ -7,5 +7,5 @@ export const CONTROL_HEADER: string
 export function sayer(key: string | null): ((kind: string, value: unknown) => Promise<void>) & { count: () => number }
 export function lineOf(key: string | null, kind: string, n: number, value: unknown): string
 export type ResultReader = { feed: (chunk: string) => void; last: (kind: string) => unknown; pop: (kind: string) => unknown; count: () => number }
-export function resultReader(key: string): ResultReader
+export function resultReader(key: string, each?: (kind: string, value: unknown) => void): ResultReader
 export function lastWords(output: string): string | undefined

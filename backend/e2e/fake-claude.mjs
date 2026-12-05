@@ -5,6 +5,7 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import { execFileSync, spawn } from 'node:child_process'
+import { callHost, readControl } from '../src/hostcall.mjs'
 
 const args = process.argv.slice(2)
 // `--version`, as HQ asks it at start and before each launch (Bug 97): the harness says which one, and by default it's the one HQ was checked on
@@ -79,9 +80,9 @@ if (args.includes('-p')) {
   if (uitest) {
     const tools = JSON.parse(uitest.args[1]), told = /FAKE-UITEST: (.*)/.exec(prompt)?.[1]?.trim(), ctrl = tools.ctrl, page = /^page (\S+)$/.exec(told ?? '')?.[1]
     if (told === 'error') { console.log(JSON.stringify({ type: 'result', is_error: true, result: 'API Error: Overloaded' })); process.exit(1) }
-    // As the scenario tools do (Bug 516): the run's control token from the file HQ names, its one `name: value` line
-    const [name, ...value] = fs.readFileSync(tools.header, 'utf8').trim().split(':'), headers = { [name]: value.join(':').trim() }
-    const host = async (what, body) => (await fetch(`http://127.0.0.1:${ctrl}/${what}`, { method: 'POST', body: JSON.stringify(body), headers })).json()
+    // As the scenario tools do (Bug 516): the run's control token from the file HQ names, sent only to a host that proved it is this run's (Bug 551)
+    const control = readControl(tools.header)
+    const host = async (what, body) => { const r = await callHost(ctrl, what, JSON.stringify(body), control); return 'text' in r ? JSON.parse(r.text) : { ok: false, why: r.refused } }
     const hooks = JSON.parse(flag('--settings') ?? '{}').hooks ?? {}
     const hook = (event, h) => {
       const c = hooks[event]?.find((m) => new RegExp(m.matcher).test(h.tool_name))?.hooks?.[0]?.command; if (!c) return {}

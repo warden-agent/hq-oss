@@ -250,6 +250,13 @@ UPDATE repos SET clear_tpm_was_on = 1 WHERE clearing_at IS NOT NULL AND EXISTS (
 // Migration 51 (Bug 495): what auto mode merged into main that the preview hasn't run (JSON { keys, at }, preview.ts holdMerge): code nobody has read
 // doesn't start on the user's machine by itself; the preview shows "Restart on main" instead. NULL: nothing held (a start on main clears it).
 `ALTER TABLE previews ADD COLUMN held TEXT;`,
+// Migration 52 (Bug 539): how many tests ran in HQ's run of the last ticket that merged into main (JSON, lastmerge.ts LastMerge), so auto mode can tell a ticket
+// whose run counts none. Kept with the project, so a Clear (which deletes its tickets) doesn't wipe it. Projects from before take their newest merged ticket's
+// record of HQ's passing run. NULL: no such merge yet.
+`ALTER TABLE repos ADD COLUMN last_merge_test TEXT;
+UPDATE repos SET last_merge_test = (SELECT json_object('key', t.key, 'test', json_extract(t.merge_test, '$.test'), 'counts', json(json_extract(t.merge_test, '$.counts')),
+  'at', json_extract(t.merge_test, '$.at')) FROM tickets t JOIN features f ON f.id = t.feature_id WHERE f.repo_id = repos.id AND t.status = 'merged'
+  AND json_valid(t.merge_test) AND json_extract(t.merge_test, '$.ran') = 'pass' ORDER BY json_extract(t.merge_test, '$.at') DESC LIMIT 1);`,
 ]
 
 /** Applies the migrations not applied yet, up to `until` (all of them by default; tests replay one on its own). */

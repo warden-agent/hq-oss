@@ -192,3 +192,37 @@ test("Bug 243: a TPM started after the conflict reads it on its board: which fil
   assert.equal((await hq.api(`tickets/${t2.id}/fix-conflicts`, {})).status, 200) // what the words point to works
   await waitFor('T-02 back with its engineer', async () => (await tk(t2)).status === 'resolving')
 })
+
+test("Bug 556: main changed CLAUDE.md, which engineers can't write: HQ merges main in for Fix conflicts' fresh engineer and for open_pr", async () => {
+  const { dir, f } = await setup('c556')
+  await hq.api('settings', { key: 'concurrency_cap', value: 10 })
+  const t1 = await ticket(f, 'Orders'), t2 = await ticket(f, 'Invoices'), t3 = await ticket(f, 'Billing')
+  await launch(t1); await launch(t2); await launch(t3); const e1 = await liveEngineer(t1), e2 = await liveEngineer(t2), e3 = await liveEngineer(t3)
+  await finish(e1, wtOf(dir, t1), 'v1\norders\n'); await finish(e2, wtOf(dir, t2), 'v1\ninvoices\n')
+  assert.equal((await merge(t1)).status, 200)
+  fs.writeFileSync(path.join(dir, 'CLAUDE.md'), '# rules from the user\n'); sh(dir, 'add', 'CLAUDE.md'); sh(dir, 'commit', '-qm', 'the user edits CLAUDE.md')
+  await waitFor('T-02 flagged', async () => (await tk(t2)).conflict_files === '["version.txt"]')
+  // Fix conflicts with its engineer gone: HQ starts the merge (main's CLAUDE.md is in the worktree), the fresh engineer finishes it
+  await hq.api(`agents/${e2.id}/stop`, {}); await waitFor('T-02\'s engineer stopped', async () => (await engineers(t2)).every((a: any) => a.status === 'exited'))
+  const r = await fix(t2); assert.equal(r.status, 200, JSON.stringify(r.json)); assert.equal(r.json.via, 'launch')
+  const wt2 = wtOf(dir, t2), e2b = await liveEngineer(t2, e2.id)
+  assert.equal(fs.readFileSync(path.join(wt2, 'CLAUDE.md'), 'utf8'), '# rules from the user\n')
+  assert.ok(fs.existsSync(sh(wt2, 'rev-parse', '--git-path', 'MERGE_HEAD')), 'left in progress at the conflict')
+  assert.match(prompt(e2b.id), /\n1\. HQ started merging main into your branch for you, because main changed CLAUDE\.md, which your sandbox can't write\. It stopped at conflicts in version\.txt:/)
+  assert.doesNotMatch(prompt(e2b.id), /git merge --no-edit/)
+  const lines = (await hq.api(`agents/${e2b.id}/events`)).json.events.map((x: any) => x.text)
+  assert.ok(lines.includes("HQ started merging main into T-02's branch for its engineer (main changed CLAUDE.md, which engineers can't write); it finishes the conflicts in "
+    + 'version.txt'), JSON.stringify(lines))
+  fs.writeFileSync(path.join(wt2, 'version.txt'), 'v1\norders\ninvoices\n'); sh(wt2, 'add', 'version.txt'); sh(wt2, 'commit', '--no-edit', '-q')
+  const pr = await openPr(e2b); assert.equal(pr.isError, false, pr.text) // main's CLAUDE.md isn't the branch's change: no Protected files refusal
+  assert.equal((await merge(t2)).status, 200)
+  assert.deepEqual([fs.readFileSync(path.join(dir, 'version.txt'), 'utf8'), fs.readFileSync(path.join(dir, 'CLAUDE.md'), 'utf8')], ['v1\norders\ninvoices\n', '# rules from the user\n'])
+  assert.equal((await hq.state()).attention.filter((a: any) => a.ticket_id === t2.id && a.kind === 'protected_files').length, 0)
+  // open_pr on a branch main moved under: HQ starts the merge there too, and says so
+  await commit(wtOf(dir, t3), 'v1\nbilling\n')
+  const p3 = await openPr(e3); assert.equal(p3.isError, true)
+  assert.match(p3.text, /^hq\/c556\/T-03-billing conflicts with main in version\.txt: main has moved on\. HQ started merging main into your branch for you, because main changed CLAUDE\.md/)
+  assert.ok(fs.existsSync(sh(wtOf(dir, t3), 'rev-parse', '--git-path', 'MERGE_HEAD')))
+  for (const e of [e2b, e3]) await hq.api(`agents/${e.id}/stop`, {})
+  await hq.api('settings', { key: 'concurrency_cap', value: 10 })
+})

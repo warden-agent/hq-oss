@@ -51,12 +51,18 @@ const env = (): NodeJS.ProcessEnv => {
 export const readerSettings = (dirs: string[]): Record<string, unknown> => ({ permissions: { disableBypassPermissionsMode: 'disable', disableAutoMode: 'disable',
   blockReadsOutsideWorkingDirectories: true, deny: secretReadRules(dirs) } })
 const valueOf = (args: string[], name: string): string | undefined => { const i = args.lastIndexOf(name); return i >= 0 ? args[i + 1] ?? '' : undefined }
-/** A call's flags as HQ runs them: every call names its tools (with no `--tools`, Claude Code gives it all of them, Bash and Edit too), and one that has any
- *  of Claude Code's own (not just MCP tools, `--tools ''`) gets readerSettings for its folder and its --add-dir folders, here, where no caller can leave it
+/** Bug 574: the session gets only the MCP servers HQ names (`--mcp-config`), none of the user's (~/.claude.json, a project's .mcp.json, a plugin's) and
+ *  no claude.ai connectors. Real 2.1.322 (2026-12-04, connections logged through a local proxy): a session without --strict-mcp-config fetches the
+ *  user's claude.ai connector list from mcp-proxy.anthropic.com at start, in -p too, even with CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC; with it, it
+ *  never connects there. Every agent (agents.ts launchAgent) and every one-off call starts this way. */
+export const strictMcp = (args: string[]): boolean => args.includes('--strict-mcp-config') && valueOf(args, '--mcp-config') !== undefined
+/** A call's flags as HQ runs them: every call names its MCP servers (strictMcp) and its tools (with no `--tools`, Claude Code gives it all of them, Bash
+ *  and Edit too), and one that has any of Claude Code's own (not just MCP tools, `--tools ''`) gets readerSettings for its folder and its --add-dir folders, here, where no caller can leave it
  *  out. A string: why HQ won't make the call. */
 export function callArgs(args: string[], dir: string): string[] | string {
   const tools = valueOf(args, '--tools')
   if (tools === undefined) return 'HQ\'s call to Claude Code named no tools'
+  if (!strictMcp(args)) return 'HQ\'s call to Claude Code didn\'t name its MCP servers'
   if (!tools.trim()) return args
   if (args.includes('--settings')) return 'HQ\'s call to Claude Code with file tools came with settings of its own'
   return [...args, '--settings', JSON.stringify(readerSettings([dir, ...args.flatMap((a, i) => a === '--add-dir' && args[i + 1] ? [args[i + 1]!] : [])]))]

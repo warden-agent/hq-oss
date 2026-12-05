@@ -5,8 +5,9 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { execFileSync, spawn } from 'node:child_process'
-import { boundTo, groupsUnder, inTestCopy, killUnder, lineOf, listenersUnder, listenPorts, lstartMs, pgidOf, pidsUnder, portHolder, portHolders, psEnv, sameGroup, stillThere, whoAnswers,
-  whose } from './procs.ts'
+import { once } from 'node:events'
+import { boundTo, groupsUnder, inFolder, inTestCopy, killUnder, lineOf, listenersUnder, listenPorts, lstartMs, markedIn, pgidOf, pidsUnder, portHolder, portHolders, psEnv, sameGroup, stillThere,
+  sweepMarked, whoAnswers, whose } from './procs.ts'
 
 test('lstartMs (Bug 319): ps\'s date for a process, in UTC; anything else is no date', () => {
   const f = (s: string) => lstartMs(s.trim().split(/\s+/))
@@ -89,6 +90,18 @@ test('listenersUnder (Bug 226): a server working in the folder is found with its
   assert.deepEqual(await listenersUnder(path.join(dir, 'nope')), [])
 })
 
+test('inFolder (Bug 576): a folder given through a linked folder above it matches by its real path too; a folder that is itself a link never names its target', (t) => {
+  const base = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'hq-576-'))), link = path.join(base, 'link'), wt = path.join(base, 'repo', 'wt')
+  t.after(() => fs.rmSync(base, { recursive: true, force: true }))
+  fs.mkdirSync(wt, { recursive: true }); fs.symlinkSync(path.join(base, 'repo'), link); fs.mkdirSync(path.join(base, 'home'))
+  const viaLink = inFolder(path.join(link, 'wt'))
+  assert.ok(viaLink(wt) && viaLink(path.join(wt, 'src')) && viaLink(path.join(link, 'wt')), 'by its real path and as given')
+  assert.ok(!viaLink(`${wt}2`) && !viaLink(path.join(base, 'repo')) && !viaLink(undefined), 'not a sibling with the same prefix, the folder above, or no folder')
+  fs.symlinkSync(path.join(base, 'home'), path.join(base, 'repo', 'swapped')) // a checkout swapped for a link (Bug 509)
+  assert.ok(!inFolder(path.join(base, 'repo', 'swapped'))(path.join(base, 'home')), 'where the link points is not the folder')
+  assert.deepEqual(pidsUnder(`p7\nfcwd\nn${wt}\np8\nfcwd\nn${base}/home\n`, path.join(link, 'wt')), [7])
+})
+
 test('boundTo (Bug 357): a listener, a socket bound without listening, the near end of a connection from the port; not a client of the port', () => {
   const listing = ['p30', 'cnode-MainThread', 'f20', 'n*:7545', 'f21', 'n127.0.0.1:7545->127.0.0.1:50001', // a listener and a connection it took
     'p31', 'cPython', 'f3', 'n127.0.0.1:7545', // bound, not listening (lsof says CLOSED)
@@ -168,7 +181,7 @@ test('for real (Bug 537): killUnder stops the leftover server in the folder; the
   t.after(() => { for (const g of groups) { try { process.kill(-g, 'SIGKILL') } catch { /* gone */ } } fs.rmSync(base, { recursive: true, force: true }) })
   const childOf = async (ppid: number) => {
     for (const end = Date.now() + 10_000; Date.now() < end; await new Promise((r) => setTimeout(r, 20))) {
-      const f = execFileSync('ps', ['-axo', 'pid=,ppid=']).toString().split('\n').map((l) => l.trim().split(/\s+/).map(Number)).find((x) => x[1] === ppid)
+      const f = execFileSync('ps', ['-axo', 'pid=,ppid='], { maxBuffer: 1 << 26 }).toString().split('\n').map((l) => l.trim().split(/\s+/).map(Number)).find((x) => x[1] === ppid)
       if (f) return f[0]!
     }
     throw new Error(`no child of ${ppid}`)
@@ -195,4 +208,48 @@ test('for real (Bug 537): killUnder stops the leftover server in the folder; the
   assert.ok(!alive(server), 'the leftover server stopped')
   assert.ok(alive(editor.pid!) && alive(server2), 'the editor and its child are left'); assert.ok(alive(pty.pid), 'the shell with a terminal is left')
   assert.ok(alive(nextDoor.pid!), 'the folder next door is not inside')
+})
+
+test('markedIn (Bug 547): the user\'s processes whose environment (or arguments) carry a run\'s mark; never another user\'s, HQ itself, or a mark of another shape', () => {
+  const m = (b: number) => `HQRUN_MARK=${b}-0123456789abcdef`
+  const listing = [`  10 501 node x.js PATH=/usr/bin ${m(7)} HOME=/h`, `11 501 /bin/sh -c sleep ${m(8)}`, `12 502 node y.js ${m(7)}`, `13 501 node z.js HQRUN_MARK=7-0123`,
+    `14 501 node w.js XHQRUN_MARK=7-0123456789abcdef`, `15 501 node self.js ${m(7)}`, `16 501 node v.js ${m(7)}x`, 'garbage', ''].join('\n')
+  assert.deepEqual(markedIn(listing, 501, () => true, 15), [10, 11])
+  assert.deepEqual(markedIn(listing, 501, (b) => b === 8, 15), [11])
+  assert.deepEqual(markedIn(listing, 501, (_b, mark) => mark === '7-0123456789abcdef', 15), [10])
+})
+test('sweepMarked (Bug 547): ends the marked processes of a backend that is gone, at start-up; this backend\'s only as it goes down', {
+  skip: process.platform !== 'darwin' && 'macOS only (bubblewrap ends a run\'s processes with it on Linux)' }, async () => {
+  const dead = spawn('true'); await once(dead, 'exit')
+  const tag = `b547s-${process.pid}-${Date.now()}`, idle = 'setInterval(() => {}, 1000)'
+  const start = (backend: number, name: string) => {
+    const p = spawn(process.execPath, ['-e', idle, `${tag}-${name}`], { detached: true, stdio: 'ignore', env: { ...process.env, HQRUN_MARK: `${backend}-0123456789abcdef` } })
+    return { p, exit: once(p, 'exit', { signal: AbortSignal.timeout(10_000) }).catch(() => null) } // the asserts after it say what didn't end
+  }
+  const gone = start(dead.pid!, 'gone'), ours = start(process.pid, 'ours')
+  const live = (pid: number) => !/^Z/.test(execFileSync('ps', ['-o', 'stat=', '-p', String(pid)], { encoding: 'utf8' }).trim() || 'Z') // gone, or a zombie: ended
+  try {
+    assert.ok(sweepMarked() >= 1); await gone.exit
+    assert.equal(gone.p.signalCode, 'SIGKILL', 'a dead backend\'s run\'s program'); assert.equal(live(ours.p.pid!), true, 'this backend\'s, at start-up')
+    assert.ok(sweepMarked({ all: true }) >= 1); await ours.exit; assert.equal(ours.p.signalCode, 'SIGKILL', 'this backend\'s, as it goes down')
+  } finally { for (const x of [gone, ours]) { try { x.p.kill('SIGKILL') } catch { /* gone */ } } }
+})
+
+test('for real (Bug 576): killUnder given a folder through a link (a project under /tmp on a Mac) stops what runs there; a folder that is a link is left alone', async (t) => {
+  const base = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'hq-576-'))), link = path.join(base, 'link'), wt = path.join(base, 'repo', 'wt')
+  fs.mkdirSync(wt, { recursive: true }); fs.mkdirSync(path.join(base, 'home')); fs.symlinkSync(path.join(base, 'repo'), link)
+  fs.symlinkSync(path.join(base, 'home'), path.join(base, 'repo', 'swapped'))
+  const tag = `576.${process.pid}`, groups: number[] = [], alive = (pid: number) => { try { process.kill(pid, 0); return true } catch { return false } }
+  t.after(() => { for (const g of groups) { try { process.kill(-g, 'SIGKILL') } catch { /* gone */ } } fs.rmSync(base, { recursive: true, force: true }) })
+  const left = spawn('sleep', [`${tag}1`], { cwd: wt, detached: true, stdio: 'ignore' }); groups.push(left.pid!)
+  const users = spawn('sleep', [`${tag}2`], { cwd: path.join(base, 'home'), detached: true, stdio: 'ignore' }); groups.push(users.pid!)
+  const cwds = () => { try { return execFileSync('lsof', ['-a', '-d', 'cwd', '-p', `${left.pid},${users.pid}`, '-Fpn']).toString() } catch { return '' } }
+  for (const end = Date.now() + 10_000; pidsUnder(cwds(), base).length < 2;) {
+    assert.ok(Date.now() < end, 'lsof never showed both programs'); await new Promise((r) => setTimeout(r, 20))
+  }
+  assert.deepEqual(await killUnder(path.join(base, 'repo', 'swapped')), [], 'a folder swapped for a link: what it points to is not HQ\'s')
+  assert.ok(alive(users.pid!))
+  assert.deepEqual(await killUnder(path.join(link, 'wt')), [left.pid], 'the program in the folder, found though the path HQ gave goes through a link')
+  for (const end = Date.now() + 5000; alive(left.pid!) && Date.now() < end;) await new Promise((r) => setTimeout(r, 50))
+  assert.ok(!alive(left.pid!), 'it stopped'); assert.ok(alive(users.pid!), 'the program where the link points is left')
 })

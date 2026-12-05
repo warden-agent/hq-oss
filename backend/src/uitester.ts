@@ -11,7 +11,8 @@
 //    Each scenario starts in a new browser, which remembers nothing of the one before: HQ closes it itself (uitestbrowser.mjs, Bug 453).
 // 4. HQ turns what the browser ran into replayable steps, keeps each scenario's log, and the findings with their steps, in its own folder for the project.
 // 5. With a test setup (Part 3), the app runs under HQ's recorder instead: its production start on the setup's seed, every API call, server line and data
-//    change written down per scenario, kept next to the scenario's log as <id>.rec/ for the backend checker (Part 5). The tester sees none of it.
+//    change written down per scenario, kept next to the scenario's log as <id>.rec/ for the backend checker (Part 5). The tester sees none of it. HQ
+//    writes those files itself, from the recorder's signed lines (Bug 541, recsink.ts): only the snapshots of the app's data come from the checkout.
 // macOS only for now: on Linux the browser's sandbox would need the app in the same network namespace, which isn't built.
 // Spike on the real 2.1.322, 2026-11-17: Playwright MCP 0.0.84 under HQ's sandbox; refused tools are off the tester's list; file:// and other ports refused;
 // hooks given with --settings run with --setting-sources ''; a hook's deny holds. One small scenario: 10 s, about 30,000 tokens.
@@ -36,10 +37,12 @@ import {
   type Scenario, type ScenarioResult, type Step, type UiTest,
 } from './uitesterrules.ts'
 import type { Criterion } from './criteria.ts'
-import { asObject, asPort, isPort, shq } from './util.ts'
-import { copyPlain, ownFolder, plainUnder, readPlain, writePlain } from './safefs.mjs'
+import { asObject, asPort, isPort, shq, startIn } from './util.ts'
+import { copyPlain, ownFolder, readPlain, writePlain } from './safefs.mjs'
 import { scrub, scrubDeep } from './secrets.ts'
 import { CONTROL_HEADER, newKey, resultReader, type ResultReader } from './resultline.mjs'
+import { recordingSink, type RecordingSink } from './recsink.ts'
+import { callHost } from './hostcall.mjs'
 
 const HOST = path.join(import.meta.dirname, 'uitesthost.mjs'), TOOLS = path.join(import.meta.dirname, 'uitestmcp.mjs'), RELAY = path.join(import.meta.dirname, 'uitestbrowser.mjs')
 /** The browser relay's socket, in the browser's own folder (short: a socket's path may be 104 bytes at most). The scenario tools ask on it. */
@@ -136,9 +139,14 @@ export async function runUiTest(o: RunInput): Promise<UiTest | 'stopped'> {
     const sessions = Math.ceil(scenarios.length / PER_SESSION) // the host's time limit: every session's, and the app's start
     // Under the recorder the start is the setup's: its seed command first, and a production build when it has one (the recorder's own limits for each)
     const startMs = HOST_START_MS + ('record' in rec ? SEED_MS + (rec.record.parts.some((x) => x.build) ? BUILD_MS : 0) : 0)
-    const said = hostWords(), header = controlHeader(dir, said.token), host = runSandboxed(wt, `exec ${shq(process.execPath)} ${shq(HOST)} ${shq(JSON.stringify(spec))}`,
+    const ids = new Set(scenarios.map((s) => s.id)), recIn = (id: string): string => path.join(dir, `${id}.rec`)
+    const said = hostWords((tag) => ids.has(tag) ? recIn(tag) : null)
+    const header = controlHeader(dir, said.token), host = runSandboxed(wt, `exec ${shq(process.execPath)} ${shq(HOST)} ${shq(JSON.stringify(spec))}`,
       { network: false, timeoutMs: SESSION_MS * sessions + startMs, signal: hostStop.signal, block: blocked(plan), input: said.input, onStdout: said.take })
     const tmp = browserRoot()
+    // Bug 551: a host that ended (the app under test can end it) is never started again for this run: no session is paid for after it
+    let hostGone = false; void host.then(() => { hostGone = true })
+    const GONE = 'HQ\'s tester host had stopped; the app under test may have ended it'
     try {
       const up = await hostUp(said, signal, startMs)
       if (up === 'stopped') return 'stopped'
@@ -148,6 +156,7 @@ export async function runUiTest(o: RunInput): Promise<UiTest | 'stopped'> {
       const unrecorded = setup ? null : 'why' in rec ? rec.why : `the app didn't start on its test setup (${up.unrecorded ?? 'no reason given'})`
       for (let i = 0, n = 0; i < scenarios.length; i += PER_SESSION, n++) {
         const batch = scenarios.slice(i, i + PER_SESSION), b = path.join(tmp, `b${n}`)
+        if (hostGone) { for (const s of batch) results.push(writeResult(dir, resultOf(s, said, origin, news.ids, GONE))); continue }
         for (const d of ['empty', 'home', 'out']) fs.mkdirSync(path.join(b, d), { recursive: true })
         const scenarioTools = { type: 'stdio', command: process.execPath, args: toolsArgs({ ctrl: up.ctrl, header, ids: batch.map((s) => s.id), ask: askSocket(b) }) }
         const mcp = { browser: browserServer(b, up.port, o.repoPath, exe), uitest: scenarioTools }
@@ -162,12 +171,12 @@ export async function runUiTest(o: RunInput): Promise<UiTest | 'stopped'> {
         // The host couldn't reset the app for a scenario and told the tester to stop: that's why the rest weren't run, not the session's end (Bug 170)
         const reset = resetFailed(said)
         for (const s of batch) {
-          const res = resultOf(s, said, origin, news.ids, reset ? `HQ couldn't reset the app: ${reset}`
+          const res = resultOf(s, said, origin, news.ids, reset ? `HQ couldn't reset the app: ${reset}` : hostGone ? GONE
             : c.kind === 'error' ? `the session ended early (${c.why})` : 'the session ended before it')
-          if (setup && res.outcome !== 'not_run' && keepRecording(path.join(out, 'rec', s.id), path.join(dir, `${s.id}.rec`), path.join(b, 'out'), setup, s, ranOf(s, said, origin), wt)) {
+          if (setup && res.outcome !== 'not_run' && keepRecording(said, s, path.join(out, 'rec', s.id), recIn(s.id), path.join(b, 'out'), setup, ranOf(s, said, origin), wt)) {
             res.recording = recordingId(o.runId, s.id)
-          }
-          results.push(res); fs.writeFileSync(path.join(dir, `${s.id}.json`), JSON.stringify(res, null, 1))
+          } else fs.rmSync(recIn(s.id), { recursive: true, force: true }) // what HQ wrote of it, when it isn't kept
+          results.push(writeResult(dir, res))
         }
       }
       pruneRecordings(o.repoId)
@@ -177,7 +186,7 @@ export async function runUiTest(o: RunInput): Promise<UiTest | 'stopped'> {
         scenarios: results.map((x) => ({ id: x.scenario.id, kind: x.scenario.kind, title: x.scenario.title, outcome: x.outcome, actions: x.steps.length, ...(x.why ? { why: x.why } : {}),
           ...(x.scenario.criteria?.length ? { criteria: x.scenario.criteria } : {}) })) }
     } finally {
-      signal.removeEventListener('abort', stop); stop(); await host
+      signal.removeEventListener('abort', stop); stop(); await host; said.sink.close()
       fs.rmSync(tmp, { recursive: true, force: true }); fs.rmSync(header, { force: true })
     }
   })
@@ -197,18 +206,22 @@ function browserServer(b: string, port: number, project: string, exe: string): {
     '--viewport-size', '1280x800', '--allowed-origins', `http://localhost:${port}`, '--block-service-workers', '--image-responses', 'allow']
   const run = `cd ${shq(path.join(b, 'empty'))} && exec ${[process.execPath, RELAY, askSocket(b), process.execPath, MCP_CLI(), ...flags].map(shq).join(' ')}`
   // Chromium's own sandbox is off (--no-sandbox): macOS refuses a sandbox inside a sandbox, and the page then crashes at once (spike). HQ's holds.
-  return { type: 'stdio', command: '/usr/bin/env', args: ['-i', ...Object.entries(env).map(([k, v]) => `${k}=${v}`), '/usr/bin/sandbox-exec', '-p', browserProfile(b, port, project),
-    '/bin/sh', '-c', run] }
+  // Bug 575: from its empty folder, whatever folder Claude Code is in
+  return { type: 'stdio', ...startIn(path.join(b, 'empty'), { command: '/usr/bin/env', args: ['-i', ...Object.entries(env).map(([k, v]) => `${k}=${v}`), '/usr/bin/sandbox-exec',
+    '-p', browserProfile(b, port, project), '/bin/sh', '-c', run] }) }
 }
 
 type Up = { started: boolean; why?: string; ctrl: number; port: number; recorded?: boolean; unrecorded?: string }
-/** Keeps a scenario's recording in HQ's folder: the recorder's logs as the host left them (`from`, in the checkout, which goes), the page's console errors
- *  from the browser tools' own log (`browserOut`), and the timeline built from them. False when there is nothing to keep. Sandboxed code wrote `from`: only
- *  its plain files and folders are kept, and only when no folder between `under` (the checkout) and it is a link (Bug 484). */
-function keepRecording(from: string, to: string, browserOut: string, setup: TestSetup, s: Scenario, ran: Map<number, string> = new Map(), under = from): boolean {
+/** Keeps a scenario's recording in HQ's folder `to`: the recorder's lines, which HQ wrote there as the host told them (Bug 541), only when every one the
+ *  host said the scenario had came; the snapshots of the app's data from the host's folder `from` (in the checkout, which goes), only when each still has
+ *  the hash the recorder told; the page's console errors from the browser tools' own log (`browserOut`); and the timeline built from them. False when there
+ *  is nothing to keep, or nothing HQ can trust. Sandboxed code wrote `from`: only its plain files and folders are kept, and only when no folder between
+ *  `under` (the checkout) and it is a link (Bug 484). */
+function keepRecording(said: Said, s: Scenario, from: string, to: string, browserOut: string, setup: TestSetup, ran: Map<number, string> = new Map(), under = from): boolean {
   try {
-    if (!plainUnder(under, path.join(from, 'actions.jsonl'))) return false
-    fs.rmSync(to, { recursive: true, force: true }); copyPlain(from, to, { under })
+    if (!said.sink.complete(s.id, asObject(said.reader.last(`scenario/${s.id}`)).rec) || !fs.existsSync(path.join(to, 'actions.jsonl'))) return false
+    fs.rmSync(path.join(to, 'snapshots'), { recursive: true, force: true }); copyPlain(path.join(from, 'snapshots'), path.join(to, 'snapshots'), { under })
+    if (!said.sink.snapshotsHold(s.id, to, setup.snapshot)) return false
     // Each action under the name of what the browser ran for it ("click button Add"), which the host couldn't know when it stamped the action's start
     if (ran.size) {
       const marks = readPlain(path.join(to, 'actions.jsonl')).split('\n').filter(Boolean).map((l) => JSON.parse(l) as { label: string; action: number })
@@ -254,13 +267,14 @@ function hostFolder(wt: string): string {
 /** What the host tells HQ (uitesthost.mjs `tell`): signed lines of its own stdout (resultline.mjs), which nothing it starts can write to, with a key it reads
  *  on its stdin. Never a file in the checkout, which the commit under test, its installs and the app can all write (Bugs 486, 501). `input`: for its stdin,
  *  the key and the run's control token (Bug 516: what every call to the host shows, which the app beside it never sees); `take` gets its stdout as it
- *  comes; `first` is its first word ('up'); `reader` has the rest: each scenario as it ended, a reset that failed. */
-type Said = { key: string; token: string; input: string; take: (s: string) => void; first: () => unknown; reader: ResultReader }
-function hostWords(): Said {
-  const key = newKey(), token = newKey(), reader = resultReader(key)
-  return { key, token, input: `${key}\n${token}\n`, take: reader.feed, first: () => reader.last('up'), reader }
+ *  comes; `first` is its first word ('up'); `reader` has the rest: each scenario as it ended, a reset that failed. `sink` writes the recordings' lines
+ *  (Bug 541) in HQ's folder `folderOf` names for each scenario. */
+type Said = { key: string; token: string; input: string; take: (s: string) => void; first: () => unknown; reader: ResultReader; sink: RecordingSink }
+function hostWords(folderOf: (tag: string) => string | null = () => null): Said {
+  const key = newKey(), token = newKey(), sink = recordingSink(folderOf), reader = resultReader(key, (kind, v) => { if (kind === 'rec') sink.take(v) })
+  return { key, token, input: `${key}\n${token}\n`, take: reader.feed, first: () => reader.last('up'), reader, sink }
 }
-/** Bug 516: the run's control token, as the header line its callers outside the sandbox send (the tester's hooks with `curl -H @<file>`, its scenario tools),
+/** Bug 516: the run's control token, as the header line its callers outside the sandbox send (the tester's hooks, uitesthook.mjs, and its scenario tools),
  *  in a file of the owner's only in `dir`, HQ's own folder for the run, which no sandboxed run or browser of HQ's can read (testrun.ts hiddenPaths: all of
  *  HQ's home). Not on a command line nor in an environment, which sandboxed code can read of another process. Removed as the run ends. */
 function controlHeader(dir: string, token: string): string {
@@ -269,9 +283,9 @@ function controlHeader(dir: string, token: string): string {
 /** A session is over: the host tells HQ a scenario it left open (POST /close), answering how many lines it has said, and HQ reads that many before it reads
  *  what the session left. Stdout and the answer come on two channels, either first. A host that doesn't answer, or says less, is waited for no longer. */
 async function closeSession(ctrl: number, said: Said, signal: AbortSignal): Promise<void> {
-  const r = await fetch(`http://127.0.0.1:${asPort(ctrl, 'the tester\'s host')}/close`, { method: 'POST', body: '{}', headers: { [CONTROL_HEADER]: said.token },
-    signal: AbortSignal.timeout(10_000) })
-    .then((x) => x.json() as Promise<unknown>).catch(() => null)
+  // Bug 551: the token goes only to a host that proved it is this run's
+  const c = await callHost(asPort(ctrl, 'the tester\'s host'), 'close', '{}', { name: CONTROL_HEADER, value: said.token }, 10_000)
+  let r: unknown = null; if ('text' in c) { try { r = JSON.parse(c.text) } catch { /* no answer HQ can read */ } }
   const n = asObject(r).said; if (!Number.isSafeInteger(n)) return
   for (const t0 = Date.now(); said.reader.count() < (n as number) && Date.now() - t0 < 10_000 && !signal.aborted;) await new Promise((x) => setTimeout(x, 20))
 }
@@ -314,6 +328,8 @@ function keptOf(v: unknown): Kept | null {
   })
   return log.every((e) => e) ? { log: log as Logged[], report: o.report ?? null } : null
 }
+/** A scenario's result, kept in the run's folder as it is told. */
+function writeResult(dir: string, res: ScenarioResult): ScenarioResult { fs.writeFileSync(path.join(dir, `${res.scenario.id}.json`), JSON.stringify(res, null, 1)); return res }
 /** A scenario as the host recorded it: its steps from the code the browser ran, its log, and what of the tester's report HQ keeps. `notRun`: why, when the
  *  host has nothing for it. */
 function resultOf(s: Scenario, said: Said, origin: string, ids: string[], notRun: string): ScenarioResult {

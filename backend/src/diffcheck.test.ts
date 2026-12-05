@@ -86,8 +86,8 @@ test('what the reader is shown: every changed file, then the branch\'s own diff 
 })
 test('the prompt: the criteria, the diff and the end of what the tests printed; a ticket with no criteria is read for bugs only', () => {
   const p = diffPrompt({ criteria: [{ id: 'A1', kind: 'backend', text: 'add(2, 3) gives 5.' }], diff: 'THE DIFF', test: 'npm test', output: `${'x'.repeat(3000)}\nℹ pass 2` })
-  assert.match(p, /^## Acceptance criteria\n- A1 \(behind the screen\): add\(2, 3\) gives 5\.\n\n## The changes, as a diff against the main branch\nTHE DIFF\n\n/)
-  assert.match(p, /THE DIFF\n\n## What the test run printed \(`npm test`, which passed\)\n…\nx+\nℹ pass 2\n$/)
+  assert.match(p, /^## Acceptance criteria\n- A1 \(behind the screen\): add\(2, 3\) gives 5\.\n\n## The changes, as a diff against the main branch\n```\nTHE DIFF\n```\n\n/)
+  assert.match(p, /THE DIFF\n```\n\n## What the test run printed \(`npm test`, which passed\)\n```\n…\nx+\nℹ pass 2\n```\n$/) // Bug 552: each in its fenced block
   assert.ok(p.length < 2300)
   const bare = diffPrompt({ criteria: [], diff: 'D', test: 'npm test', output: '' })
   assert.match(bare, /^## Acceptance criteria\n\(This ticket has no list of criteria: look for bugs only\.\)\n\n[\s\S]*\n\(nothing\)\n$/)
@@ -107,7 +107,7 @@ test('a read ends one of four ways: nothing found, findings that send it back, n
   const ok = await read('nothing to see'); assert.ok(ok !== 'stopped' && ok.state === 'ok', JSON.stringify(ok).slice(0, 300))
   assert.deepEqual(ok.why, ['it is a size M ticket']); assert.equal(ok.tokens, 1802)
   const c = calls().at(-1); assert.match(c.system, /^You are a second reader for a finished software ticket/); assert.equal(c.tools, '')
-  assert.ok(/## Acceptance criteria\n- A1 [\s\S]*\+nothing to see\n[\s\S]*## What the test run printed \(`npm test`, which passed\)\nℹ pass 2\n$/.test(c.prompt), c.prompt.slice(-400))
+  assert.ok(/## Acceptance criteria\n- A1 [\s\S]*\+nothing to see\n[\s\S]*## What the test run printed \(`npm test`, which passed\)\n```\nℹ pass 2\n```\n$/.test(c.prompt), c.prompt.slice(-400))
   const back = await read(say('send_back', ['A1', 'add() is never exported under that name.'], ['bug', 'add.js: add("2", 3) gives "23", not 5.'], ['style', 'Use a named function instead.']))
   assert.ok(back !== 'stopped' && back.state === 'sent_back'); assert.deepEqual(back.findings.map((f) => f.about), ['A1', 'bug']) // not about a criterion or a bug: dropped
   const bugs = await read(say('send_back', ['A1', 'There is no A1 on a ticket with no criteria.'], ['bug', 'add.js: add() with no arguments gives NaN.']), [])

@@ -4,8 +4,10 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { execFileSync } from 'node:child_process'
-import { AGENT_ENV, cleanStart, heldNames, keeps, QUIET, quietEnv, SANDBOX_HIDDEN, userNames } from './agentenv.ts'
+import http from 'node:http'
+import type { AddressInfo } from 'node:net'
+import { execFile, execFileSync } from 'node:child_process'
+import { AGENT_ENV, cleanStart, heldNames, keeps, LOCAL_HOSTS, localNoProxy, QUIET, quietEnv, SANDBOX_HIDDEN, userNames, withLocalHosts } from './agentenv.ts'
 import * as tmux from './tmux.ts'
 import { shellEnvNames } from './tmux.ts'
 
@@ -93,4 +95,46 @@ test('Bug 523: HQ sets none of Claude Code\'s switches for sending less by itsel
   assert.equal(started({ PATH: '/bin', DISABLE_TELEMETRY: '1' }, { HQ_AGENT_ID: 'eng-523' }).DISABLE_TELEMETRY, '1')
   assert.ok(QUIET.every((n) => keeps(n, {}, [])), 'every one is on the allow-list too')
   assert.ok(!QUIET.some((n) => SANDBOX_HIDDEN.includes(n)), 'none is a login: commands may see them')
+})
+
+test('Bug 557: an agent\'s NO_PROXY and no_proxy name this machine, the user\'s own entries first, and the proxy itself stays', () => {
+  const P = 'http://proxy.example:3128', L = '127.0.0.1,localhost,::1,[::1]'
+  const none = started({ PATH: '/bin', HTTP_PROXY: P, https_proxy: P })
+  assert.equal(none.NO_PROXY, L); assert.equal(none.no_proxy, L)
+  assert.equal(none.HTTP_PROXY, P); assert.equal(none.https_proxy, P); assert.equal(none.HQ_ENV_HELD, '') // what it must NOT change: the proxy, for the rest
+  const mine = started({ PATH: '/bin', HTTPS_PROXY: P, NO_PROXY: '.corp.example,10.0.0.0/8' })
+  assert.equal(mine.NO_PROXY, `.corp.example,10.0.0.0/8,${L}`); assert.equal(mine.no_proxy, `.corp.example,10.0.0.0/8,${L}`, 'the other spelling, from this one')
+  const both = started({ PATH: '/bin', NO_PROXY: 'a.example', no_proxy: 'b.example, localhost' })
+  assert.equal(both.NO_PROXY, `a.example,${L}`); assert.equal(both.no_proxy, 'b.example, localhost,127.0.0.1,::1,[::1]', 'each its own, no name twice')
+  assert.equal(started({ PATH: '/bin', NO_PROXY: L }).NO_PROXY, L, 'all there already: as it was')
+  assert.equal(started({ PATH: '/bin' }).NO_PROXY, L, 'no proxy at all: harmless, and right for a proxy set in Claude Code\'s own settings')
+  assert.equal(started({ PATH: '/bin', NO_PROXY: 'x' }, {}, ['NO_PROXY']).NO_PROXY, `x,${L}`, 'passed on by HQ_AGENT_ENV too')
+  assert.equal(started({ PATH: '/bin', NO_PROXY: '*' }).NO_PROXY, `*,${L}`)
+})
+
+test('Bug 557: launch.sh\'s bash and the backend\'s withLocalHosts give the same list', () => {
+  const cases = ['', 'a', 'a,', ' a , b ', 'localhost', '127.0.0.1, localhost', '[::1]', '::1,a', '*', 'LOCALHOST', '.x.example,10.0.0.0/8', 'a\nb', 'q"$x`y`']
+  for (const v of cases) assert.equal(started({ PATH: '/bin', NO_PROXY: v }).NO_PROXY, withLocalHosts(v), JSON.stringify(v))
+  assert.deepEqual(localNoProxy({ no_proxy: 'a' }), { NO_PROXY: 'a,127.0.0.1,localhost,::1,[::1]', no_proxy: 'a,127.0.0.1,localhost,::1,[::1]' })
+  assert.deepEqual(localNoProxy({}), { NO_PROXY: '127.0.0.1,localhost,::1,[::1]', no_proxy: '127.0.0.1,localhost,::1,[::1]' })
+  assert.equal(withLocalHosts(undefined), LOCAL_HOSTS.join(','))
+})
+
+test('Bug 557: behind a proxy, curl from an agent\'s launch.sh reaches 127.0.0.1 itself, and goes through the proxy for anything else', async (t) => {
+  try { execFileSync('curl', ['--version'], { stdio: 'ignore' }) } catch { t.skip('no curl here'); return }
+  const seen: string[] = [], hq: string[] = []
+  const listen = (s: http.Server) => new Promise<number>((r) => s.listen(0, '127.0.0.1', () => r((s.address() as AddressInfo).port)))
+  const proxy = http.createServer((q, s) => { seen.push(`${q.method} ${q.url}`); s.writeHead(502).end() })
+  proxy.on('connect', (q, sock) => { seen.push(`CONNECT ${q.url}`); sock.end('HTTP/1.1 502 Bad Gateway\r\n\r\n') })
+  const own = http.createServer((q, s) => { hq.push(q.url!); s.end('{}') })
+  const [pp, hp] = [await listen(proxy), await listen(own)]
+  try {
+    const file = path.join(root, 'launch-557.sh'), P = `http://127.0.0.1:${pp}`
+    const cmd = `curl -s -m 5 -X POST http://127.0.0.1:${hp}/hooks; curl -s -m 5 http://localhost:${hp}/mod/next; curl -s -m 5 http://outside.example/; curl -s -m 5 https://outside.example/`
+    fs.writeFileSync(file, ['#!/bin/bash', ...cleanStart([], `/bin/sh -c '${cmd}'`, [])].join('\n') + '\n')
+    const env = { PATH: process.env.PATH ?? '/usr/bin:/bin', HTTP_PROXY: P, HTTPS_PROXY: P, http_proxy: P, https_proxy: P, ALL_PROXY: P, all_proxy: P }
+    await new Promise<void>((resolve, reject) => execFile('/bin/bash', [file], { env }, (e) => e && typeof e.code !== 'number' ? reject(e) : resolve()))
+    assert.deepEqual(hq, ['/hooks', '/mod/next'], 'HQ heard both, straight')
+    assert.deepEqual(seen, ['GET http://outside.example/', 'CONNECT outside.example:443'], 'the proxy got the rest, and nothing for this machine')
+  } finally { proxy.close(); own.close() }
 })

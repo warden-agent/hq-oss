@@ -7,7 +7,7 @@ import { db, getSetting, one, q, run, now, setSetting } from './db.ts'
 import { bus, emit, patch, type Patch } from './events.ts'
 import { id, sha, shq } from './util.ts'
 import * as tmux from './tmux.ts'
-import { buildMcp, buildSettings, modeOf, roleFlags, rolePromptPath, HOOK_HEADER_FILE, hookHeaderLine, TOKEN_HEADER, type Role } from './roles.ts'
+import { buildMcp, buildSettings, makeProtectedParents, modeOf, roleFlags, rolePromptPath, HOOK_HEADER_FILE, hookHeaderLine, TOKEN_HEADER, type Role } from './roles.ts'
 import { resolveEndedAgent, resolveKind } from './attention.ts'
 import { settleEnded } from './allowhosts.ts'
 import { checkClaude } from './claudecheck.ts'
@@ -110,10 +110,15 @@ export async function launchAgent(spec: LaunchSpec): Promise<Agent> {
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 })
   fs.writeFileSync(path.join(dir, 'token'), token, { mode: 0o600 })
   fs.writeFileSync(path.join(dir, HOOK_HEADER_FILE), hookHeaderLine(token), { mode: 0o600 }) // what the SessionStart hook sends (Bug 87)
-  fs.writeFileSync(path.join(dir, 'settings.json'), JSON.stringify(buildSettings(spec.role, token, { agentDir: dir, repoId: spec.repoId, repoPath: spec.cwd, worktreeName: spec.worktreeName, repoAllowlist: spec.repoAllowlist, editOverrides: spec.editOverrides, localOnly: spec.localOnly, addDirs: spec.addDirs, localPorts: spec.localPorts }), null, 2), { mode: 0o600 })
+  // Bug 563: before Claude Code reads its sandbox rules, which keep it from making `.github` itself
+  const unmade = (spec.role === 'engineer' || spec.role === 'launcher') && spec.worktreeName ? makeProtectedParents(spec.cwd, spec.worktreeName, spec.editOverrides) : []
+  const tmp = agentTmp(agentId) // made in the same tick as the agent's row below: a sweep never sees one without the other
+  fs.writeFileSync(path.join(dir, 'settings.json'), JSON.stringify(buildSettings(spec.role, token, { agentDir: dir, repoId: spec.repoId, repoPath: spec.cwd, worktreeName: spec.worktreeName,
+    repoAllowlist: spec.repoAllowlist, editOverrides: spec.editOverrides, localOnly: spec.localOnly, addDirs: spec.addDirs, localPorts: spec.localPorts, tmpDir: tmp ?? undefined }), null, 2),
+  { mode: 0o600 })
   fs.writeFileSync(path.join(dir, 'mcp.json'), JSON.stringify(buildMcp(path.join(dir, 'token')), null, 2), { mode: 0o600 })
   fs.writeFileSync(path.join(dir, 'prompt.md'), spec.launchPrompt)
-  const sessionId = randomUUID(), tmp = agentTmp(agentId) // made in the same tick as the agent's row below: a sweep never sees one without the other
+  const sessionId = randomUUID()
   const env: Record<string, string> = { HQ_AGENT_ID: agentId, HQ_BACKEND: `http://127.0.0.1:${PORTS.hooks}`, HQ_TOKEN_FILE: path.join(dir, 'token'), DISABLE_AUTOUPDATER: '1', CLAUDE_CODE_ENABLE_TODO_TOOLS: '1',
     ...quietEnv(), ...SESSION_TRUST, ...(tmp ? { CLAUDE_CODE_TMPDIR: tmp } : {}), ...spec.extraEnv }
   const flags = ['--session-id', sessionId, '--name', spec.displayName, '--settings', path.join(dir, 'settings.json'), '--strict-mcp-config', '--mcp-config', path.join(dir, 'mcp.json'),
@@ -138,11 +143,13 @@ export async function launchAgent(spec: LaunchSpec): Promise<Agent> {
     lost(agentId, { launch: String(e) }); throw e // a launch that never started doesn't count against the parallel limit
   }
   const tk = newToken(); fs.writeFileSync(path.join(dir, 'tmux-token'), tk, { mode: 0o600 })
-  await tmux.setHook(tmuxName(agentId), 'client-attached', `curl -s -m 2 -X POST http://127.0.0.1:${PORTS.hooks}/tmux/${agentId}/${tk}/attached`)
-  await tmux.setHook(tmuxName(agentId), 'client-detached', `curl -s -m 2 -X POST http://127.0.0.1:${PORTS.hooks}/tmux/${agentId}/${tk}/detached`)
+  // Bug 557: tmux runs these with its server's environment (the user's shell, a proxy and all): never through a proxy
+  const told = (what: string) => `curl -s -m 2 --noproxy 127.0.0.1 -X POST http://127.0.0.1:${PORTS.hooks}/tmux/${agentId}/${tk}/${what}`
+  await tmux.setHook(tmuxName(agentId), 'client-attached', told('attached'))
+  await tmux.setHook(tmuxName(agentId), 'client-detached', told('detached'))
   // Bug 494: what it started without, by name, so a tool that fails for want of one has its reason on the agent's Events tab
   const held = await tmux.paneEnvNames(tmuxName(agentId)).then((names) => heldNames(Object.fromEntries(names.map((n) => [n, '1'])), Object.keys(env)), () => [])
-  emit({ agentId, source: 'system', kind: 'agent.launched', payload: { role: spec.role, model: spec.model, cwd: spec.cwd, sessionId, claude, held } })
+  emit({ agentId, source: 'system', kind: 'agent.launched', payload: { role: spec.role, model: spec.model, cwd: spec.cwd, sessionId, claude, held, ...(unmade.length ? { unmade } : {}) } })
   const a = getAgent(agentId)!; patch('agent', agentId, pageAgent(a)); return a
 }
 

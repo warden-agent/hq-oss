@@ -10,7 +10,7 @@ import http from 'node:http'
 import net from 'node:net'
 import os from 'node:os'
 import path from 'node:path'
-import { startMod, type ModHost } from '../e2e/modhost.ts'
+import { startMod, type ModHost, type ModState } from '../e2e/modhost.ts'
 import { proofOf } from './hqhello.mjs'
 
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'hq-mod-')), KEY = 'ab'.repeat(32)
@@ -30,14 +30,14 @@ const until = async <T>(what: string, fn: () => T | undefined | false, ms = 5000
 }
 type Ask = { answer: (body: object, status?: number) => void; drop: () => void }
 /** A stand-in for HQ's hooks server. Each `next` waits in `asks` until the test answers or drops it; the mod's events land in `events`.
- *  `seen`: every request but a hello, as `<url> <X-HQ-Token>`. With `impostor` on it answers hellos without HQ's key (a program on HQ's port). */
+ *  `seen`: every request but a hello, as `<url> <X-HQ-Token>`. With `impostor` on it answers hellos without HQ's key (a program on HQ's port), counted in `fooled`. */
 async function hqStub() {
-  const asks: Ask[] = [], events: any[] = [], seen: string[] = [], o = { impostor: false }
+  const asks: Ask[] = [], events: any[] = [], seen: string[] = [], o = { impostor: false, fooled: 0 }
   const srv = http.createServer((req, res) => {
     let body = ''; req.on('data', (c) => { body += c }); req.on('end', () => {
       const json = (b: object, status = 200): void => { res.writeHead(status, { 'content-type': 'application/json' }); res.end(JSON.stringify(b)) }
       const n = /^\/hello\?n=([0-9a-f]+)$/.exec(req.url ?? '')?.[1]
-      if (n) return json({ proof: proofOf(o.impostor ? 'cd'.repeat(32) : KEY, 'hooks', n) })
+      if (n) { if (o.impostor) o.fooled++; return json({ proof: proofOf(o.impostor ? 'cd'.repeat(32) : KEY, 'hooks', n) }) }
       seen.push(`${req.url} ${String(req.headers['x-hq-token'])}${o.impostor ? ' (to the impostor)' : ''}`)
       if (req.headers['x-hq-token'] !== 'tok-1') return json({ error: 'bad token' }, 403)
       if (req.url === '/mod/next?wait=15000') { asks.push({ answer: json, drop: () => req.socket.destroy() }); return }
@@ -51,8 +51,8 @@ async function hqStub() {
     /** The mod's nth `next`, once it has arrived. */
     ask: (n: number): Promise<Ask> => until(`the mod's ask ${n}`, () => asks[n - 1]) }
 }
-async function modOn(url: string, submit: (text: string) => Promise<unknown> = async () => {}, file = tokenFile): Promise<ModHost> {
-  const mod = await startMod({ backend: url, agentId: 'eng-1', tokenFile: file, submit }); ends.push(mod.stop); return mod
+async function modOn(url: string, submit: (text: string) => Promise<unknown> = async () => {}, file = tokenFile, state?: ModState | null): Promise<ModHost> {
+  const mod = await startMod({ backend: url, agentId: 'eng-1', tokenFile: file, submit, state }); ends.push(mod.stop); return mod
 }
 /** Once the mod has dealt with `n` asks: how many it has sent. Anything it does about an answer, it does before this returns. */
 async function asksAfter(mod: ModHost, n: number): Promise<number> {
@@ -133,6 +133,19 @@ test('Bug 510: a server that can\'t prove it is HQ gets no token; what the mod h
   assert.ok(!hq.events.some((e) => e.kind === 'session.start')) // the session's start went nowhere: it isn't one the mod keeps
 })
 
+test('Bug 578: the start of a turn of the agent\'s own carries when it started, and keeps that time when it goes late; a helper\'s carries none', async () => {
+  const hq = await hqStub(); hq.o.impostor = true // HQ away: the start is kept, to go once HQ is back
+  const mod = await modOn(hq.url)
+  mod.tick(); const from = Date.now(); await mod.fire('turn.start', { turnId: 't-1' }); const to = Date.now()
+  await until('three hellos answered', () => hq.o.fooled >= 3) // the session's start, an ask, the turn's start: none proved to be HQ
+  hq.o.impostor = false; mod.tick(); await hq.ask(1)
+  const start = hq.events.find((e) => e.kind === 'turn.start' && e.turnId === 't-1')
+  assert.ok(start.at >= from && start.at <= to, `${start.at} in ${from}..${to}`); assert.equal(start.late, true)
+  await mod.fire('turn.start', { turnId: 't-2', agentId: 'helper-1' })
+  const helper = await until('the helper\'s start', () => hq.events.find((e) => e.kind === 'turn.start' && e.turnId === 't-2'))
+  assert.equal(helper.at, undefined)
+})
+
 test('Bug 510: with no hello key beside its folder (a backend from before Bug 491) the mod asks as before, the token still in its header', async () => {
   const hq = await hqStub(), mod = await modOn(hq.url, async () => {}, agentFolder('old', false))
   mod.tick(); (await hq.ask(1)).answer({})
@@ -169,5 +182,59 @@ test('Bug 526: only the hq mod may load after it: one with another name, an empt
     assert.match(String((await mod.fire('plugin.register', e) as { refuse?: string }).refuse), /only the hq mod/, JSON.stringify(e))
   }
   await until('HQ to hear of all five', () => hq.events.filter((e) => e.kind === 'plugin.register').length === 5)
-  assert.deepEqual(hq.events.filter((e) => e.kind === 'plugin.register').map((e) => e.name), ['hq', 'other', null, null, null])
+  // the mod sends each without waiting for the last, so under load they may arrive in any order: what counts is that HQ hears every one
+  const heard = hq.events.filter((e) => e.kind === 'plugin.register').map((e) => String(e.name)).sort()
+  assert.deepEqual(heard, ['hq', 'other', 'null', 'null', 'null'].sort())
+})
+
+// Bug 566: a deploy that changes the mod makes Claude Code hot-reload it: the module starts over, and what the old copy kept in its variables
+// is gone. The reports HQ never answered are kept in the session's $.state as well, and the new copy sends them, late, before its first ask.
+test('Bug 566: a reloaded mod sends what the old copy could not, marked late, before its first ask; the old copy sends nothing more', async () => {
+  const hq = await hqStub(); let goesIn = (): void => {}
+  const old = await modOn(hq.url, () => new Promise<void>((r) => { goesIn = r }))
+  old.tick(); (await hq.ask(1)).answer({ batch: { id: 'B-1', text: 'Kept.', handed: 111 } })
+  await until('the old copy to say it got it', () => hq.events.some((e) => e.kind === 'batch_received'))
+  hq.o.impostor = true // HQ is away (a deploy): what answers isn't HQ, so the old copy's reports go nowhere
+  goesIn(); await until('the old copy to give up on its report', () => (old.state.get('hq/reports')?.value as any[])?.some((x) => x.late))
+  await old.fire('turn.complete', { turnId: 'T-1', isAborted: false, reason: 'answer', answer: 'Done.', durationMs: 5 })
+  await until('the end of the turn to be kept too', () => (old.state.get('hq/reports')?.value as any[])?.length === 2)
+  const fresh = await modOn(hq.url, async () => {}, tokenFile, old.state); old.unload() // the new backend wrote the mod: reloaded
+  hq.o.impostor = false; const before = hq.seen.length
+  fresh.tick(); await hq.ask(2)
+  const sent = hq.seen.slice(before).map((x) => x.split(' ')[0]); assert.deepEqual(sent, ['/mod/event', '/mod/event', '/mod/next?wait=15000'], 'the late reports, then the ask')
+  const late = hq.events.filter((e) => e.late); assert.deepEqual(late.map((e) => [e.kind, e.id ?? e.turnId]), [['batch_submitted', 'B-1'], ['turn.complete', 'T-1']])
+  assert.equal(late[0].handed, 111); assert.equal(late[0].interrupted, false) // the turn that ended after it went in wasn't an Escape (Bug 140)
+  assert.deepEqual(fresh.state.get('hq/reports')?.value, [], 'nothing left to send')
+  old.tick(); fresh.tick(); await new Promise((r) => setImmediate(r))
+  assert.equal(hq.events.filter((e) => e.late).length, 2, 'each once')
+})
+
+test('Bug 566, what it must not catch: a mod with nothing unsent starts clean, and one on a Claude Code without $.state works as before', async () => {
+  const hq = await hqStub(), state: ModState = new Map()
+  const first = await modOn(hq.url, async () => {}, tokenFile, state)
+  first.tick(); (await hq.ask(1)).answer({ batch: { id: 'B-2', text: 'Fine.' } })
+  await until('the batch to go in', () => hq.events.some((e) => e.kind === 'batch_submitted' && e.id === 'B-2'))
+  await until('nothing kept', () => (state.get('hq/reports')?.value as unknown[] | undefined)?.length === 0)
+  first.unload(); const again = await modOn(hq.url, async () => {}, tokenFile, state); again.tick(); await hq.ask(2)
+  assert.equal(hq.events.filter((e) => e.late).length, 0)
+  // no $.state (a Claude Code before it): a report HQ didn't answer is still sent again by the same copy, as Bug 140 has it
+  const hq2 = await hqStub(); let goesIn = (): void => {}
+  const plain = await modOn(hq2.url, () => new Promise<void>((r) => { goesIn = r }), tokenFile, null)
+  plain.tick(); (await hq2.ask(1)).answer({ batch: { id: 'B-3', text: 'Plain.' } })
+  await until('it to say it got it', () => hq2.events.some((e) => e.kind === 'batch_received'))
+  const h = plain.hellos(); hq2.o.impostor = true; goesIn()
+  await until('its report and the ask after it to find no HQ', () => plain.hellos() === h + 2); await new Promise((r) => setImmediate(r)); hq2.o.impostor = false
+  plain.tick(); await hq2.ask(2)
+  assert.deepEqual(hq2.events.filter((e) => e.late).map((e) => [e.kind, e.id]), [['batch_submitted', 'B-3']])
+})
+
+test('Bug 566: the mod spells every noun of $ out in a call, as Claude Code requires of a module it loads', () => {
+  // 2.1.322 refused the whole module for `$.state ? … : …` ("$.state is used as a value (a noun of $ bound, passed or read)"), and then no
+  // message reached the agent through it. The stand-in above can't see that, so the source is held to the rule here: `$.<noun>.<method>(`.
+  const src = fs.readFileSync(path.resolve(import.meta.dirname, '../../plugin/hooks/register.js'), 'utf8')
+    .replace(/\/\*[\s\S]*?\*\//g, '').replace(/(^|[^:'])\/\/.*$/gm, '$1') // its comments name $.state and $.prompt.submit in words
+  const uses = [...src.matchAll(/\$\.[A-Za-z_]+[^]{0,40}/g)].map((m) => m[0])
+  assert.ok(uses.length > 10)
+  assert.deepEqual(uses.filter((u) => !/^\$\.[A-Za-z_]+\.[A-Za-z_]+\(/.test(u)), [])
+  assert.ok(uses.some((u) => u.startsWith('$.state.set(')) && uses.some((u) => u.startsWith('$.state.get(')))
 })

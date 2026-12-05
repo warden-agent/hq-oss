@@ -12,7 +12,7 @@ fs.mkdirSync(path.join(tmp, 'real-hq')); fs.symlinkSync(path.join(tmp, 'real-hq'
 process.env.HQ_HOME = path.join(tmp, 'hq'); process.env.HQ_ENGINEER_CACHE = path.join(tmp, 'cache')
 const { migrate } = await import('./db.ts')
 migrate()
-const { buildSettings, toolReads, rustReads, checkoutReads, usesPnpm, pnpmLockDirs, ownLoopback } = await import('./roles.ts')
+const { buildSettings, toolReads, rustReads, checkoutReads, usesPnpm, pnpmLockDirs, ownLoopback, goReads, goTelemetryDir, goEnv } = await import('./roles.ts')
 const { blockPorts } = await import('./slotports.ts'); const { slotEnv } = await import('./slots.ts')
 const config = await import('./config.ts'); const { ENGINEER_CACHE } = config
 const { projectCache } = await import('./cachedirs.ts')
@@ -180,6 +180,7 @@ test('Bug 87: no hook URL or command holds the agent\'s token; http hooks send i
     const start = hooks.SessionStart![0]!.hooks[0]
     assert.equal(start.type, 'command'); assert.ok(!start.command.includes(token), role)
     assert.ok(start.command.includes(`-H @'${path.join(tmp, "it'\\''s here", 'hook-header')}'`), start.command)
+    assert.match(start.command, /^curl -s -m 5 --noproxy 127\.0\.0\.1 /, 'Bug 557: never through the user\'s proxy, whatever the session\'s NO_PROXY')
     // the token shows up nowhere but in those headers
     const rest = JSON.stringify({ ...(buildSettings(role, token, { agentDir: tmp }) as any), hooks: undefined }) + JSON.stringify(all.map(({ headers: _, ...h }) => h))
     assert.ok(!rest.includes(token), role)
@@ -264,7 +265,7 @@ test('Bug 511: the TPM and the Architect get the engineer\'s secret Read rules, 
   for (const f of ['README.md', 'package.json', 'src/app.js', 'secrets.py', 'src/secrets.ts', 'docs/env.md', '.envrc.md/x', 'environment.ts']) assert.ok(!caught(f), f)
   // engineers: the same table (one list, Bugs 518 and 531 add it to the sandbox), by their project's and worktree's paths, and HQ's folder stays shut to them
   const eng = (buildSettings('engineer', 'tok', { agentDir: tmp, repoPath: link, worktreeName: 'T-1' }) as any).permissions.deny
-  for (const r of secretReadRules([link, path.join(fs.realpathSync(repo), '.claude', 'worktrees', 'T-1')])) assert.ok(eng.includes(r), r)
+  for (const r of secretReadRules([link, path.join(fs.realpathSync(repo), '.claude', 'worktrees', 'T-1')], false)) assert.ok(eng.includes(r), r)
   assert.ok(eng.includes(`Read(//${path.resolve(PATHS.home)}/**)`) && eng.includes(`Read(//${os.homedir()}/.hq/**)`))
   const arch = (buildSettings('architect', 'tok', { agentDir: tmp, repoPath: link }) as any).permissions
   assert.equal(arch.blockReadsOutsideWorkingDirectories, true); assert.ok(arch.deny.includes(`Read(//${link}/**/.env)`))
@@ -288,12 +289,12 @@ test('Bug 71: engineers and the Launch helper reach crates.io and may read rustu
       for (const d of ['index.crates.io', 'static.crates.io']) assert.ok(s.sandbox.network.allowedDomains.includes(d), `${role} ${d}`)
       const reads: string[] = s.sandbox.filesystem.allowRead // ~/.cargo/bin only, not ~/.cargo (credentials); a linked folder by both spellings
       const both = (p: string) => [p, fs.realpathSync(p)]
-      assert.deepEqual(reads.sort(), [...new Set([...both(path.join(cargo, 'bin')), ...both(path.join(r, 'rustup')), ...ownReads()])].sort(), role)
+      assert.deepEqual(reads.sort(), [...new Set([...both(path.join(cargo, 'bin')), ...both(path.join(r, 'rustup')), ...goReads(), ...ownReads()])].sort(), role)
       assert.ok(reads.includes(path.join(r, 'rustup')) && reads.includes(fs.realpathSync(rustup)), role)
       assert.ok(!reads.includes(os.homedir()) && !reads.includes(cargo), role)
     }
     process.env.CARGO_HOME = path.join(r, 'none'); process.env.RUSTUP_HOME = path.join(r, 'none2') // no rustup on this machine: nothing to read
-    assert.deepEqual((buildSettings('engineer', 'tok', { agentDir: tmp }) as any).sandbox.filesystem.allowRead, ownReads())
+    assert.deepEqual((buildSettings('engineer', 'tok', { agentDir: tmp }) as any).sandbox.filesystem.allowRead, [...goReads(), ...ownReads()])
   } finally {
     for (const [k, v] of Object.entries(saved)) if (v === undefined) delete process.env[k]; else process.env[k] = v
   }
@@ -346,7 +347,7 @@ test('Bug 413: a package tool HQ finds in home is readable in an engineer\'s san
     delete process.env.COREPACK_NPM_REGISTRY
     for (const role of ['engineer', 'launcher'] as const) {
       const s = buildSettings(role, 'tok', { agentDir: tmp }) as any
-      assert.deepEqual(s.sandbox.filesystem.allowRead, [...new Set([...rustReads(), ...toolReads(), ...ownReads()])], role)
+      assert.deepEqual(s.sandbox.filesystem.allowRead, [...new Set([...rustReads(), ...toolReads(), ...goReads(), ...ownReads()])], role)
       assert.equal(s.env.COREPACK_HOME, path.join(own(), 'corepack')); assert.equal(s.env.COREPACK_NPM_REGISTRY, 'https://registry.npmjs.org')
     }
     process.env.COREPACK_NPM_REGISTRY = 'https://npm.example.test' // the user's own mirror is kept
@@ -411,7 +412,7 @@ test('Bug 423: an agent\'s sandbox may read the main checkout\'s config files th
     for (const no of ['', '.env', 'test_a.py', 'app.py', 'tox.ini', 'setup.py', '.claude', '.claude/settings.json', '.claude/worktrees']) { // must not open
       assert.ok(!reads.some((r) => r === path.join(repo, no) || r === path.join(fs.realpathSync(real), no)), `${role} ${no || 'the checkout'}`)
     }
-    assert.deepEqual((buildSettings(role, 'tok', { agentDir: tmp }) as any).sandbox.filesystem.allowRead, [...new Set([...rustReads(), ...toolReads(), ...ownReads()])], role)
+    assert.deepEqual((buildSettings(role, 'tok', { agentDir: tmp }) as any).sandbox.filesystem.allowRead, [...new Set([...rustReads(), ...toolReads(), ...goReads(), ...ownReads()])], role)
   }
   assert.deepEqual(checkoutReads(path.join(tmp, 'b423none')), []) // no such folder: nothing
   assert.equal((buildSettings('tpm', 'tok', { agentDir: tmp, repoPath: repo }) as any).sandbox, undefined)
@@ -561,11 +562,43 @@ test('Bugs 529, 530: engineers\' and the Launch helper\'s commands get no Unix s
   for (const role of ['engineer', 'launcher'] as const) {
     const s = buildSettings(role, 'tok', { agentDir: tmp }) as any
     assert.equal(s.sandbox.network.allowAllUnixSockets, false, `${role}: said, so a user's own true is overruled`)
-    for (const k of ['allowUnixSockets', 'allowMachLookup']) assert.equal(k in s.sandbox.network, false, `${role} ${k}`)
+    assert.equal('allowMachLookup' in s.sandbox.network, false, role)
+    assert.deepEqual(s.sandbox.network.allowUnixSockets, [], `${role}: no worktree, no temp folder: no socket (Bug 561)`)
     assert.equal(s.sandbox.allowUnsandboxedCommands, false, role); assert.equal(s.permissions.blockReadsOutsideWorkingDirectories, true, role)
     const reads: string[] = s.sandbox.filesystem.allowRead
     assert.ok(!reads.some((p) => keychains === p || keychains.startsWith(`${p}/`) || p.startsWith(`${keychains}/`)), `${role}: ${reads.join(' ')}`)
   }
+})
+
+// Bug 561: a project whose tests listen on a Unix socket got "listen EPERM" in an engineer's sandbox. Claude Code 2.1.322 makes each allowUnixSockets entry
+// a macOS `subpath` rule for bind and connect (a real engineer's own sockets there then worked; links, `..` and hard links out of them, HQ's tmux server
+// and other programs' sockets stayed refused); Linux ignores the list. So: the session's own worktree and temp folder, by their real paths, and no more.
+test('Bug 561: engineers\' and helpers\' commands may use Unix sockets in their own worktree and temp folder, never elsewhere nor in HQ\'s tmux folder', () => {
+  const realRepo = fs.mkdtempSync(path.join(tmp, 'b561-')), repo = path.join(tmp, 'b561-link'); fs.symlinkSync(realRepo, repo) // a linked spelling
+  const own = fs.mkdtempSync(path.join(tmp, 'b561tmp-')), ownLink = path.join(tmp, 'b561tmp-link'); fs.symlinkSync(own, ownLink)
+  const wt = path.join(fs.realpathSync(realRepo), '.claude', 'worktrees', 'eng-1'), other = path.join(path.dirname(wt), 'eng-2')
+  fs.mkdirSync(wt, { recursive: true }); fs.mkdirSync(other)
+  const socks = (role: 'engineer' | 'launcher', tmpDir?: string) =>
+    (buildSettings(role, 'tok', { agentDir: tmp, repoPath: repo, worktreeName: 'eng-1', ...(tmpDir ? { tmpDir } : {}) }) as any).sandbox.network
+  const saved = { TMUX: process.env.TMUX, TMUX_TMPDIR: process.env.TMUX_TMPDIR }
+  try {
+    delete process.env.TMUX; process.env.TMUX_TMPDIR = path.join(tmp, 'b561-tmux')
+    for (const role of ['engineer', 'launcher'] as const) {
+      const n = socks(role, ownLink)
+      assert.deepEqual(n.allowUnixSockets, [wt, fs.realpathSync(own)], role); assert.equal(n.allowAllUnixSockets, false, role)
+      // must NOT catch: what isn't the session's own stays shut (no entry holds it)
+      const holds = (p: string) => n.allowUnixSockets.some((d: string) => p === d || p.startsWith(`${d}/`))
+      for (const p of [fs.realpathSync(realRepo), other, os.homedir(), '/tmp', '/private/tmp', ENGINEER_CACHE, fs.realpathSync(process.env.HQ_HOME!), '/var/run/docker.sock'])
+        assert.equal(holds(p), false, `${role}: ${p}`)
+      // with no temp folder of its own (agents.ts agentTmp found something else there), its commands' TMPDIR is Claude Code's shared one: left out
+      assert.deepEqual(socks(role).allowUnixSockets, [wt], role)
+    }
+    // HQ's own tmux folder in one of them (TMUX_TMPDIR, or the tmux HQ runs in): that folder is left out, the other kept
+    process.env.TMUX_TMPDIR = own; assert.deepEqual(socks('engineer', own).allowUnixSockets, [wt])
+    process.env.TMUX = `${path.join(wt, 'tmux-1', 'default')},1,0`; assert.deepEqual(socks('engineer', own).allowUnixSockets, [fs.realpathSync(own)])
+  } finally { for (const [k, v] of Object.entries(saved)) if (v === undefined) delete process.env[k]; else process.env[k] = v }
+  // The TPM and the Architect run no commands: no sandbox, so nothing to open
+  for (const role of ['tpm', 'architect'] as const) assert.equal((buildSettings(role, 'tok', { agentDir: tmp, repoPath: repo, tmpDir: own }) as any).sandbox, undefined, role)
 })
 
 test('Bugs 518, 531: the sandbox shuts the project\'s secret files (main checkout and worktree, both spellings); the branch\'s own .env.example stays readable', async () => {
@@ -601,6 +634,51 @@ test('Bugs 518, 531: the sandbox shuts the project\'s secret files (main checkou
   assert.equal((buildSettings('tpm', 'tok', { agentDir: tmp, repoPath: repo }) as any).sandbox, undefined)
 })
 
+test('Bug 558: an engineer\'s own secret-named files in its worktree open to its sandbox (git add -A), nobody else\'s; the file tools still refuse them', async () => {
+  const { secretReadRules, ownSecretReads, PROJECT_SECRET_GLOBS } = await import('./roles.ts')
+  const real = fs.realpathSync(fs.mkdtempSync(path.join(tmp, 'b558-'))), repo = path.join(tmp, 'b558-link'); fs.symlinkSync(real, repo)
+  execFileSync('git', ['init', '-q', '-b', 'main'], { cwd: real })
+  const wts = path.join(real, '.claude', 'worktrees'), wt = path.join(wts, 'T-1'); fs.mkdirSync(wt, { recursive: true })
+  // Claude Code 2.1.322's sandbox on a Mac, as read from the profile it gave sandbox-exec (2026-12-04): a glob turns into a regex (a trailing `/**`
+  // dropped; `**/` any folders, `*` within a name), a deny one shutting all under what it names too. A deny glob is opened again only for an allow glob
+  // whose path, wildcards read as plain letters, the deny matches; a deny without wildcards (a relative `Read(.env)`) for none.
+  const rx = (g: string, deny: boolean) => new RegExp(`^${g.replace(/\/\*\*$/, '').replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*\*\//g, '\0')
+    .replace(/\*\*/g, '.*').replace(/\*/g, '[^/]*').replace(/\?/g, '[^/]').replaceAll('\0', '(?:.*/)?')}${deny ? '(?:/.*)?' : ''}$`)
+  const asText = (g: string) => g.replace(/[*?]+/g, 'x')
+  for (const role of ['engineer', 'launcher'] as const) {
+    const s = buildSettings(role, 'tok', { agentDir: tmp, repoPath: repo, worktreeName: 'T-1' }) as any
+    const reads = s.permissions.deny.filter((r: string) => r.startsWith('Read(')).map((r: string) => r.slice(5, -1))
+    // no relative rule (it became a sandbox rule on the worktree that no allow opens); the worktree and the project by their paths, both spellings
+    for (const r of ['.env', '.env.*', '**/secrets/**']) assert.ok(!reads.includes(r), `${role} ${r}`)
+    for (const r of secretReadRules([repo, wt], false)) assert.ok(s.permissions.deny.includes(r), `${role} ${r}`)
+    const denies = [...s.sandbox.filesystem.denyRead, ...reads.filter((r: string) => r.startsWith('//')).map((r: string) => r.slice(1))]
+    assert.ok(denies.every((d: string) => d.includes('*') || !d.startsWith(real) && !d.startsWith(repo)), `${role}: only globs on the project`)
+    const allows: string[] = s.sandbox.filesystem.allowRead
+    for (const g of ownSecretReads(repo, 'T-1')) assert.ok(allows.includes(g), `${role} ${g}`)
+    const open = (f: string) => denies.filter((d: string) => rx(d, true).test(f))
+      .every((d: string) => allows.some((a) => rx(a, false).test(f) && rx(d, true).test(asText(a))))
+    // what the engineer makes in its worktree, by both spellings: readable, so `git add -A`, cat, its tests and rm work
+    for (const f of ['.env', '.env.new', '.env.test', 'api/.env.test', 'tmp/secrets/fixture.txt', 'secrets', 'config/secrets/a/b.json', '.env.d/x']) {
+      for (const root of [wt, path.join(repo, '.claude', 'worktrees', 'T-1')]) {
+        assert.ok(denies.some((d: string) => rx(d, true).test(path.join(root, f))), `${role} ${f} is a secret name`)
+        assert.ok(open(path.join(root, f)), `${role} ${root} ${f}`)
+      }
+    }
+    // what stays shut: the main checkout's, another worktree's (one whose name starts the same too), HQ's test checkout of the ticket
+    for (const f of ['.env', 'api/.env.local', 'secrets/key.txt', '.claude/worktrees/T-10/.env', '.claude/worktrees/hq-test-T-1/.env', '.claude/worktrees/T-2/secrets/k']) {
+      for (const root of [real, repo]) assert.ok(!open(path.join(root, f)), `${role} not ${root} ${f}`)
+    }
+  }
+  // the file tools: every secret file of the project, the worktree's own too, stays behind Bug 511's Read rules (absolute ones, any depth)
+  const eng = (buildSettings('engineer', 'tok', { agentDir: tmp, repoPath: repo, worktreeName: 'T-1' }) as any).permissions.deny
+  for (const g of PROJECT_SECRET_GLOBS) assert.ok(eng.includes(`Read(//${wt}/${g})`) && eng.includes(`Read(//${real}/${g})`), g)
+  // no worktree (a session HQ starts in a folder of its own): the relative rules as before, and nothing opened
+  const bare = buildSettings('engineer', 'tok', { agentDir: tmp, repoPath: repo }) as any
+  assert.ok(bare.permissions.deny.includes('Read(.env)')); assert.deepEqual(ownSecretReads(repo, undefined), []); assert.deepEqual(ownSecretReads(undefined, 'T-1'), [])
+  assert.ok(!bare.sandbox.filesystem.allowRead.some((a: string) => a.includes('.env')))
+  for (const role of ['tpm', 'architect'] as const) assert.ok((buildSettings(role, 'tok', { agentDir: tmp, repoPath: repo }) as any).permissions.deny.includes('Read(.env)'), role)
+})
+
 test('Bug 522: every address HQ gives an agent for its hooks and tools servers names a host those servers take', async () => {
   const { buildMcp } = await import('./roles.ts'); const { agentRefusal } = await import('./uiguard.ts')
   const { hooks, mcp } = config.PORTS
@@ -622,4 +700,122 @@ test('Bug 522: every address HQ gives an agent for its hooks and tools servers n
     const src = fs.readFileSync(new URL(f, dir), 'utf8')
     for (const m of src.matchAll(/https?:\/\/([^/\s'"`$]*):\$\{PORTS\.(hooks|mcp)\}/g)) ok(`${m[1]}:${config.PORTS[m[2] as 'hooks' | 'mcp']}`, f)
   }
+})
+
+// Bug 563: Claude Code's sandbox refuses to create any folder above a path it shuts (real 2.1.322 on a Mac: `mkdir .github` "Operation not permitted" in a
+// project with none), so HQ makes `.github` in the worktree before an engineer starts; `.github/workflows` stays shut by both rules
+test('Bug 563: HQ makes .github in the worktree (never through a link), git doesn\'t see it, and workflows stay shut', async () => {
+  const { makeProtectedParents, sessionWorktree } = await import('./roles.ts')
+  const real = fs.realpathSync(fs.mkdtempSync(path.join(tmp, 'b563-'))), repo = path.join(tmp, 'b563-link'); fs.symlinkSync(real, repo)
+  const g = (cwd: string, ...a: string[]) => execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', '-c', 'core.hooksPath=/dev/null', ...a], { cwd }).toString()
+  g(real, 'init', '-q', '-b', 'main'); fs.writeFileSync(path.join(real, 'a.txt'), 'x'); g(real, 'add', '-A'); g(real, 'commit', '-qm', 'init')
+  const wt = path.join(real, '.claude', 'worktrees', 'T-1'); g(real, 'worktree', 'add', '-q', '-b', 'hq/f/T-1', wt, 'main')
+  assert.equal(sessionWorktree(repo, 'T-1'), wt)
+  assert.deepEqual(makeProtectedParents(repo, 'T-1', []), [])
+  assert.ok(fs.lstatSync(path.join(wt, '.github')).isDirectory(), '.github made')
+  assert.ok(!fs.existsSync(path.join(wt, '.github', 'workflows')), 'never the protected folder itself')
+  assert.equal(g(wt, 'status', '--porcelain'), '', 'an empty folder: git sees nothing')
+  assert.deepEqual(makeProtectedParents(repo, 'T-1', []), [], 'again: nothing to do')
+  const s = buildSettings('engineer', 'tok', { agentDir: tmp, repoPath: repo, worktreeName: 'T-1' }) as any
+  assert.ok(s.permissions.deny.includes('Edit(.github/workflows/**)')); assert.ok(s.sandbox.filesystem.denyWrite.includes(path.join(wt, '.github', 'workflows')))
+  assert.ok(!s.sandbox.filesystem.denyWrite.includes(path.join(wt, '.github')) && !s.permissions.deny.some((r: string) => /^Edit\(\.github(\/\*\*)?\)$/.test(r)), '.github itself writable')
+  // workflows allowed for the ticket: nothing to make
+  const wt2 = path.join(real, '.claude', 'worktrees', 'T-2'); g(real, 'worktree', 'add', '-q', '-b', 'hq/f/T-2', wt2, 'main')
+  assert.deepEqual(makeProtectedParents(repo, 'T-2', ['.github/workflows/**']), []); assert.ok(!fs.existsSync(path.join(wt2, '.github')))
+  // a project's own .github that is a link or a file is left as it is, and said
+  const away = path.join(tmp, 'b563-away'); fs.mkdirSync(away); fs.symlinkSync(away, path.join(wt2, '.github'))
+  assert.deepEqual(makeProtectedParents(repo, 'T-2', []), ['.github']); assert.deepEqual(fs.readdirSync(away), [], 'nothing made through the link')
+  fs.unlinkSync(path.join(wt2, '.github')); fs.writeFileSync(path.join(wt2, '.github'), 'x')
+  assert.deepEqual(makeProtectedParents(repo, 'T-2', []), ['.github']); assert.equal(fs.readFileSync(path.join(wt2, '.github'), 'utf8'), 'x')
+  // no worktree yet, or a worktree that is a link: nothing made
+  assert.deepEqual(makeProtectedParents(repo, 'T-9', []), []); assert.ok(!fs.existsSync(path.join(real, '.claude', 'worktrees', 'T-9')))
+  const elsewhere = path.join(tmp, 'b563-elsewhere'); fs.mkdirSync(elsewhere); fs.symlinkSync(elsewhere, path.join(real, '.claude', 'worktrees', 'T-3'))
+  assert.deepEqual(makeProtectedParents(repo, 'T-3', []), []); assert.deepEqual(fs.readdirSync(elsewhere), [])
+})
+
+// Bug 564: with a `**/CLAUDE.md` sandbox rule an engineer's npm install left out a package's CLAUDE.md (real 2.1.322: "npm warn tar TAR_ENTRY_ERROR
+// EPERM", exit 0). The sandbox rules now name the project's own folders (projectfolders.ts); the Edit rules are the bare names (any depth for the
+// Write and Edit tools, the top only in the sandbox)
+test('Bug 564: CLAUDE.md files and plugins: sandbox rules by the project\'s own folders, Edit rules by name; no git list keeps the old rules', () => {
+  const real = fs.realpathSync(fs.mkdtempSync(path.join(tmp, 'b564-'))), repo = path.join(tmp, 'b564-link'); fs.symlinkSync(real, repo)
+  const g = (cwd: string, ...a: string[]) => execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', '-c', 'core.hooksPath=/dev/null', ...a], { cwd })
+  g(real, 'init', '-q', '-b', 'main')
+  for (const [f, t] of Object.entries({ 'package.json': '{}', '.gitignore': 'node_modules/\n', 'src/a.js': 'x', 'web/package.json': '{}', 'web/src/b.js': 'x',
+    'web/src/CLAUDE.md': 'x' })) {
+    fs.mkdirSync(path.dirname(path.join(real, f)), { recursive: true }); fs.writeFileSync(path.join(real, f), t)
+  }
+  g(real, 'add', '-A'); g(real, 'commit', '-qm', 'init')
+  const wt = path.join(real, '.claude', 'worktrees', 'T-1'); g(real, 'worktree', 'add', '-q', '-b', 'hq/f/T-1', wt, 'main')
+  fs.mkdirSync(path.join(wt, 'node_modules', 'pkg'), { recursive: true })
+  for (const role of ['engineer', 'launcher'] as const) {
+    const s = buildSettings(role, 'tok', { agentDir: tmp, repoPath: repo, worktreeName: 'T-1' }) as any
+    const deny: string[] = s.permissions.deny, write: string[] = s.sandbox.filesystem.denyWrite
+    for (const r of ['Edit(CLAUDE.md)', 'Edit(CLAUDE.local.md)', 'Edit(.claude-plugin)']) assert.ok(deny.includes(r), `${role} ${r}`)
+    assert.ok(!deny.some((r) => r.includes('**/CLAUDE') || r.includes('**/.claude-plugin')), `${role}: no Edit rule for every depth (Claude Code makes it a sandbox one)`)
+    const rel = write.filter((p) => /CLAUDE|claude-plugin/.test(p)).map((p) => path.relative(wt, p))
+    assert.deepEqual(rel, ['.claude-plugin', '[w]eb/.claude-plugin', '[s]rc/**/.claude-plugin', '[w]eb/src/**/.claude-plugin', 'CLAUDE.md', 'CLAUDE.local.md',
+      '[w]eb/CLAUDE.md', '[w]eb/CLAUDE.local.md', '[s]rc/**/CLAUDE.md', '[s]rc/**/CLAUDE.local.md', '[w]eb/src/**/CLAUDE.md', '[w]eb/src/**/CLAUDE.local.md',
+      // on Linux each one the project has now by its own path too (its sandbox may skip a glob); never on a Mac (the path would pin its folder)
+      ...(process.platform === 'darwin' ? [] : ['web/src/CLAUDE.md'])], role)
+    assert.ok(write.every((d) => d.startsWith(wt + path.sep) || !/CLAUDE|claude-plugin/.test(d)), 'nothing outside its own worktree')
+    assert.ok(deny.includes('Edit(.github/workflows/**)') && write.includes(path.join(wt, '.github', 'workflows')), 'the other kinds as before')
+  }
+  // allowed for the ticket: none of it
+  const ok = buildSettings('engineer', 'tok', { agentDir: tmp, repoPath: repo, worktreeName: 'T-1', editOverrides: ['CLAUDE.md', '**/.claude-plugin/**'] }) as any
+  assert.ok(!ok.permissions.deny.some((r: string) => /CLAUDE|claude-plugin/.test(r)) && !ok.sandbox.filesystem.denyWrite.some((d: string) => /CLAUDE|claude-plugin/.test(d)))
+  // a folder name HQ can't put in a rule, or no worktree list: the rules for every depth, as before
+  fs.mkdirSync(path.join(wt, 'odd[1]')); fs.writeFileSync(path.join(wt, 'odd[1]', 'a.js'), 'x')
+  const old = buildSettings('engineer', 'tok', { agentDir: tmp, repoPath: repo, worktreeName: 'T-1' }) as any
+  assert.ok(old.permissions.deny.includes('Edit(**/CLAUDE.md)') && old.sandbox.filesystem.denyWrite.includes(path.join(wt, '**/CLAUDE.md')))
+  assert.ok(old.permissions.deny.includes('Edit(**/.claude-plugin/**)'))
+  const none = buildSettings('engineer', 'tok', { agentDir: tmp, repoPath: repo, worktreeName: 'T-9' }) as any
+  assert.ok(none.permissions.deny.includes('Edit(**/CLAUDE.md)') && none.sandbox.filesystem.denyWrite.includes(path.join(real, '.claude', 'worktrees', 'T-9', '**/CLAUDE.md')))
+})
+
+test('Bug 562: engineers\' and the Launch helper\'s Go builds stamp no commit, and Go may read its own counters folder, never write it', () => {
+  // the folder on each system: a Mac's Application Support, else XDG_CONFIG_HOME when it is a full path, else ~/.config
+  assert.equal(goTelemetryDir('darwin', '/h', '/x'), '/h/Library/Application Support/go/telemetry')
+  assert.equal(goTelemetryDir('linux', '/h', undefined), '/h/.config/go/telemetry'); assert.equal(goTelemetryDir('linux', '/h', '/x/cfg'), '/x/cfg/go/telemetry')
+  assert.equal(goTelemetryDir('linux', '/h', 'rel'), '/h/.config/go/telemetry')
+  const saved = { GOFLAGS: process.env.GOFLAGS, HQ_AGENT_ENV: process.env.HQ_AGENT_ENV, HOME: process.env.HOME, XDG_CONFIG_HOME: process.env.XDG_CONFIG_HOME }
+  try {
+    const h = path.join(tmp, 'b562home'); fs.mkdirSync(h, { recursive: true }); process.env.HOME = h; process.env.XDG_CONFIG_HOME = path.join(h, 'xdg')
+    delete process.env.HQ_AGENT_ENV; process.env.GOFLAGS = '-mod=vendor' // the user's own, not passed on: not the engineer's
+    const dir = goTelemetryDir(), linked = path.join(h, 'linked-telemetry')
+    for (const role of ['engineer', 'launcher'] as const) {
+      const s = buildSettings(role, 'tok', { agentDir: tmp }) as any
+      assert.equal(s.env.GOFLAGS, '-buildvcs=false', role)
+      // what it must not catch: no Go here, nothing more to read, and nothing of Go's is ever writable
+      assert.ok(!s.sandbox.filesystem.allowRead.some((r: string) => r.includes(`${path.sep}go${path.sep}`)), role)
+    }
+    fs.mkdirSync(linked, { recursive: true }); fs.mkdirSync(path.dirname(dir), { recursive: true }); fs.symlinkSync(linked, dir)
+    for (const role of ['engineer', 'launcher'] as const) {
+      const f = (buildSettings(role, 'tok', { agentDir: tmp }) as any).sandbox.filesystem
+      assert.ok(f.allowRead.includes(dir) && f.allowRead.includes(fs.realpathSync(linked)), role) // both spellings
+      assert.ok(!f.allowRead.includes(path.dirname(dir)) && !f.allowRead.includes(h), role) // the counters only: not Go's settings file beside them
+      assert.ok(!f.allowWrite.some((w: string) => w.startsWith(h)), role)
+    }
+    process.env.HQ_AGENT_ENV = 'GOFLAGS' // passed on by the user: theirs first, HQ's last (Go takes the last of a flag given twice)
+    assert.equal((buildSettings('engineer', 'tok', { agentDir: tmp }) as any).env.GOFLAGS, '-mod=vendor -buildvcs=false')
+    assert.deepEqual(goEnv({ HQ_AGENT_ENV: 'GOFLAGS' }), { GOFLAGS: '-buildvcs=false' }) // passed on but unset
+    assert.equal((buildSettings('tpm', 'tok', { agentDir: tmp }) as any).env, undefined) // the TPM runs no commands
+  } finally {
+    for (const [k, v] of Object.entries(saved)) if (v === undefined) delete process.env[k]; else process.env[k] = v
+  }
+})
+
+test('Bug 555: an engineer has TaskStop, to stop a server it started with run_in_background, and its prompt says to use it, not kill', async () => {
+  const { roleFlags, ENGINEER_TOOLS, ENGINEER_DISALLOWED } = await import('./roles.ts')
+  const toolsOf = (f: string[]): string[] => f[f.indexOf('--tools') + 1]!.split(',')
+  assert.ok(toolsOf(roleFlags('engineer', { worktreeName: 'eng-x', model: 'sonnet' })).includes('TaskStop')); assert.ok(!ENGINEER_DISALLOWED.includes('TaskStop'))
+  const text = fs.readFileSync(path.join(import.meta.dirname, '..', 'roles', 'engineer.prompt.md'), 'utf8')
+  assert.match(text, /start it with the Bash tool's run_in_background\. To stop it, or before you start it again, call TaskStop with the task ID/)
+  assert.match(text, /Don't use `kill` or `pkill` on it/)
+  // every Claude Code tool the prompt names (a CamelCase name: Bash, Read and the like read as plain words) is one the engineer has
+  const builtIn = new Set([...ENGINEER_TOOLS, ...ENGINEER_DISALLOWED, 'TaskOutput', 'NotebookEdit', 'KillShell', 'TodoWrite'])
+  const named = [...new Set(text.match(/\b[A-Z][a-z]+[A-Z]\w*\b/g) ?? [])].filter((w) => builtIn.has(w))
+  assert.ok(named.includes('TaskStop') && named.includes('ExitPlanMode'), named.join(','))
+  for (const w of named) assert.ok(ENGINEER_TOOLS.includes(w), `the engineer prompt names ${w}, which isn't in its --tools`)
+  // not the Launch helper: it never restarts a test server, and HQ stops those (its prompt says so)
+  assert.ok(!toolsOf(roleFlags('launcher', { worktreeName: 'launch-x', model: 'sonnet' })).includes('TaskStop'))
 })

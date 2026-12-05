@@ -6,7 +6,7 @@ import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import { startHq, waitFor, type Hq } from './harness.ts'
 
-const named = (root: string) => execFileSync('ps', ['-axo', 'pid=,command='], { encoding: 'utf8' }).split('\n').filter((l) => l.includes(root))
+const named = (root: string) => execFileSync('ps', ['-axo', 'pid=,command='], { maxBuffer: 1 << 26, encoding: 'utf8' }).split('\n').filter((l) => l.includes(root))
 const answers = (port: number) => fetch(`http://127.0.0.1:${port}/`).then(() => true, () => false)
 async function running(hq: Hq): Promise<{ id: string; port: number }> {
   const repo = (await hq.api('repos', { path: hq.repo('leftover') })).json

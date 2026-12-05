@@ -44,7 +44,7 @@ function app(run = 'node server.js', port: number | 'auto' = 'auto') {
   const recipe = { parts: [{ name: 'app', dir: '.', run, port }], show: 'app', worktree_files: [], notes: '' }
   return { dir, plan: { recipe, repoPath: dir, how: lookHow(recipe) } }
 }
-const named = (word: string) => execFileSync('ps', ['-axo', 'command='], { encoding: 'utf8' }).split('\n').filter((l) => l.includes(word))
+const named = (word: string) => execFileSync('ps', ['-axo', 'command='], { maxBuffer: 1 << 26, encoding: 'utf8' }).split('\n').filter((l) => l.includes(word))
 async function waitGone(word: string): Promise<void> {
   for (const end = Date.now() + 5000; Date.now() < end;) { if (!named(word).length) return; await new Promise((r) => setTimeout(r, 100)) }
   assert.deepEqual(named(word), [])

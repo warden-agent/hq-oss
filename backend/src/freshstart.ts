@@ -12,8 +12,8 @@ import { dropFreshRequest, interruptAndType, sendMessage, type Message } from '.
 import { autoOn, features, getFeature, getRepo, getTicket, repoOfAgent, setTicket, tickets } from './records.ts'
 import { planWaitsWhy } from './checks.ts'
 import { agentNote, HQ_NOTE_HEAD, noteScope, noteStays, readNote, saveNote } from './notes.ts'
-import { resumeEngineer } from './tickets.ts'
-import { restartTpm } from './tpm.ts'
+import { launching, resumeEngineer } from './tickets.ts'
+import { restartTpm, tpmStarting } from './tpm.ts'
 import { maybeFinishClear } from './clear.ts'
 
 export type Then = 'continue' | 'park' | 'switch' | 'clear'
@@ -160,20 +160,22 @@ export async function completeFreshStart(agentId: string, by: 'note' | 'fallback
   const starting = (on: boolean): void => { if (on !== next) { next = on; update(a.id, { fresh_next_at: on ? now() : null }) } }
   try {
     const kept = then === 'clear' && agentNote(noteScope(a) ?? '') // a Clear archives a real note from before rather than HQ's (Bug 73), not HQ's old one (Bug 196)
-    if (by === 'fallback' && !kept) saveNote(a, fallbackNote(a, why))
+    const took = (): string | null => then === 'clear' ? null : tookOver(a) // Bug 565: another session has the work already
+    if (by === 'fallback' && !kept && !took()) saveNote(a, fallbackNote(a, why)) // not then: it would replace the note that session starts from
     // what the Agents menu says it ended for (Bug 122), also when its session had already ended; a switch parks its work (Bug 308)
     let endedWhy = why_(then)
-    starting(then === 'continue') // before its session ends: the box goes from its engineer's words straight to these
+    starting(then === 'continue' && !took()) // before its session ends: the box goes from its engineer's words straight to these
     if (a.status !== 'exited') await stopAgent(a.id, endedWhy)
     if (!getAgent(a.id)?.fresh_start_at) return // Bug 473: the user pressed Stop meanwhile (userStop): nobody takes over
     // Bug 350: the user came back to the project (or left it) while its session ended: a switch's parking and a fresh start's new session
     // swap (resumeRepo, parkRepo). Only those two: a Clear's note was settled above.
     const after = thenOf(getAgent(a.id) ?? a); if (after !== then && SWAPS.includes(then) && SWAPS.includes(after)) { then = after; endedWhy = why_(then) }
-    starting(then === 'continue')
+    const other = took(); starting(then === 'continue' && !other)
     update(a.id, { fresh_start_at: null, fresh_start_then: null, fresh_start_msg: null, ended_why: endedWhy })
     for (const kind of ['context_high', 'stuck', 'agent_exited', 'engineer_exited']) resolveKind(kind, a.id)
-    emit({ agentId: a.id, source: 'system', kind: 'fresh_start.done', payload: { by, then, why, role: a.role } })
+    emit({ agentId: a.id, source: 'system', kind: 'fresh_start.done', payload: { by, then, why, role: a.role, ...(other ? { took: other } : {}) } })
     if (then === 'clear') { const repoId = repoOfAgent(a); if (repoId) void maybeFinishClear(repoId).catch(() => {}); return }
+    if (other) return // Bug 565: that session has the work: nothing to start, and no park or "didn't finish" while it runs
     if (then === 'park' || then === 'switch') return park(a)
     try { await takeOver(a, () => starting(false)) } catch (e) { notStarted(a, e) }
   } finally { finishing.delete(agentId); starting(false) }
@@ -188,6 +190,17 @@ async function takeOver(a: Agent, started: () => void): Promise<void> {
   if (m?.away && m.n !== before) {
     await parkStarted(took).catch((e) => emit({ agentId: took.id, source: 'system', kind: 'backend.error', payload: { server: 'park', error: String(e) } }))
   }
+}
+/** Bug 565: the session that took over from `a` already, or 'starting' while one starts: its session ended by itself while it wrote its note, before
+ *  the sweep noticed, and the user's message started a new TPM (or their Resume a new engineer) at once. Its fresh start then has nothing to start:
+ *  a second session was refused ("already running", "starting right now") and the work parked, with "Fresh start didn't finish", while that one ran. */
+function tookOver(a: Agent): string | null {
+  if (a.role === 'tpm') {
+    if (a.repo_id && tpmStarting(a.repo_id)) return 'starting'
+    const id = a.repo_id ? getRepo(a.repo_id)?.tpm_agent_id : null; return id && id !== a.id ? id : null
+  }
+  if (a.ticket_id && launching(a.ticket_id)) return 'starting'
+  const id = a.ticket_id ? getTicket(a.ticket_id)?.assignee_agent_id : null; return id && id !== a.id ? id : null
 }
 function notStarted(a: Agent, e: unknown): void {
   park(a)

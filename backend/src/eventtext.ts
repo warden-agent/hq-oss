@@ -59,6 +59,7 @@ function toolLine(tool: string, input: unknown): string {
   if (tool === 'WebFetch') return `Opened ${one(f('url'), 100)}`
   if (tool === 'WebSearch') return `Searched the web for ${one(f('query'), 80)}`
   if (tool === 'ToolSearch') return 'Looked up a tool'
+  if (tool === 'TaskStop') return 'Stopped a command it had running in the background' // Bug 555: its own dev server, say
   if (tool.startsWith('mcp__hq__')) return `Asked HQ: ${tool.slice(9).replace(/_/g, ' ')}`
   return `Used ${tool}`
 }
@@ -110,6 +111,7 @@ export function eventLine(kind: string, payload: Record<string, unknown>): strin
     case 'hook.TaskCreated': return `New task: ${one(p.task, 100)}`
     case 'hook.TaskCompleted': return `Task done: ${one(p.task, 100)}`
     case 'message.sent': return `Sent a message to ${nameOf(p.to)}`
+    case 'message.refused': return `HQ didn't send its ${one(p.reason, 20)} to ${p.to === 'team' ? 'the team' : nameOf(p.to)}: ${one(p.why, 200)}` // Bug 550
     case 'message.typed': return p.finished ? 'HQ typed the rest of a message into its terminal after its restart (its first part was already in)' // Bug 331
       : `HQ typed a message into its terminal${p.again ? ' after its restart' : ''}`
     case 'message.at_step': { const n = Array.isArray(p.ids) ? p.ids.length : 1 // Bug 370
@@ -230,6 +232,15 @@ export function eventLine(kind: string, payload: Record<string, unknown>): strin
     // Bug 487: protected files (protectedpaths.ts), and the user's Allow of a kind of them for one ticket
     case 'ticket.protected_refused': return `HQ didn't ${p.doing === 'merge' ? 'merge' : p.doing === 'pr' ? 'open a PR for' : 'push or merge'} ${keyOf(p.ticket, p.key)}: its branch `
       + `changes files HQ protects (${Array.isArray(p.files) ? one((p.files as unknown[]).map(String).join(', '), 200) : 'files'})`
+    // Bug 556: HQ merged main into the branch for its engineer, whose sandbox can't replace the protected files main changed (basemerge.ts)
+    case 'ticket.base_merged': {
+      const files = Array.isArray(p.files) ? one((p.files as unknown[]).map(String).join(', '), 160) : 'files', base = String(p.base ?? 'main')
+      const why = `${base} changed ${files}, which engineers can't write`
+      return p.done === 'merged' ? `HQ merged ${base} into ${keyOf(p.ticket, p.key)}'s branch for its engineer (${why})`
+        : p.done === 'started' ? `HQ started merging ${base} into ${keyOf(p.ticket, p.key)}'s branch for its engineer (${why}); it finishes the conflicts in `
+          + `${Array.isArray(p.conflicts) ? one((p.conflicts as unknown[]).map(String).join(', '), 160) : 'some files'}`
+        : `HQ couldn't merge ${base} into ${keyOf(p.ticket, p.key)}'s branch for its engineer (${why}): ${one(p.why, 160)}`
+    }
     case 'ticket.protected_allowed': return `You allowed ${keyOf(p.ticket, p.key)} to change ${kindName(p.kind)}`
     case 'ticket.protected_taken_back': return `You took back ${keyOf(p.ticket, p.key)}'s leave to change ${kindName(p.kind)}`
     // "Have HQ test this" (hqcheck.ts): the user's check of a ticket, with auto mode off

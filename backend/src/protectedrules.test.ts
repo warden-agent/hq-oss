@@ -1,7 +1,7 @@
 // Bug 487: which changed files are protected, case and depth included, and what must not be caught.
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { allowedKinds, kindsNamed, notAllowed, PROTECTED, touchedWords } from './protectedrules.ts'
+import { allowedKinds, kindsNamed, notAllowed, PROTECTED, protectedParents, shutKinds, touchedWords } from './protectedrules.ts'
 
 const caught = (files: string[], ov?: string | string[]) => notAllowed(files, ov).map((x) => `${x.file}=${x.kind.allowAs}`)
 
@@ -33,4 +33,12 @@ test('Bug 487: the words name the files (five at most) and what each kind does; 
   assert.deepEqual(kindsNamed(`T-01: its branch changes files HQ protects: ${w}.`).map((k) => k.allowAs), ['.mcp.json', 'CLAUDE.md'])
   assert.equal(new Set(PROTECTED.map((k) => k.name)).size, PROTECTED.length)
   for (const a of PROTECTED) for (const b of PROTECTED) if (a !== b) assert.ok(!a.name.includes(b.name), `${a.name} / ${b.name}: kindsNamed would mix them up`)
+})
+
+// Bug 563: Claude Code's sandbox won't create a folder above a path it shuts, so HQ makes these first; never the protected folder itself
+test('Bug 563: the folders HQ makes above a protected one: .github only, and none once workflows are allowed', () => {
+  assert.deepEqual(protectedParents(PROTECTED), ['.github'])
+  assert.deepEqual(protectedParents(shutKinds([])), ['.github'])
+  assert.deepEqual(protectedParents(shutKinds(['.github/workflows/**'])), [])
+  for (const p of protectedParents(PROTECTED)) assert.deepEqual(notAllowed([p, `${p}/dependabot.yml`, `${p}/ISSUE_TEMPLATE/bug.md`], []), [], `${p} itself isn't protected`)
 })

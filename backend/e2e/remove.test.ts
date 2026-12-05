@@ -11,7 +11,7 @@ let hq: Hq
 beforeEach(async () => { hq = await startHq({ env: { HQ_AUTO_SOON_MS: '100', HQ_AUTO_TICK_MS: '500', HQ_REMOVE_SETTLE_MS: '3000' } }) })
 afterEach(async () => { await hq?.stop() })
 const answers = (port: number) => fetch(`http://127.0.0.1:${port}/`).then(() => true, () => false)
-const running = (mark: string) => execFileSync('ps', ['-axo', 'command='], { encoding: 'utf8' }).split('\n').some((l) => l.startsWith(mark))
+const running = (mark: string) => execFileSync('ps', ['-axo', 'command='], { maxBuffer: 1 << 26, encoding: 'utf8' }).split('\n').some((l) => l.startsWith(mark))
 
 async function project(name: string, tests = false) {
   const dir = hq.repo(name)

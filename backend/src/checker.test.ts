@@ -208,6 +208,17 @@ test('Bug 534: what the read settings must not shut: a replay\'s check works in 
   assert.ok(p.deny.includes(`Read(//${path.resolve(rec)}/**/.env)`)); assert.equal(p.blockReadsOutsideWorkingDirectories, true)
   await q('Nothing to say about this one.'); assert.equal(calls().at(-1).settings, null) // the plan and diff checks: --tools ''
 })
+test('Bug 574: a call that doesn\'t name its MCP servers (--strict-mcp-config with --mcp-config) isn\'t made: it would fetch the user\'s claude.ai connectors', async () => {
+  const n = calls().length, mcp = ['--strict-mcp-config', '--mcp-config', '{"mcpServers":{}}']
+  for (const args of [['--tools', '', ...PLAIN], ['--tools', '', '--mcp-config', '{"mcpServers":{}}', ...PLAIN], ['--tools', '', '--strict-mcp-config', ...PLAIN]]) {
+    assert.deepEqual(await call({ args: ['--model', 'sonnet', ...args], prompt: 'x' }), { kind: 'error', why: 'HQ\'s call to Claude Code didn\'t name its MCP servers' })
+  }
+  assert.equal(calls().length, n, 'nothing started')
+  // what it must not stop: the plan and diff checks, the backend checker, a tester's call with its own servers
+  assert.equal((await q('Nothing to say about this one.')).kind, 'answer'); assert.ok(calls().at(-1).strictMcp)
+  assert.equal((await reader(fs.mkdtempSync(path.join(home, 'wt-')), [])).kind, 'result'); assert.ok(calls().at(-1).strictMcp)
+  assert.equal((await call({ args: ['--model', 'sonnet', '--tools', '', ...mcp, ...PLAIN], prompt: 'x' })).kind, 'result')
+})
 test('Bug 534: a call that names no tools, or brings its own settings with file tools, isn\'t made', async () => {
   const n = calls().length
   assert.deepEqual(await call({ args: ['--model', 'sonnet', ...PLAIN], prompt: 'x' }), { kind: 'error', why: 'HQ\'s call to Claude Code named no tools' })

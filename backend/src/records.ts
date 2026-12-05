@@ -34,6 +34,8 @@ export type Repo = {
   test_cmd_refused: string | null
   /** The UI tester at the end of an auto run (uitester.ts): 'off' turns it off for this project; null follows HQ's setting. */
   ui_test: string | null
+  /** Bug 539: how many tests ran in the run behind the project's last merge into main (JSON, lastmerge.ts LastMerge), kept through a Clear. NULL: none yet. */
+  last_merge_test: string | null
 }
 /** One request the project's TPM is working on: a branch of the board. `handle` (F-1…) is how the TPM names it. `tpm_agent_id`
  *  and `tpm_parked_at` are from when every feature had its own TPM (before Bug 52); nothing reads them any more. */
@@ -80,8 +82,9 @@ export function keepPastChecks(ticketId: string, past: HqCheck[]): void {
  *  its summary gave (null when HQ couldn't read them), how long the test step took. `none`: HQ did not test it as it merged
  *  (it may have tested an earlier version): the user pressed Merge (`user`), or it was merged
  *  outside HQ, on GitHub or by hand (`outside`). `look`: how HQ's look at the app ended, right after those tests (smokerules.ts); none on a merge from before HQ
- *  looked. Frontend testruns.ts has the same type and says it in words. */
-export type MergeTest = { ran: 'pass'; test: string; counts: Counts | null; ms: number; on: string; at: number; look?: Look } | { ran: 'none'; by: 'user' | 'outside'; at: number }
+ *  looked. `parts` (Bug 539): what each part counted, when HQ ran the command part by part. Frontend testruns.ts has the same type and says it in words. */
+export type MergeTest = { ran: 'pass'; test: string; counts: Counts | null; ms: number; on: string; at: number; look?: Look
+  parts?: { dir: string; counts: Counts | null }[] } | { ran: 'none'; by: 'user' | 'outside'; at: number }
 
 /** Whether finished work goes to GitHub (push + PR) or stays local (Merge into main): a GitHub repo HQ can't push to (an
  *  open-source repo, say) is worked on locally. can_push null (GitHub couldn't be asked) keeps the GitHub way. */

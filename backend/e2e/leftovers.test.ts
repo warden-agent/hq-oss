@@ -36,7 +36,7 @@ async function looked(): Promise<void> {
 function orphan(cwd: string): Promise<number> {
   const arg = `61.${process.pid % 1000}${++n}`
   return new Promise((resolve) => spawn('sh', ['-c', `sleep ${arg} &`], { cwd, detached: true, stdio: 'ignore' }).once('exit', () => setTimeout(() => {
-    const pid = Number(execFileSync('ps', ['-axo', 'pid=,args=']).toString().split('\n').map((l) => l.trim()).find((l) => l.endsWith(` sleep ${arg}`))?.split(/\s+/)[0] ?? 0)
+    const pid = Number(execFileSync('ps', ['-axo', 'pid=,args='], { maxBuffer: 1 << 26 }).toString().split('\n').map((l) => l.trim()).find((l) => l.endsWith(` sleep ${arg}`))?.split(/\s+/)[0] ?? 0)
     pids.push(pid); resolve(pid)
   }, 200)))
 }
@@ -152,9 +152,12 @@ test('what was left while HQ was down goes when it starts again; what a command 
 })
 
 test('Bug 81: an engineer\'s own temp folder outlives an HQ restart while it runs, and goes with what was left in it once it stops', async () => {
-  const { eng } = await engineer('tmp-stop')
+  const { eng, wt } = await engineer('tmp-stop')
   const tmp = /^export CLAUDE_CODE_TMPDIR='(.+)'$/m.exec(fs.readFileSync(path.join(hq.hqHome, 'agents', eng.id, 'launch.sh'), 'utf8'))?.[1]
   assert.ok(tmp && fs.statSync(tmp).isDirectory() && (fs.statSync(tmp).mode & 0o777) === 0o700, tmp)
+  // Bug 561: its commands may use Unix sockets in that folder and its worktree, and nowhere else
+  const network = JSON.parse(fs.readFileSync(path.join(hq.hqHome, 'agents', eng.id, 'settings.json'), 'utf8')).sandbox.network
+  assert.deepEqual(network.allowUnixSockets, [fs.realpathSync(wt), fs.realpathSync(tmp)]); assert.equal(network.allowAllUnixSockets, false)
   const coverage = path.join(tmp, `claude-${process.getuid?.()}`, 'node-coverage-1'); fs.mkdirSync(coverage, { recursive: true })
   fs.writeFileSync(path.join(coverage, 'coverage-1.json'), 'x'.repeat(1_000_000)) // what a killed `--experimental-test-coverage` run leaves
   await hq.restart(); assert.equal(fs.existsSync(coverage), true)

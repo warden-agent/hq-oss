@@ -10,7 +10,7 @@ import { BIND, NOTE_CAP, PORTS } from './config.ts'
 import { run, now, one } from './db.ts'
 import { emit, patch } from './events.ts'
 import { agentByToken, getAgent, type Agent } from './agents.ts'
-import { readInbox, sendMessage, resolveRecipient, dmAllowed, displayName, patchQuestion, dropOldQuestions, labelledText } from './delivery.ts'
+import { readInbox, sendMessage, resolveRecipient, dmAllowed, teamAllowed, displayName, patchQuestion, dropOldQuestions, labelledText } from './delivery.ts'
 import { attention } from './attention.ts'
 import { addFeature, changeFinished, createTicket, finishedAndStopped, hqOpened, launchEngineer, liveEngineerOf, setDependencies, waitingOn, withTpmText }
   from './tickets.ts'
@@ -39,6 +39,7 @@ import { changeAsksReplan, replanAsk, replanDue, replanRefusal } from './replan.
 import { planWords } from './planwords.ts'
 import { engineerWord, NO_ENGINEER } from './stopword.ts'
 import { KEY_RULE, keyProblem } from './names.ts'
+import { CAPS } from './toolcaps.mjs'
 
 type ToolResult = { content: { type: 'text'; text: string }[]; isError?: boolean }
 const text = (s: string): ToolResult => ({ content: [{ type: 'text', text: s }] })
@@ -57,13 +58,15 @@ function noRepeat(t: Ticket, tpm: string): string {
     + ` (reason "answer", in_reply_to ${q.id}).`
 }
 // `kind` and `id` are plain strings here so a wrong one gets HQ's own words (criteria.ts readCriteria), not a schema error. `type` is the same as `kind`.
-const CRITERIA = z.array(z.object({ id: z.string().optional(), kind: z.string().optional(), type: z.string().optional(), text: z.string() }))
+// Bug 550: every list has a cap (toolcaps.mjs), so an oversized one is refused in one line before its items are looked at
+const CRITERIA = z.array(z.object({ id: z.string().optional(), kind: z.string().optional(), type: z.string().optional(), text: z.string() })).max(CAPS.criteria)
 const CRITERIA_ABOUT = 'a list of { kind, text }, at least one, one per thing that must be true when the ticket is done, checkable from outside the code:'
   + ' "when X happens, Y is true". kind "ui": what the user sees on the screen; "backend": stored records and how the API answers (status codes and responses'
   + ' are fine). No file names, function names or paths ("one new book record", not "a line in data/books.json"), nothing too vague to check ("works'
   + ' well", "is intuitive"): HQ refuses those. Cover the failure cases the ticket implies (empty input, duplicates). HQ numbers them A1, A2… (give `id`'
   + ' on every one to keep your own).'
-const TESTS = z.array(z.object({ criterion: z.string(), file: z.string().optional(), name: z.string().optional(), cant_test: z.string().optional() }))
+const TESTS = z.array(z.object({ criterion: z.string(), file: z.string().optional(), name: z.string().optional(), cant_test: z.string().optional() })).max(CAPS.tests)
+const KEYS = z.array(z.string()).max(CAPS.keys)
 function registerTools(s: McpServer, agent: Agent): void {
   const logCall = (tool: string, args: unknown) => emit({ agentId: agent.id, source: 'mcp', kind: `mcp.${tool}`, payload: { args } })
   const main = getRepo(agent.repo_id ?? '')?.default_branch ?? 'main' // the project's default branch, for the words below (Bug 210)
@@ -94,15 +97,20 @@ function registerTools(s: McpServer, agent: Agent): void {
     if (elsewhere && elsewhere.repo_id !== agent.repo_id) return fail(`${a.to} works on another project, and you can message only your own project's agents. `
       + 'Nothing was sent. Write to "tpm", "team", an agent id from your own project, or "user".')
     if (!to) return fail(a.to === 'tpm' ? 'The project\'s TPM isn\'t running. HQ showed your message to the user instead; stop and wait for a message.' : `Unknown recipient '${a.to}'.`)
-    if (to !== 'user' && to !== 'team') {
-      const ok = dmAllowed(agent, to, a.reason)
-      if (!ok.ok && (a.reason === 'blocker' || a.reason === 'question')) { // never lost silently: the user hears it instead
-        attention('dm_refused', `${displayName(agent.id)}'s ${a.reason} to ${displayName(to)} was refused (${ok.why}): ${a.body.slice(0, 400)}`, { agentId: agent.id, ticketId: agent.ticket_id })
+    // The limits on agents' messages: DMs to other agents (Bug 86) and messages to the whole team (Bug 550), each counted on its own
+    const ok: { ok: boolean; why?: string } = to === 'team' ? teamAllowed(agent) : to !== 'user' ? dmAllowed(agent, to, a.reason) : { ok: true }
+    if (!ok.ok) {
+      const whom = to === 'team' ? 'the team' : displayName(to)
+      // Bug 550: mcp.* calls are left out of the Events tab (Bug 248), so a refused message gets a line of its own there
+      emit({ agentId: agent.id, source: 'mcp', kind: 'message.refused', payload: { to, reason: a.reason, why: ok.why } })
+      if (a.reason === 'blocker' || a.reason === 'question') { // never lost silently: the user hears it instead
+        attention('dm_refused', `${displayName(agent.id)}'s ${a.reason} to ${whom} was refused (${ok.why}): ${a.body.slice(0, 400)}`, { agentId: agent.id, ticketId: agent.ticket_id })
         return fail(`${ok.why}. HQ showed this ${a.reason} to the user instead; stop and wait for a message.`)
       }
       // Bug 86: nothing wakes the agent once the limit clears, so a promise to resend it later is never kept
-      if (!ok.ok) return fail(`${ok.why}. Nothing was sent, and nothing will remind you to send it later: don't promise to resend it. `
-        + `If it still matters, put it in your next message to ${displayName(to)}.`)
+      return fail(`${ok.why}. Nothing was sent, and nothing will remind you to send it later: don't promise to resend it. `
+        + (to === 'team' ? `If it still matters, send it only to the one it is for (${agent.role === 'tpm' ? 'that engineer' : '"tpm" or that engineer'}).`
+          : `If it still matters, put it in your next message to ${whom}.`))
     }
     const m = sendMessage({ repoId: agent.repo_id, featureId: agent.feature_id, channel: to === 'team' ? 'team' : 'dm', from: agent.id, to: to === 'team' ? null : to, reason: a.reason, body: a.body, inReplyTo: a.in_reply_to ?? null })
     if (agent.role === 'engineer' && a.reason === 'question' && agent.ticket_id) {
@@ -170,7 +178,7 @@ function registerTools(s: McpServer, agent: Agent): void {
       inputSchema: { feature: z.string().optional(), key: z.string().optional().describe(`Usually left out: HQ names the ticket (T-12). If you give one, ${KEY_RULE},`
         + ' and it is unique in the project whatever its capitals'), title: z.string(), size: z.enum(['S', 'M', 'L']),
         spec: z.string().describe('What and why, and anything the engineer needs to know. Not the acceptance criteria: those go in `criteria`'),
-        criteria: CRITERIA.default([]).describe(CRITERIA_ABOUT), expected_files: z.array(z.string()).default([]), depends_on: z.array(z.string()).default([]) },
+        criteria: CRITERIA.default([]).describe(CRITERIA_ABOUT), expected_files: z.array(z.string()).max(CAPS.files).default([]), depends_on: KEYS.default([]) },
     }, async (a) => {
       logCall('create_ticket', a); const f = pick(a.feature); if (typeof f === 'string') return fail(f)
       const bad = a.key?.trim() ? keyProblem(a.key.trim()) : null; if (bad) return fail(`${bad} Leave the key out and HQ names it. Nothing was created.`) // Bug 515
@@ -244,7 +252,7 @@ function registerTools(s: McpServer, agent: Agent): void {
         : `${ok} Nobody has started on ${t.key} yet; its engineer gets ${hq ? 'it' : `the new ${news}`} when it starts.`)
     })
     s.registerTool('set_merge_order', {
-      description: 'Set the intended merge order of one feature\'s tickets (their keys).', inputSchema: { feature: z.string().optional(), keys: z.array(z.string()) },
+      description: 'Set the intended merge order of one feature\'s tickets (their keys).', inputSchema: { feature: z.string().optional(), keys: KEYS },
     }, async (a) => {
       logCall('set_merge_order', a); const f = a.feature ? pick(a.feature) : (a.keys[0] && byKey(a.keys[0]) ? getFeature(byKey(a.keys[0])!.feature_id)! : pick())
       if (typeof f === 'string') return fail(f)
@@ -261,7 +269,7 @@ function registerTools(s: McpServer, agent: Agent): void {
       description: 'Ask the user to decide something. HQ shows it on your box as "Your turn", with a button per choice. '
         + 'One plain question per call; 2-4 short choices when they fit. Their answer comes back as a message. '
         + 'With auto mode off, ask before a ticket grows or shrinks, or a known failure stays, with your suggestion as the first choice.',
-      inputSchema: { question: z.string(), choices: z.array(z.string()).default([]),
+      inputSchema: { question: z.string(), choices: z.array(z.string()).max(CAPS.choices).default([]),
         hard_to_undo: z.boolean().default(false).describe('In auto mode, only for things hard to undo: deleting the user\'s data, spending money, using logins or keys') },
     }, async (a) => {
       logCall('ask_user', a); const question = a.question.trim(), choices = a.choices.map((c) => c.trim()).filter(Boolean)
@@ -295,7 +303,7 @@ function registerTools(s: McpServer, agent: Agent): void {
     s.registerTool('set_dependencies', {
       description: 'Set which tickets (of the same feature) must be merged before this one may start (replaces its whole list; [] for none). '
         + 'Only for tickets not started yet. Use it when a ticket it waited on was removed, or the plan changed.',
-      inputSchema: { key: z.string(), depends_on: z.array(z.string()) },
+      inputSchema: { key: z.string(), depends_on: KEYS },
     }, async (a) => {
       logCall('set_dependencies', a); const t = byKey(a.key); if (!t) return fail('no such ticket')
       try {
@@ -374,9 +382,10 @@ function registerTools(s: McpServer, agent: Agent): void {
         + '`gone: true` for a screen that is gone. A changed line is one remove and one add; lines you leave out stay as they are. HQ puts it in the map when your '
         + 'ticket merges. No file names, paths or code terms: HQ refuses those, and a map over its size limit. Calling again adds to what you gave before.',
       inputSchema: { screens: z.array(z.object({ screen: z.string().describe('The screen\'s heading, as on the map ("Reading (tab)"), or a new one'),
-        add: z.array(z.string()).optional().describe('New lines, one per control: what it is, then what it does, with labels in quotes: "Add item" box + Add: puts an item on the list'),
-        remove: z.array(z.string()).optional().describe('Lines the screen no longer has, exactly as the map has them'),
-        gone: z.boolean().optional().describe('true when the whole screen is gone') })) },
+        add: z.array(z.string()).max(CAPS.lines).optional().describe('New lines, one per control: what it is, then what it does, with labels in quotes: '
+          + '"Add item" box + Add: puts an item on the list'),
+        remove: z.array(z.string()).max(CAPS.lines).optional().describe('Lines the screen no longer has, exactly as the map has them'),
+        gone: z.boolean().optional().describe('true when the whole screen is gone') })).max(CAPS.screens) },
     }, async (a) => {
       logCall('update_feature_map', a); const t = ticketForAgent(agent); if (!t) return fail('no ticket bound')
       const c = readChange(a.screens); if ('error' in c) return fail(`${c.error} Nothing was kept.`)

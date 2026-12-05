@@ -304,3 +304,99 @@ test('Bug 482: a second message while the first one\'s start is under way waits 
   assert.deepEqual(await failed(), [])
   await stopAll(repo.id)
 })
+
+// Bug 565: a session that ends by itself while it writes its fresh start's note (before HQ's sweep, every 10 s, notices) leaves the box with nobody
+// running, so the user's message starts a new TPM at once (or their Resume a new engineer). The sweep then finished the fresh start as if nobody had:
+// it wrote HQ's note over the one the new session started from, its start of yet another session was refused ("already running"), and it parked the
+// project's TPM (or the ticket) with "Fresh start didn't finish" while the new one ran. Now it sees the session that took over and ends quietly.
+/** Whether `old`'s fresh start is over: the sweep finished it, its `finally` included (the mark it may set goes last). */
+const over = (old: any) => waitFor('the sweep to finish the fresh start', async () => { const a = await agent(old.id); return !a.fresh_start_at && !a.fresh_next_at }, 25_000)
+/** `old`'s fresh start (`then`) is asked for; its session ends by itself before it writes the note; `takeOver` starts the next session at once, before
+ *  the sweep (whose 10 s clock a test can't hold) gets there. False when the sweep came first after all: no test, the caller tries again. */
+async function endsBeforeNote(old: any, then: 'continue' | 'park', takeOver: () => Promise<any>): Promise<any | false> {
+  assert.equal((await hq.api(`agents/${old.id}/fresh-start`, { then })).status, 200)
+  await hq.hook(old.id, { hook_event_name: 'SessionEnd', reason: 'other' })
+  const a = await agent(old.id); if (a.status !== 'exited' || !a.fresh_start_at || a.fresh_next_at) return false
+  return takeOver()
+}
+const startedWhy = (id: string): string | undefined => {
+  const db = hq.db({ readOnly: true })
+  try { return (db.prepare("SELECT payload FROM events WHERE agent_id = ? AND kind = 'tpm.started'").get(id) as any)?.payload?.match(/"why":"(\w+)"/)?.[1] } finally { db.close() }
+}
+const noteText = (scope: string): string | undefined => {
+  const db = hq.db({ readOnly: true }); try { return (db.prepare("SELECT text FROM docs WHERE scope = ? AND key = 'note'").get(scope) as any)?.text } finally { db.close() }
+}
+
+test('Bug 565: the TPM ends by itself while writing its note and the user\'s message starts a new one: the sweep leaves that TPM alone', async () => {
+  for (const then of ['continue', 'park'] as const) {
+    for (let i = 0; ; i++) {
+      const { repo, tpm } = await setup(`b565${then[0]}${i}`)
+      const scope = `resume:repo:${repo.id}`
+      assert.equal((await hq.mcp(tpm.id, 'write_handoff_note', { text: '## What the user wants\n- B565-OLDER' })).isError, false) // an earlier note
+      const next = await endsBeforeNote(tpm, then, async () => {
+        const r = await hq.api(`repos/${repo.id}/message`, { body: 'B565-MSG are you there?' }); assert.equal(r.status, 200, JSON.stringify(r.json))
+        return r.json.agent.id !== tpm.id && startedWhy(r.json.agent.id) === 'message' && r.json.agent
+      })
+      if (!next) { assert.ok(i < 2, 'the sweep came first three times'); await stopAll(repo.id); continue }
+      assert.ok(prompt(next.id).includes('B565-MSG'))
+      await over(tpm)
+      assert.deepEqual(await failed(), [], then) // was "TPM … saved its note, but the new session didn't start: … TPM is already running"
+      const r = await repoRow(repo.id)
+      assert.equal(r.tpm_agent_id, next.id, then); assert.equal(r.tpm_parked_at, null, then) // was parked while the new TPM ran
+      assert.deepEqual((await tpms(repo.id)).map((a: any) => a.id), [next.id], then)
+      assert.match(noteText(scope) ?? '', /B565-OLDER/, then) // the note the new TPM started from stays: not HQ's "didn't leave a note"
+      const done = (await hq.api(`events?agent=${tpm.id}`)).json.find((e: any) => e.kind === 'fresh_start.done')
+      assert.equal(JSON.parse(done.payload).took, next.id, then)
+      await stopAll(repo.id); break
+    }
+  }
+})
+
+test('Bug 565: the same for an engineer whose ticket the user resumed; what it must not catch: a fresh start nobody took over', async () => {
+  for (let i = 0; ; i++) {
+    const { repo, f } = await setup(`b565e${i}`)
+    const t = await ticket(f, 'Ended'); const eng = await building(t)
+    const next = await endsBeforeNote(eng, 'continue', async () => {
+      const r = await hq.api(`tickets/${t.id}/resume`, {}); assert.equal(r.status, 200, JSON.stringify(r.json)); return r.json
+    })
+    if (!next) { assert.ok(i < 2, 'the sweep came first three times'); await stopAll(repo.id); continue }
+    await over(eng)
+    assert.deepEqual(await failed(), []) // was "… saved its note, but the new session didn't start: … still has an engineer running"
+    const now = await tk(t); assert.equal(now.assignee_agent_id, next.id); assert.equal(now.parked_at, null)
+    assert.deepEqual((await engineers(t)).map((a: any) => a.id), [next.id])
+    // Not caught: the new engineer's own session ends by itself before its note, and nobody takes over: the sweep writes HQ's note and starts one
+    assert.equal((await hq.api(`agents/${next.id}/fresh-start`, { then: 'continue' })).status, 200)
+    await hq.hook(next.id, { hook_event_name: 'SessionEnd', reason: 'other' })
+    const third = await waitFor('the sweep\'s new engineer', async () => { const e = (await engineers(t))[0]; return e && e.id !== next.id && (await tk(t)).assignee_agent_id === e.id && e }, 25_000)
+    assert.match(prompt(third.id), /didn't leave a note: its session ended first/)
+    await over(next); assert.deepEqual(await failed(), []); assert.equal((await tk(t)).parked_at, null)
+    await stopAll(repo.id); break
+  }
+})
+
+// The same while that start is still under way (held where it gets the checkout up to date): the sweep's own start was refused ("starting right now")
+// and parked the work, and the start under way then ran on a parked project. Held until the sweep has finished the fresh start, so no race here.
+test('Bug 565: the sweep comes while the user\'s new TPM, or new engineer, is still starting: it leaves that start alone', async () => {
+  const { dir, repo, f, tpm } = await setup('b565h')
+  const t = await ticket(f, 'Held'); const eng = await building(t)
+  for (const [old, start] of [[tpm, () => hq.api(`repos/${repo.id}/message`, { body: 'B565-HELD hello?' })], [eng, () => hq.api(`tickets/${t.id}/resume`, {})]] as const) {
+    assert.equal((await hq.api(`agents/${old.id}/fresh-start`, { then: 'continue' })).status, 200)
+    fs.rmSync(held, { force: true }); fs.writeFileSync(flag, fs.realpathSync(dir))
+    let started: Promise<{ status: number; json: any }> | undefined
+    try {
+      await hq.hook(old.id, { hook_event_name: 'SessionEnd', reason: 'other' })
+      started = start()
+      await waitFor('its start, held', () => fs.existsSync(held), 10_000)
+      await over(old) // the sweep, within 10 s, while the start is held
+    } finally { fs.rmSync(flag, { force: true }) }
+    const r = await started!; assert.equal(r.status, 200, JSON.stringify(r.json))
+    const next = old.role === 'tpm' ? r.json.agent : r.json
+    assert.notEqual(next.id, old.id); assert.deepEqual(await failed(), [], old.role)
+    if (old.role === 'tpm') { const row = await repoRow(repo.id); assert.equal(row.tpm_agent_id, next.id); assert.equal(row.tpm_parked_at, null) }
+    else { const now = await tk(t); assert.equal(now.assignee_agent_id, next.id); assert.equal(now.parked_at, null) }
+    const done = (await hq.api(`events?agent=${old.id}`)).json.find((e: any) => e.kind === 'fresh_start.done')
+    assert.equal(JSON.parse(done.payload).took, 'starting', old.role)
+  }
+  assert.equal((await tpms(repo.id)).length, 1); assert.equal((await engineers(t)).length, 1)
+  await stopAll(repo.id)
+})

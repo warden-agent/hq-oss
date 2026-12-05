@@ -9,6 +9,7 @@ import { useEscape } from './layers.ts'
 import { IDN_WORDS, isIdn, ownHosts, REGISTRY_RULE } from '../../backend/src/downloads.ts'
 import type { GhAccount } from '../../backend/src/ghwords.ts'
 import { ghAccount } from './ghaccount.ts'
+import { Boundary } from './Boundary.tsx'
 
 const statusColor: Record<string, string> = { working: 'bg-emerald-500/20 text-emerald-300', idle: 'bg-zinc-700/50 text-zinc-300', plan_review: 'bg-amber-500/20 text-amber-300', blocked: 'bg-rose-500/20 text-rose-300', paused: 'bg-rose-500/20 text-rose-300', launching: 'bg-sky-500/20 text-sky-300', exited: 'bg-zinc-800 text-zinc-500',
   planning: 'bg-sky-500/20 text-sky-300', implementing: 'bg-emerald-500/20 text-emerald-300', awaiting_answer: 'bg-amber-500/20 text-amber-300', pr_ready: 'bg-indigo-500/20 text-indigo-300', pr_open: 'bg-indigo-500/20 text-indigo-300', resolving: 'bg-amber-500/20 text-amber-300', merged: 'bg-emerald-500/30 text-emerald-200' }
@@ -65,7 +66,8 @@ export function Menu({ label, title, className = 'btn', align = 'right', childre
   useEscape(() => setOpen(false), open)
   return <div ref={ref} className="relative">
     <button className={className} title={title} aria-expanded={open} onClick={() => setOpen((o) => !o)}>{label}</button>
-    {open && <div ref={pop} className={`absolute top-full z-50 mt-1 rounded-lg border border-zinc-700 bg-zinc-900 p-2 shadow-xl ${align === 'right' ? 'right-0' : 'left-0'}`}>{children(() => setOpen(false))}</div>}
+    {open && <div ref={pop} className={`absolute top-full z-50 mt-1 rounded-lg border border-zinc-700 bg-zinc-900 p-2 shadow-xl ${align === 'right' ? 'right-0' : 'left-0'}`}>
+      <Boundary area="menu">{() => children(() => setOpen(false))}</Boundary></div>}
   </div>
 }
 /** Errors from actions (showError), newest first, so it's the oldest that scrolls out of view; each with ×, at most three at a time. Replaces alert(). In the page's

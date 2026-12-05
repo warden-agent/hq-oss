@@ -12,6 +12,12 @@
 //   value of the app's own .env files (HQ's copy of the user's, in the checkout), word for word, wherever the app prints it.
 // - After each action, once the app has gone quiet, the state paths are copied to snapshots/<n>/ when they changed (snaps.jsonl says which). HQ diffs
 //   them afterwards (timeline.ts).
+// - Bug 541: none of it is a file the recorder writes. The app runs in the same sandbox and checkout and could rewrite such a file (take a 500 out of
+//   api.jsonl, and a finding about it would read "fixed"). Each line goes to `tell` instead: the caller (scenariorun.mjs, uitesthost.mjs) says it to HQ as a
+//   signed line on its own stdout (resultline.mjs), and HQ writes the files in its own folder (recsink.ts). A line is { f, e, s, file, line, snap? }: `f`
+//   the folder (relative to spec.out: '' or a scenario's id, see `cut`), `e` that folder's era (a scenario started again begins a new one), `s` the line's
+//   number in it, so HQ can tell when one never came (`said`). The snapshots stay files in `out` (the app's own data, copied), and each one's hash is told
+//   with its line in snaps.jsonl (`snap`), for HQ to check the copy it takes against.
 // Plain Node, no imports from HQ. Each of the app's parts runs in a process group of its own, so a reset ends all of it with no `ps` (Bug 170: `npm start`
 // kept its port), and it still ends with the caller, as appstart.mjs says.
 // spec: { parts: [{ name, cwd, run, port, build? }], show, startMs, root, out, snapshot: [paths in root], seed: command }
@@ -22,7 +28,7 @@ import path from 'node:path'
 import { spawn } from 'node:child_process'
 import { createHash, createHmac, randomBytes } from 'node:crypto'
 import { startApp, stopApp } from './appstart.mjs'
-import { copyPlain, isPlainFile, readPlain } from './safefs.mjs'
+import { copyPlain, isPlainFile, readPlain, stateHash, withSidecars } from './safefs.mjs'
 import { HIDDEN, KEY_LINES, envSecrets, keyLine, redactDeep, redactText, redactUrl } from './redact.mjs'
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
@@ -42,8 +48,6 @@ function sh(command, cwd, timeoutMs) {
     k.on('exit', (code, sig) => { clearTimeout(t); resolve({ code: code ?? (sig ? 1 : 0), output: out.trim() }) })
   })
 }
-/** A state path's own files, and for a SQLite file its -wal and -shm, which hold what isn't in the main file yet. */
-const withSidecars = (rel) => [rel, `${rel}-wal`, `${rel}-shm`, `${rel}-journal`]
 /** Copies the state paths from `from` to `to` (both roots), only what exists, and of that only plain files and folders: a link is no data of the app's, and
  *  HQ reads the snapshots outside the sandbox (Bug 484). */
 function copyState(paths, from, to) {
@@ -53,19 +57,6 @@ function copyState(paths, from, to) {
   }
 }
 const clearState = (paths, root) => { for (const rel of paths.flatMap(withSidecars)) fs.rmSync(path.join(root, rel), { recursive: true, force: true }) }
-/** A fingerprint of the state paths: every plain file's path and contents (what copyState copies). */
-function stateHash(paths, root) {
-  const h = createHash('sha256')
-  const walk = (abs, rel) => {
-    let st; try { st = fs.lstatSync(abs) } catch { return }
-    if (st.isDirectory()) { for (const n of fs.readdirSync(abs).sort()) walk(path.join(abs, n), `${rel}/${n}`); return }
-    if (!isPlainFile(st)) return
-    let data; try { data = readPlain(abs, { encoding: null }) } catch { return }
-    h.update(`${rel}\0`); h.update(data); h.update('\0')
-  }
-  for (const rel of paths.flatMap(withSidecars)) walk(path.join(root, rel), rel)
-  return h.digest('hex')
-}
 /** The secret values of the app's .env files (`.env`, `.env.local`, …) in its root and in each part's folder: what HQ copied from the user's checkout. */
 function envValues(spec) {
   const out = []
@@ -97,11 +88,13 @@ const freePort = () => new Promise((resolve, reject) => {
 })
 
 /** Starts recording: seeds the state, builds and starts the app, puts the proxy in front. `{ rec }` when it's up, else `{ kind, why, output? }`:
- *  'no_seed' (the seed command failed), 'no_build', 'no_start' or 'skipped' (as startApp says). */
-export async function startRecording(spec) {
+ *  'no_seed' (the seed command failed), 'no_build', 'no_start' or 'skipped' (as startApp says). `tell(line)`: where each line of the recording goes
+ *  (Bug 541: to HQ, never a file here). */
+export async function startRecording(spec, tell) {
   const root = spec.root
-  // The logs' folder: spec.out, until `cut` names another (the UI tester's host gives each scenario its own). The seed's copy stays in spec.out.
-  let out = spec.out, files = {}, serverLog = -1
+  // The logs' folder: spec.out, until `cut` names another (the UI tester's host gives each scenario its own). The seed's copy stays in spec.out. `era`
+  // counts the folders opened, `lines` the lines told in this one; `over`: the recording ended, and nothing more is told
+  let out = spec.out, tag = '', era = 0, lines = 0, over = false
   // Bug 505: what is written down has its secrets hidden. A call whose path changed keeps `pathKey`, a keyed hash of the path as it was (the key is this
   // recording's, never written), so two calls are still told apart or matched (the timeline's "the same write twice") without the secret
   const known = { values: envValues(spec) }, salt = randomBytes(16)
@@ -111,14 +104,11 @@ export async function startRecording(spec) {
     return c
   }
   const said = (s) => typeof s === 'string' ? redactText(s, known) : s
-  const openLogs = (dir) => {
-    out = dir; fs.mkdirSync(path.join(out, 'snapshots'), { recursive: true })
-    files = Object.fromEntries(['actions', 'api', 'browser', 'snaps'].map((n) => [n, fs.openSync(path.join(out, `${n}.jsonl`), 'a')]))
-    serverLog = fs.openSync(path.join(out, 'server.log'), 'a')
-  }
-  const log = (n, o) => { try { fs.writeSync(files[n], `${JSON.stringify(clean(o))}\n`) } catch { /* closed: the run is over */ } }
-  const onLine = serverLines((text) => { try { fs.writeSync(serverLog, text) } catch { /* closed */ } }, known)
-  const closeLogs = () => { for (const fd of [...Object.values(files), serverLog]) { try { fs.closeSync(fd) } catch { /* closed */ } } }
+  const openLogs = (dir) => { out = dir; tag = path.relative(spec.out, dir); era++; lines = 0; over = false; fs.mkdirSync(path.join(out, 'snapshots'), { recursive: true }) }
+  const told = (file, line, snap) => { if (!over) tell({ f: tag, e: era, s: ++lines, file, line, ...(snap ? { snap } : {}) }) }
+  const log = (n, o, snap) => told(n, JSON.stringify(clean(o)), snap)
+  const onLine = serverLines((text) => told('server', text.replace(/\n$/, '')), known)
+  const closeLogs = () => { over = true }
   openLogs(spec.out)
 
   // The seed: written once by its command on empty state paths, then kept to put back at every reset.
@@ -140,7 +130,7 @@ export async function startRecording(spec) {
   let target = app.port, down = false // `down`: during a reset, when there is no app to send a request to
 
   // The proxy: every request is piped to the app as it comes, and its reply back; a stream's line is written when its reply starts, the rest when it ends.
-  let seq = 0, inflight = 0, lastActivity = Date.now(), action = null, era = 0 // `era`: which log folder is open (cut): a call is written where it began, or not at all
+  let seq = 0, inflight = 0, lastActivity = Date.now(), action = null // `era`: which log folder is open (cut): a call is written where it began, or not at all
   const busy = new Set()
   const server = http.createServer((req, res) => {
     const call = { i: ++seq, at: Date.now(), method: req.method, path: req.url, action }, chunks = [], began = era
@@ -185,11 +175,13 @@ export async function startRecording(spec) {
   const sockets = new Set(); server.on('connection', (c) => { sockets.add(c); c.on('close', () => sockets.delete(c)) })
 
   let snaps = 0, lastHash = null
-  /** Copies the state paths when they changed since the last snapshot. Returns its number. */
+  /** Copies the state paths when they changed since the last snapshot. Returns its number. The copy's own hash goes to HQ with its line (Bug 541): the copy
+   *  is a file the app could change afterwards, and HQ takes it only as it was. */
   const snapshot = (label) => {
     const n = snaps++, hash = stateHash(spec.snapshot, root), changed = hash !== lastHash
-    if (changed) copyState(spec.snapshot, root, path.join(out, 'snapshots', String(n).padStart(4, '0')))
-    log('snaps', { n, at: Date.now(), label, changed, hash: hash.slice(0, 16), action }); lastHash = hash
+    let snap = null
+    if (changed) { const to = path.join(out, 'snapshots', String(n).padStart(4, '0')); copyState(spec.snapshot, root, to); snap = { n, hash: stateHash(spec.snapshot, to) } }
+    log('snaps', { n, at: Date.now(), label, changed, hash: hash.slice(0, 16), action }, snap); lastHash = hash
     return n
   }
   let marks = 0
@@ -219,7 +211,12 @@ export async function startRecording(spec) {
     },
     /** From here on everything is written to `dir`, a folder of its own (made here): one scenario of many against the same app, with its own actions and
      *  snapshots counted from the start. The caller resets next, so the folder's first snapshot is the seed. */
-    cut(dir) { closeLogs(); openLogs(dir); era++; snaps = 0; lastHash = null; marks = 0; action = null },
+    cut(dir) { openLogs(dir); snaps = 0; lastHash = null; marks = 0; action = null },
+    /** What has been told of the folder open now: its era and how many lines (Bug 541). The caller tells HQ this with its result, so HQ knows the recording
+     *  it wrote is whole. */
+    said: () => ({ e: era, lines }),
+    /** A line the caller adds to the folder open now: which lines of the browser tools' console log a step added (uitesthost.mjs). */
+    consoleRefs(o) { log('console-refs', o) },
     /** Something the caller's browser said that HQ didn't see itself (a console error the browser tools reported): one line in browser.jsonl. */
     seen(o) { log('browser', { at: Date.now(), ...o, action }) },
     /** Console errors, uncaught errors and failed requests of a Playwright page the caller owns. */
@@ -243,7 +240,7 @@ export async function startRecording(spec) {
       app = again; target = again.port; down = false; lastHash = null
       const n = snapshot('reset'); rec.mark('reset', 'end', { ok: true }); return n
     },
-    /** Ends the app and the proxy, and closes the logs. */
+    /** Ends the app and the proxy, and the recording. */
     async stop() {
       server.close(); for (const c of sockets) c.destroy()
       await stopApp(app.kids, Object.values(app.ports ?? {}))

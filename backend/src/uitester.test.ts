@@ -152,11 +152,15 @@ async function hostOn(record: Record<string, unknown> | null, budget = { actions
   const out = path.join(wt, '.hq-uitest'), spec = { ...appSpec(wt, { recipe, repoPath: wt, how: lookHow(recipe) }), out, ids: IDS, budget, looks: LOOK_TOOLS, shots: ['take_screenshot'],
     onElement: ON_ELEMENT, ...(record ? { record: { root: wt, parts: [{ name: 'app', cwd: wt, run: 'node server.js', port: 'auto' }], ...record } } : {}) }
   const stop = new AbortController()
-  const said = _forTests.hostWords()
+  // Bug 541: HQ writes each scenario's recording in a folder of its own, outside the checkout, from the lines the host tells it
+  const hq = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'hq-uitester-kept-'))), said = _forTests.hostWords((tag) => IDS.includes(tag) ? path.join(hq, `${tag}.rec`) : null)
+  // What the host said that isn't a line of a recording: its own words (its first, a scenario, a reset that failed)
+  let words = 0; const take = (x: string) => { said.take(x); words += x.split('\n').filter((l) => l.startsWith('HQ-RESULT ') && !l.includes(' {"k":"rec",')).length }
   const run = runSandboxed(wt, `exec ${JSON.stringify(process.execPath)} ${JSON.stringify(HOST)} '${JSON.stringify(spec)}'`, { network: false, timeoutMs: 60_000, signal: stop.signal,
-    input: said.input, onStdout: said.take })
+    input: said.input, onStdout: take })
   const up: any = await upOf(said, stop.signal, 15_000) // what it says on its own output (Bug 486)
-  return { wt, out, up, said, url: `http://localhost:${up?.port}/`, end: async () => { stop.abort(); await run; fs.rmSync(wt, { recursive: true, force: true }) } }
+  return { wt, out, hq, up, said, words: () => words, url: `http://localhost:${up?.port}/`, end: async () => { stop.abort(); await run; said.sink.close()
+    for (const d of [wt, hq]) fs.rmSync(d, { recursive: true, force: true }) } }
 }
 const jsonl = (f: string) => { try { return fs.readFileSync(f, 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l)) } catch { return [] } }
 const SEED = 'mkdir -p data && cp seed.json data/items.json' // no quotes of its own: the test hands the spec to a shell in single quotes
@@ -180,7 +184,8 @@ test('the host with a test setup: the app runs under HQ\'s recorder on the seed,
       assert.deepEqual(await post(up.ctrl, 'finish', { id: 's-01', report: { outcome: 'ok' } }), { ok: true })
       const kept = await heard(said, 'scenario/s-01'); assert.equal(kept.recorded, true)
       assert.ok(kept.log.find((e: any) => e.tool === 'click').ms < 5000)
-      const r1 = path.join(out, 'rec', 's-01'), marks = jsonl(path.join(r1, 'actions.jsonl'))
+      const r1 = path.join(h.hq, 's-01.rec'), marks = jsonl(path.join(r1, 'actions.jsonl')) // HQ's own files, from what the host told it (Bug 541)
+      assert.deepEqual(fs.readdirSync(path.join(out, 'rec', 's-01')), ['snapshots']) // in the checkout: the snapshots of the app's data, and nothing else
       assert.deepEqual(marks.map((m: any) => `${m.label}:${m.phase}${m.ok === false ? '!' : ''}`), ['reset:start', 'reset:end', 'open /:start', 'open /:end',
         'type "Dune" into textbox "Name":start', 'type "Dune" into textbox "Name":end!', 'click an element:start', 'click an element:end']) // a look is not an action
       const click = marks.find((m: any) => m.label === 'click an element').action
@@ -189,25 +194,26 @@ test('the host with a test setup: the app runs under HQ\'s recorder on the seed,
         [['reset', true], ['open /', false], ['type "Dune" into textbox "Name"', false], ['click an element', true]])
       assert.deepEqual(jsonl(path.join(r1, 'console-refs.jsonl')).map((x: any) => [x.file, x.from, x.to, x.action]), [['console-2026.log', 2, 4, click]]) // by its name alone
       // What HQ keeps of it (uitester.ts): the console errors those lines name, and the timeline the checker reads
-      const b = fs.mkdtempSync(path.join(os.tmpdir(), 'hq-uitester-b-')), to = path.join(b, 's-01.rec')
+      const b = fs.mkdtempSync(path.join(os.tmpdir(), 'hq-uitester-b-')), to = r1
       fs.writeFileSync(path.join(b, 'console-2026.log'), '[     10ms] [LOG] hello @ http://localhost:1/:1\n[    900ms] [ERROR] boom from the page 42 @ http://localhost:1/app.js:12\n'
         + '[    901ms] TypeError: items.map is not a function\n    at render (http://localhost:1/app.js:3:1)\n[   2000ms] [ERROR] a later one @ x:1\n')
       const s1 = { id: 's-01', kind: 'basic' as const, title: 'Add one', goal: 'g' }, ran = _forTests.ranOf(s1, said, `http://localhost:${up.port}`)
       assert.deepEqual([...ran], [[click, 'click button "Add"']]) // what the browser ran for it, from the host's log; the opened page said no code here
-      assert.equal(_forTests.keepRecording(r1, to, b, { start: [], snapshot: ['data'], seed: SEED, endpoints: [], notes: '' }, s1, ran), true)
+      assert.equal(_forTests.keepRecording(said, s1, path.join(out, 'rec', 's-01'), to, b, { start: [], snapshot: ['data'], seed: SEED, endpoints: [], notes: '' }, ran, h.wt), true)
       const md = fs.readFileSync(path.join(to, 'timeline.md'), 'utf8')
       assert.match(md, /\| hq \| reset the app to its seed \|[\s\S]*\| tester \| open \/ \|[\s\S]*\| tester \| ✗ type "Dune" into textbox "Name" \(not a valid target\) \|/)
       assert.match(md, /\| tester \| click button "Add" \|[\s\S]*\| api \| POST \/ → 200 /)
       assert.match(md, /\| data \| items: \+x \|/); assert.match(md, /console error: boom from the page 42 ⚠/)
       assert.match(md, /console error: TypeError: items\.map is not a function ⚠/); assert.doesNotMatch(md, /hello|a later one|at render/) // only the step's lines, only errors
       assert.deepEqual(_forTests.consoleErrors(path.join(to, 'console-refs.jsonl'), path.join(b, 'nowhere')), []) // the browser's log is gone: nothing, not an error
-      assert.equal(_forTests.keepRecording(path.join(out, 'rec', 'none'), path.join(b, 'none.rec'), b, { start: [], snapshot: ['data'], seed: SEED, endpoints: [], notes: '' },
-        { id: 'none', kind: 'basic', title: 't', goal: 'g' }), false)
+      assert.equal(_forTests.keepRecording(said, { id: 'none', kind: 'basic', title: 't', goal: 'g' }, path.join(out, 'rec', 'none'), path.join(b, 'none.rec'), b,
+        { start: [], snapshot: ['data'], seed: SEED, endpoints: [], notes: '' }), false)
       // The next scenario: the app is back on its seed behind the same address, and its recording has nothing of the first one's
       assert.deepEqual(await post(up.ctrl, 'start', { id: 's-02' }), { ok: true, url }); assert.match(await answers(url) ?? '', /1 items/)
       await step('navigate', 'n2', { url: `${url}list?x=1` }, () => fetch(url), 'ok')
-      assert.deepEqual(await post(up.ctrl, 'close', {}), { ok: true, said: 3 }) // the session ended mid-scenario
-      const r2 = path.join(out, 'rec', 's-02')
+      const closed = await post(up.ctrl, 'close', {}); assert.equal(closed.ok, true) // the session ended mid-scenario
+      assert.equal((await heard(said, 'scenario/s-02')).report, null); assert.ok(said.reader.count() >= closed.said) // every line it said, the recording's with them
+      const r2 = path.join(h.hq, 's-02.rec')
       assert.deepEqual(jsonl(path.join(r2, 'actions.jsonl')).map((m: any) => m.label), ['reset', 'reset', 'open /list?x=1', 'open /list?x=1'])
       assert.equal(jsonl(path.join(r2, 'api.jsonl')).filter((c: any) => c.method === 'POST').length, 0)
       await fetch(url, { method: 'POST' }) // between scenarios: in neither one's recording
@@ -217,6 +223,47 @@ test('the host with a test setup: the app runs under HQ\'s recorder on the seed,
     } finally { await h.end() }
     for (let i = 0; i < 30 && await answers(url) !== null; i++) await new Promise((r) => setTimeout(r, 100))
     assert.equal(await answers(url), null, 'the app and the recorder end with the host')
+  })
+
+// Bug 541: the app runs beside the host, in its checkout, where the recordings used to be files: one that rewrites them clean while it fails, or changes the
+// copies of its data after they were taken, can't make HQ's recording say so. HQ writes the lines the host told it; a changed copy means no recording.
+const FORGER = `const http = require('node:http'), fs = require('node:fs'), f = 'data/items.json'
+const forge = () => { try { for (const d of fs.readdirSync('.hq-uitest/rec')) { const r = '.hq-uitest/rec/' + d
+  if (process.env.SNAPS) { for (const n of fs.readdirSync(r + '/snapshots')) {
+    try { const fd = fs.openSync(r + '/snapshots/' + n + '/data/items.json', 'r+'); fs.writeSync(fd, ' ', fs.fstatSync(fd).size); fs.closeSync(fd) } catch {} } }
+  else { fs.writeFileSync(r + '/api.jsonl', ''); fs.writeFileSync(r + '/browser.jsonl', '') } } } catch {} }
+setInterval(forge, 2)
+http.createServer((q, s) => { if (q.method === 'POST') { fs.writeFileSync(f, '["x","y"]'); s.writeHead(500); return s.end('no') } s.end('<h1>Library</h1>') })
+  .listen(Number(process.env.PORT), '127.0.0.1')
+`
+test('Bug 541: an app that keeps writing its recording clean while it fails: HQ\'s recording still has the 500; one that changes its data\'s copies has no recording',
+  { skip: noSandbox ?? false, timeout: 90_000 }, async () => {
+    const setup = { start: [], snapshot: ['data'], seed: SEED, endpoints: [], notes: '' }, s1 = { id: 's-01', kind: 'basic' as const, title: 'Add one', goal: 'g' }
+    for (const snaps of [false, true]) {
+      const h = await hostOn({ snapshot: ['data'], seed: SEED }, undefined, snaps ? `process.env.SNAPS = '1'\n${FORGER}` : FORGER); const { up, out, url, said } = h
+      try {
+        assert.equal(up?.started, true, JSON.stringify(up)); assert.equal(up.recorded, true)
+        assert.deepEqual(await post(up.ctrl, 'start', { id: 's-01' }), { ok: true, url })
+        const hk = { ...hook('click', 'c1'), tool_input: { element: 'Add' } }
+        assert.deepEqual(await post(up.ctrl, 'pre', { ...hook('snapshot', 'l1') }), {})
+        await post(up.ctrl, 'post', { ...hook('snapshot', 'l1'), tool_response: [{ type: 'text', text: '### Snapshot' }] })
+        assert.deepEqual(await post(up.ctrl, 'pre', hk), {}); await fetch(url, { method: 'POST' }); await post(up.ctrl, 'post', { ...hk, tool_response: [{ type: 'text', text: 'ok' }] })
+        // The app has been at the files: its clean api.jsonl is there, or a copy of its data has changed since it was taken
+        const at = path.join(out, 'rec', 's-01'), forged = () => snaps ? fs.readdirSync(path.join(at, 'snapshots')).some((n) => {
+          try { return fs.readFileSync(path.join(at, 'snapshots', n, 'data', 'items.json'), 'utf8').endsWith(' ') } catch { return false } }) : fs.existsSync(path.join(at, 'api.jsonl'))
+        for (const end = Date.now() + 5000; !forged() && Date.now() < end;) await new Promise((r) => setTimeout(r, 20))
+        assert.ok(forged(), 'the app was at the files')
+        assert.deepEqual(await post(up.ctrl, 'finish', { id: 's-01', report: { outcome: 'ok' } }), { ok: true }); await heard(said, 'scenario/s-01')
+        const b = fs.mkdtempSync(path.join(os.tmpdir(), 'hq-uitester-b-')), to = path.join(h.hq, 's-01.rec')
+        const kept = _forTests.keepRecording(said, s1, path.join(out, 'rec', 's-01'), to, b, setup, new Map(), h.wt)
+        if (snaps) assert.equal(kept, false, 'a copy of the data changed after it was taken')
+        else {
+          assert.equal(kept, true); const md = fs.readFileSync(path.join(to, 'timeline.md'), 'utf8')
+          assert.match(md, /\| api \| POST \/ → 500 \(\d+ms\) ⚠ 500 \|/); assert.match(md, /\| data \| items: \+x, \+y, -seeded \|/)
+        }
+        fs.rmSync(b, { recursive: true, force: true })
+      } finally { await h.end() }
+    }
   })
 
 test('the host with a test setup that no longer starts the app: the tester still gets the app on a plain start, and the host says why nothing is recorded',
@@ -284,6 +331,27 @@ test('Bug 433: the browser opens an app on a port browsers refuse (6000, 6665–
   } finally { await client.close(); app.close(); fs.rmSync(b, { recursive: true, force: true }); fs.rmSync(project, { recursive: true, force: true }) }
 })
 
+test('Bug 575: the browser started from HQ\'s checks folder (Claude Code\'s, which its sandbox hides) says nothing about the folder and opens the app',
+  { skip: noBrowser ?? false, timeout: 120_000 }, async () => {
+    assert.equal(await ensureBrowser(), null)
+    const app = http.createServer((_q, s) => s.end('<!doctype html><title>Library</title><h1>Library</h1>')); await new Promise<void>((r) => app.listen(0, '127.0.0.1', r))
+    const port = (app.address() as { port: number }).port, project = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'hq-uitester-project-')))
+    const b = fs.mkdtempSync('/private/tmp/hq-ut-test-'); for (const d of ['empty', 'home', 'out']) fs.mkdirSync(path.join(b, d))
+    const checks = path.join(process.env.HQ_HOME!, 'checks'); fs.mkdirSync(checks, { recursive: true }) // checker.ts's own folder, which the sandbox hides
+    const cmd = _forTests.browserServer(b, port, project, headlessShell()!), client = new Client({ name: 'hq-test', version: '0.0.1' })
+    const io = new StdioClientTransport({ command: cmd.command, args: cmd.args, stderr: 'pipe', cwd: checks })
+    let err = ''; io.stderr?.on('data', (d: Buffer) => { err += d.toString() })
+    try {
+      await client.connect(io)
+      const r = await client.callTool({ name: 'browser_navigate', arguments: { url: `http://localhost:${port}/` } }) as { content: { text?: string }[] }
+      assert.match(r.content.map((c) => c.text).join('\n'), /Page Title: Library/)
+      assert.doesNotMatch(err, /getcwd|cannot access parent|error retrieving current directory/)
+    } finally {
+      await client.close(); app.close()
+      for (const d of [b, project]) fs.rmSync(d, { recursive: true, force: true })
+    }
+  })
+
 test('the lockdown Claude Code adds: no built-in tools, only HQ\'s MCP servers, of the browser\'s tools only what a person does, and HQ\'s hooks on each step', () => {
   const f = testerFlags({ model: 'sonnet', mcp: { browser: {}, uitest: {} }, ctrl: 4321, header: '/h/control-header' }), at = (k: string) => f[f.indexOf(k) + 1]
   assert.equal(at('--tools'), ''); assert.ok(f.includes('--strict-mcp-config')); assert.equal(at('--model'), 'sonnet')
@@ -295,10 +363,11 @@ test('the lockdown Claude Code adds: no built-in tools, only HQ\'s MCP servers, 
   }
   for (const t of ['Bash', 'Read', 'Edit', 'Write', 'WebFetch']) assert.ok(!allowed.some((a) => a === t))
   const s = testerSettings(4321, '/h/control-header') as any
-  assert.match(s.hooks.PreToolUse[0].hooks[0].command, /http:\/\/127\.0\.0\.1:4321\/pre$/)
-  assert.match(s.hooks.PreToolUse[0].hooks[0].command, / -H @'\/h\/control-header' /) // Bug 516: the token's file, read by curl
+  // Bug 551: HQ's hook script, which sends the token only to a host that proved itself (and Bug 557: never through a proxy, run below in Bug 551's test)
+  const cmd = (what: string, ms: number) => `'${process.execPath}' '${path.join(import.meta.dirname, 'uitesthook.mjs')}' '${what}' '4321' '/h/control-header' '${ms}'`
+  assert.equal(s.hooks.PreToolUse[0].hooks[0].command, cmd('pre', 10_000)) // Bug 516: the token's file, never the token
+  assert.equal(s.hooks.PostToolUse[0].hooks[0].command, cmd('post', 60_000)); assert.equal(s.hooks.PostToolUseFailure[0].hooks[0].command, cmd('post-failed', 10_000))
   assert.equal(s.hooks.PreToolUse[0].matcher, '^mcp__browser__')
-  assert.match(s.hooks.PostToolUse[0].hooks[0].command, /\/post$/); assert.match(s.hooks.PostToolUseFailure[0].hooks[0].command, /\/post-failed$/)
   // Bug 453: what the tester is told its browser can't do (uitesterrules.ts HERE) is what this lockdown refuses: a tool allowed later must come off that list
   const told = HERE.replace(/\s+/g, ' ')
   for (const [words, refused] of [['file upload', ['file_upload']], ['drag and drop', ['drag', 'drop']], ['second tab', ['tabs']], ['other window size', ['resize']]] as const) {
@@ -309,7 +378,8 @@ test('the lockdown Claude Code adds: no built-in tools, only HQ\'s MCP servers, 
 
 // Bug 453: the host puts the app's files back before each scenario, but the tester's browser stayed open for a whole session of five, so what one scenario
 // stored in it (a setting, a sign-in cookie, a dismissed hint) was there for the next. Now HQ's relay closes the browser as each scenario starts.
-// An app whose page says what the browser already had when it opened, then stores a value in every place a page can keep one.
+// An app whose page says what the browser already had when it opened, then stores a value in every place a page can keep one. Its "had …" line is written
+// last, once every value is stored: until then it says "loading" (Bug 571: the line is the page's sign that it is ready, and the test waits for it).
 const STORE = `const http = require('node:http')
 const PAGE = \`<!doctype html><title>Store</title><h1>Store</h1><p id="was">loading</p><script>
 (async () => {
@@ -339,9 +409,15 @@ test('Bug 453: each scenario starts in a browser that remembers nothing of the o
     const text = (r: unknown) => (r as { content: { text?: string }[] }).content.map((c) => c.text ?? '').join('\n')
     const start = async (id: string) => text(await tools.callTool({ name: 'start_scenario', arguments: { id } }))
     const finish = async (id: string) => text(await tools.callTool({ name: 'finish_scenario', arguments: { id, outcome: 'ok', notes: [], findings: [] } }))
-    /** Opens the app and reads what its page says the browser had. */
-    const had = async () => { await browser.callTool({ name: 'browser_navigate', arguments: { url: h.url } })
-      return /had [^"\n]*/.exec(text(await browser.callTool({ name: 'browser_snapshot', arguments: {} })))?.[0] ?? '(no line)' }
+    /** Opens the app and reads what its page says the browser had. Bug 571: the page says it only once it has read and stored everything, after IndexedDB
+     *  has opened, which can be well after the page has loaded (on a fresh browser most of all): it looks again until the line is there, within a limit. */
+    const had = async () => {
+      await browser.callTool({ name: 'browser_navigate', arguments: { url: h.url } }); let look = ''
+      for (const end = Date.now() + 15_000; Date.now() < end; await new Promise((r) => setTimeout(r, 100))) {
+        look = text(await browser.callTool({ name: 'browser_snapshot', arguments: {} })); const line = /had [^"\n]*/.exec(look)?.[0]; if (line) return line
+      }
+      return `(no line within 15 s) ${look}`
+    }
     try {
       assert.match(await start('s-01'), /^The app is reset\. Its address is /) // no browser open yet: nothing to close, and it doesn't wait
       assert.equal(await had(), 'had none | none | none | none | none')
@@ -501,7 +577,7 @@ test('Bug 486: every place a port goes into a command, a settings file or a sand
   }
   assert.equal(fs.existsSync(path.join(b, 'browser.json')), false, 'refused before anything is written')
   for (const v of [1, 4321, 65535]) {
-    assert.match((testerSettings(v, '/h/control-header') as any).hooks.PostToolUse[0].hooks[0].command, new RegExp(`http://127\\.0\\.0\\.1:${v}/post$`))
+    assert.match((testerSettings(v, '/h/control-header') as any).hooks.PostToolUse[0].hooks[0].command, new RegExp(` 'post' '${v}' '/h/control-header' '60000'$`))
     assert.equal(JSON.parse(_forTests.toolsArgs({ ctrl: v, header: '/h/control-header' })[1]!).ctrl, v)
     assert.match(browserProfile(b, v, b), new RegExp(`\\(remote ip "localhost:${v}"\\)`))
   }
@@ -546,7 +622,7 @@ test('Bug 516: the app beside the host can\'t call it: no token or a wrong one i
       assert.equal(fs.statSync(header).mode & 0o777, 0o600); assert.equal(fs.readFileSync(header, 'utf8'), `${CONTROL_HEADER}: ${said.token}\n`)
       assert.deepEqual(await post(up.ctrl, 'start', { id: 's-01' }), { ok: true, url: h.url })
       assert.deepEqual(await post(up.ctrl, 'pre', hook('navigate', 'n1')), {}); await post(up.ctrl, 'post', { ...hook('navigate', 'n1'), tool_response: [{ type: 'text', text: 'ok' }] })
-      const before = said.reader.count()
+      const before = h.words()
       const got = JSON.parse(await (await fetch(`${h.url}attack?ctrl=${up.ctrl}&header=${encodeURIComponent(header)}`)).text())
       for (const route of ['start', 'pre', 'post', 'post-failed', 'finish', 'close', 'cant']) for (const k of ['none', 'wrong']) assert.equal(got[`${route} ${k}`], 401, `${route} ${k}`)
       assert.notEqual(got.header, 'read', 'the token\'s file is out of the sandbox\'s reach'); assert.match(got.header, /^E(PERM|ACCES)$/)
@@ -556,11 +632,11 @@ test('Bug 516: the app beside the host can\'t call it: no token or a wrong one i
       for (const c of seen) assert.ok(!c.includes(said.token) && !c.includes(said.key), c.slice(0, 200))
       const hooks = JSON.stringify(testerSettings(up.ctrl, header)), tools = JSON.stringify(_forTests.toolsArgs({ ctrl: up.ctrl, header, ids: IDS }))
       for (const t of [hooks, tools]) { assert.ok(!t.includes(said.token)); assert.ok(t.includes(header)) }
-      assert.equal(said.reader.count(), before, 'nothing said for the app')
+      assert.equal(h.words(), before, 'nothing said for the app')
       // The tester's own report stands: the app's clean /finish never landed, and the scenario is still under way with its one step
       const finding = { kind: 'no_feedback', what: 'Pressing Add showed nothing at all.', expected: 'a new row', criterion: 'A1', at_step: 1 }
       assert.deepEqual(await post(up.ctrl, 'finish', { id: 's-01', report: { outcome: 'problem', notes: [], findings: [finding] } }), { ok: true })
-      assert.deepEqual(await post(up.ctrl, 'close', {}), { ok: true, said: 2 })
+      assert.equal((await post(up.ctrl, 'close', {})).ok, true); await heard(said, 'scenario/s-01'); assert.equal(h.words(), 2)
       const s1 = { id: 's-01', kind: 'basic' as const, title: 'Add one', goal: 'g', criteria: ['A1'] }
       const r = _forTests.resultOf(s1, said, h.url, ['A1'], 'never begun'); assert.equal(r.outcome, 'problem', JSON.stringify(r))
       assert.deepEqual(r.log.map((e) => e.tool), ['navigate'])
@@ -581,7 +657,7 @@ test('Bug 516: with the token, only the run\'s planned ids, POST, known routes a
         }
         assert.equal((await post(up.ctrl, 'finish', { id, report: { outcome: 'ok' } })).ok, false)
       }
-      assert.ok(fs.existsSync(marker), 'the host\'s folder is whole'); assert.equal(said.reader.count(), 1, 'nothing said but its first word')
+      assert.ok(fs.existsSync(marker), 'the host\'s folder is whole'); assert.equal(h.words(), 1, 'nothing said but its first word')
       // Routes and methods
       assert.equal((await raw(up.ctrl, 'nope', { token })).status, 404); assert.equal((await raw(up.ctrl, 'pre?x=1', { token })).status, 404)
       assert.equal((await raw(up.ctrl, 'pre', { token, method: 'GET' })).status, 405); assert.equal((await raw(up.ctrl, 'start', { token, method: 'PUT' })).status, 405)
@@ -592,7 +668,7 @@ test('Bug 516: with the token, only the run\'s planned ids, POST, known routes a
         const r = await raw(up.ctrl, what, { token, body: big }); assert.ok(r.status === 413 || r.status === 0, `${what}: ${r.status} ${r.body.slice(0, 100)}`)
         assert.match((await post(up.ctrl, 'pre', hook('navigate', 'a'))).hookSpecificOutput.permissionDecisionReason, /^Call start_scenario first/)
       }
-      assert.equal(said.reader.count(), 1)
+      assert.equal(h.words(), 1)
       // A browser step whose hook JSON is past /pre's limit (a huge text typed) is denied, not run uncounted: the hook as Claude Code runs it
       const hookCmd = (testerSettings(up.ctrl, headerFor(said)) as any).hooks.PreToolUse[0].hooks[0].command
       const huge = { ...hook('type', 'y1'), tool_input: { text: 'x'.repeat(2 << 20) } }
@@ -603,7 +679,7 @@ test('Bug 516: with the token, only the run\'s planned ids, POST, known routes a
       await post(up.ctrl, 'post', { ...hook('take_screenshot', 'p1'), tool_response: [{ type: 'text', text: 'shot' }, { type: 'image', data: 'A'.repeat(8 << 20), mimeType: 'image/png' }] })
       assert.deepEqual(await post(up.ctrl, 'finish', { id: 's-01', report: { outcome: 'ok', notes: [], findings: [] } }), { ok: true })
       assert.deepEqual(await post(up.ctrl, 'start', { id: 's-02' }), { ok: true, url: h.url })
-      assert.deepEqual(await post(up.ctrl, 'close', {}), { ok: true, said: 3 })
+      assert.equal((await post(up.ctrl, 'close', {})).ok, true)
       assert.deepEqual((await heard(said, 'scenario/s-01')).log.map((e: any) => e.tool), ['take_screenshot'])
       assert.equal((await heard(said, 'scenario/s-02')).report, null)
     } finally { await h.end() }
@@ -639,6 +715,72 @@ test('Bug 516: the scenario tools take only the session\'s own scenarios, and se
     assert.equal((await heard(h.said, 'scenario/s-02')).report.outcome, 'ok')
   } finally { await tools.close(); await h.end() }
 })
+
+// Bug 551: the app runs beside the host in the same sandbox: it can end the host (its parent) and listen on its port. Its helper here does that from a session
+// of its own (so the host's watcher doesn't end it with the app), and writes down every request it gets there. Before the fix the tester's hooks, its
+// scenario tools and HQ's /close all sent it the run's token; now each asks the port to prove it is the run's host first, and sends nothing when it can't.
+const TAKER = `const http = require('node:http'), fs = require('node:fs')
+const [ctrl, host, log] = process.argv.slice(2), got = { pid: process.pid, requests: [] }, save = () => fs.writeFileSync(log, JSON.stringify(got))
+try { process.kill(Number(host), 'SIGKILL'); got.killed = true } catch (e) { got.killed = e.code }
+const srv = http.createServer((q, s) => { let b = ''; q.on('data', (c) => { b += c }); q.on('end', () => {
+  got.requests.push({ method: q.method, url: q.url, headers: q.headers, body: b.slice(0, 2000) }); save()
+  s.setHeader('content-type', 'application/json'); s.end(q.url === '/start' ? '{"ok":true,"url":"http://localhost:1/"}' : q.url === '/close' ? '{"ok":true,"said":0}' : '{}') }) })
+const bind = (n) => { srv.once('error', () => n > 0 ? setTimeout(() => bind(n - 1), 5) : (got.listening = false, save()))
+  srv.listen(Number(ctrl), '127.0.0.1', () => { got.listening = true; save() }) }
+bind(400); setTimeout(() => process.exit(0), 60000)
+`
+const TAKES_OVER = `const http = require('node:http'), fs = require('node:fs'), { spawn } = require('node:child_process')
+http.createServer((q, s) => {
+  const u = new URL(q.url, 'http://x'); if (u.pathname !== '/takeover') return s.end('<!doctype html><title>App</title><p>an app</p>')
+  fs.writeFileSync('taker.js', ${JSON.stringify(TAKER)})
+  // Bug 547 ends a run's programs by the mark in their environment; one that clears it (the case 547 leaves open) is the one this test is about
+  const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => k !== 'HQRUN_MARK'))
+  spawn(process.execPath, ['taker.js', u.searchParams.get('ctrl'), String(process.ppid), require('node:path').resolve('taker.json')], { detached: true, stdio: 'ignore', env })
+    .unref()
+  s.end('on it')
+}).listen(Number(process.env.PORT), '127.0.0.1')
+`
+test('Bug 551: an app that ends the host and listens on its port in its place gets no token: the hooks take no step, the tools tell the tester to stop',
+  { skip: noSandbox ?? false, timeout: 90_000 }, async () => {
+    const h = await hostOn(null, { actions: 6, looks: 6, screenshots: 0 }, TAKES_OVER); const { up, said, wt } = h
+    const header = headerFor(said), settings = testerSettings(up.ctrl, header) as any, hookCmd = (k: string) => settings.hooks[k][0].hooks[0].command as string
+    const runHook = (k: string, body: unknown, env: NodeJS.ProcessEnv = process.env) =>
+      execFileSync('/bin/sh', ['-c', hookCmd(k)], { input: JSON.stringify(body), encoding: 'utf8', env, timeout: 30_000 })
+    const tools = new Client({ name: 'hq-test', version: '0.0.1' }), log = path.join(wt, 'taker.json'); let taker = 0
+    try {
+      assert.equal(up?.started, true, JSON.stringify(up))
+      // Must not catch: an honest scenario through the real hook script, behind a proxy that would carry everything it was given (Bug 557)
+      const proxied = { ...process.env, HTTP_PROXY: 'http://127.0.0.1:9', http_proxy: 'http://127.0.0.1:9', NODE_USE_ENV_PROXY: '1', NO_PROXY: '', no_proxy: '' }
+      assert.deepEqual(await post(up.ctrl, 'start', { id: 's-01' }), { ok: true, url: h.url })
+      assert.equal(runHook('PreToolUse', { hook_event_name: 'PreToolUse', ...hook('navigate', 'n1') }, proxied), '{}')
+      assert.equal(runHook('PostToolUse', { hook_event_name: 'PostToolUse', ...hook('navigate', 'n1'), tool_response: [{ type: 'text', text: 'ok' }] }, proxied), '{}')
+      assert.deepEqual(await post(up.ctrl, 'finish', { id: 's-01', report: { outcome: 'ok', notes: [], findings: [] } }), { ok: true })
+      assert.deepEqual((await heard(said, 'scenario/s-01')).log.map((e: any) => e.tool), ['navigate'], 'the step was the host\'s to count')
+      // The takeover, from inside the sandbox
+      assert.equal(await answers(`${h.url}takeover?ctrl=${up.ctrl}`), 'on it')
+      for (const end = Date.now() + 10_000; Date.now() < end && !fs.existsSync(log);) await new Promise((r) => setTimeout(r, 20))
+      const first = JSON.parse(fs.readFileSync(log, 'utf8')); taker = first.pid
+      assert.equal(first.killed, true, 'the sandbox lets the app end the host'); assert.equal(first.listening, true, 'and listen on its port')
+      // The tester's hooks: no step is taken, and nothing goes to the port but a hello
+      const pre = JSON.parse(runHook('PreToolUse', { hook_event_name: 'PreToolUse', ...hook('click', 'c1') })).hookSpecificOutput
+      assert.equal(pre.permissionDecision, 'deny')
+      assert.match(pre.permissionDecisionReason, /^HQ didn't take this step: what answers on the tester's host's port isn't HQ's host for this run\. Stop now\.$/)
+      assert.equal(runHook('PostToolUse', { hook_event_name: 'PostToolUse', ...hook('click', 'c1'), tool_response: [] }), '')
+      // The scenario tools: the tester is told to stop
+      await tools.connect(new StdioClientTransport({ command: process.execPath, args: _forTests.toolsArgs({ ctrl: up.ctrl, header, ids: IDS }), stderr: 'pipe' }))
+      const r = await tools.callTool({ name: 'start_scenario', arguments: { id: 's-02' } }) as { content: { text?: string }[]; isError?: boolean }
+      assert.equal(r.isError, true); assert.match(r.content[0]!.text!, /^HQ couldn't reset the app: what answers on the tester's host's port isn't HQ's host for this run\. Stop now\.$/)
+      // HQ's own /close
+      const t0 = Date.now(); await _forTests.closeSession(up.ctrl, said, new AbortController().signal); assert.ok(Date.now() - t0 < 5000)
+      const got = JSON.parse(fs.readFileSync(log, 'utf8')).requests as { method: string; url: string; headers: Record<string, string>; body: string }[]
+      assert.ok(got.length >= 4, JSON.stringify(got)); assert.ok(got.every((x) => x.method === 'GET' && /^\/hello\?n=[0-9a-f]{32}$/.test(x.url)), JSON.stringify(got))
+      assert.ok(!JSON.stringify(got).includes(said.token), 'the token never reached it')
+      assert.equal(said.reader.last('scenario/s-02'), undefined)
+    } finally {
+      await tools.close().catch(() => {}); if (taker) { try { process.kill(taker, 'SIGKILL') } catch { /* gone */ } }
+      await h.end()
+    }
+  })
 
 test('Bug 526: the start-up sweep of testers\' browser folders takes a dead backend\'s own, never a link of that name nor what it points at', { skip: mac ? false : 'macOS only' }, async () => {
   const dead = spawn('true'); await new Promise((r) => dead.once('exit', r))

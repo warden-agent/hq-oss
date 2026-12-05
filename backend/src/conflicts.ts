@@ -12,6 +12,7 @@ import { getTicket, setTicket, usesGithub, type Fixing, type Repo, type Ticket }
 import { criteriaOf } from './criteria.ts'
 import { unseenWords } from './hqcheckrules.ts'
 import { mergedWith, ON_BRANCH } from './trialwords.ts'
+import type { BaseMerge } from './basemerge.ts'
 
 /** What a ticket's branch merges into: `main` for a local (or local-only) repo; `origin/main` for a GitHub one (HQ fetches it; engineers can't). */
 export function mergeBase(repo: Repo): { name: string; ref: string } {
@@ -98,7 +99,8 @@ export function keepTestsFailed(t: Ticket, failed: Failed): void {
     `ticket:${t.id}`, 'tests_failed',
     JSON.stringify({ test: failed.test, output: failed.output, earlier: failed.earlier, hung: !!failed.hung, unproven: !!failed.unproven, look: !!failed.look, review: !!failed.review,
       asked: !!failed.asked, tester: !!failed.tester, ...(failed.missing ? { missing: failed.missing } : {}), ...(failed.outside ? { outside: failed.outside } : {}),
-      ...(failed.basePassed ? { basePassed: true } : {}), ...(failed.exit0 ? { exit0: failed.exit0 } : {}), noted: handoffOf(t.id).length }), now())
+      ...(failed.basePassed ? { basePassed: true } : {}), ...(failed.exit0 ? { exit0: failed.exit0 } : {}), ...(failed.hid ? { hid: failed.hid } : {}), noted: handoffOf(t.id).length }),
+    now())
 }
 const NO_OUTPUT = "(HQ doesn't have what they printed any more: run them to see.)"
 /** That kept failure; `test` (the project's command) and a note stand in for it if it's gone. */
@@ -108,7 +110,7 @@ export function testsFailed(t: Ticket, test: string | null): Failed {
     earlier: kept?.earlier ?? '', hung: kept?.hung ?? t.fixing === 'tests_hung', ...(kept?.unproven ?? t.fixing === 'tests_unseen' ? { unproven: true } : {}),
     ...(kept?.missing ? { missing: kept.missing } : {}), ...(kept?.outside ? { outside: kept.outside } : {}), ...(kept?.look ?? t.fixing === 'look' ? { look: true } : {}),
     ...(kept?.review ?? t.fixing === 'review' ? { review: true } : {}), ...(kept?.asked ? { asked: true } : {}), ...(kept?.tester ? { tester: true } : {}),
-    ...(kept?.basePassed ? { basePassed: true } : {}), ...(kept?.exit0 ? { exit0: kept.exit0 } : {}) }
+    ...(kept?.basePassed ? { basePassed: true } : {}), ...(kept?.exit0 ? { exit0: kept.exit0 } : {}), ...(typeof kept?.hid === 'string' && kept.hid ? { hid: kept.hid } : {}) }
 }
 /** Bug 373: what the ticket's engineer wrote in its handoff log since the ticket went back to it (update_handoff's entries without their date lines, oldest
  *  first, one a line), '' when it wrote nothing. Its fix instructions ask for "what was wrong" there, and that used to be read by nobody: what it found stayed
@@ -152,9 +154,11 @@ const hangs = (r: Failed, base: string): string => r.basePassed ? `${base} finis
 /** Bug 426: the command exited 0 though a test failed: an engineer that runs it sees it "pass", so it is told to go by what the command prints. */
 const exit0Words = (r: Failed): string => r.exit0 ? ` \`${r.test}\` exits 0 even when a test fails, so don't go by its exit code: read what it prints.`
   + ` HQ went by its counts, ${countWords(r.exit0)}.` : ''
+/** Bug 559: HQ hid part of the main checkout that the run read (testrun.ts hidWords): nothing in the ticket changes that, so the engineer says so. */
+const hidFix = (r: Failed): string => r.hid ? `${r.hid} Nothing in your ticket can change that: if it is what failed, call report_blocked and say so.` : ''
 /** HQ's instructions to the engineer when auto mode's test of its ticket on main fails: alone it passed, together it doesn't. A run
  *  that never finished is told as one: the engineer looks for what waits forever, not for a failure that wasn't printed (Bug 82). */
-export function fixTestsText(o: { t: Ticket; base: string; failed: Failed; launch?: { worktree: string } }): string {
+export function fixTestsText(o: { t: Ticket; base: string; failed: Failed; launch?: { worktree: string }; hq?: BaseMerge }): string {
   const { t, base, failed: r } = o
   // `asked`: the user had HQ test it (hqcheck.ts, auto mode off) and sent it back: HQ merges nothing by itself then, so "HQ didn't merge it" would be untrue
   const didnt = r.asked ? 'so the user sent it back to you' : "so HQ didn't merge it"
@@ -168,8 +172,8 @@ export function fixTestsText(o: { t: Ticket; base: string; failed: Failed; launc
     : r.unproven ? `${t.branch} merged with ${base} passes \`${r.test}\`, but that run didn't run every test you named for the ticket's criteria, ${didnt}.`
     : r.hung ? `${t.branch} merged with ${base} never finished its tests: HQ stopped \`${r.test}\` after ${getSetting('test_timeout_min', DEFAULTS.test_timeout_min)}`
     + ` minutes, ${didnt}. ${hangs(r, base)} What it printed:`
-    : `${t.branch} merged with ${base} fails its tests, ${didnt}. ${sure(r, base)}${exit0Words(r)} \`${r.test}\` said:`
-  const steps = [`git merge --no-edit ${base} (merge, never rebase, never push).`, r.review
+    : `${t.branch} merged with ${base} fails its tests, ${didnt}. ${sure(r, base)}${exit0Words(r)}${hidFix(r)} \`${r.test}\` said:`
+  const steps = [mergeStep(base, false, o.hq), r.review
     ? `Fix what the reader found, keeping your ticket's work and what is on ${base}. If a finding is wrong, say why in your handoff instead of changing the code`
       + `${r.asked ? '' : ': the reader reads your next open_pr\'s commit once more, and if it still finds problems the user decides'}. Then run the tests.`
     : r.look
@@ -207,9 +211,21 @@ export function changeText(o: { t: Ticket; launch?: { worktree: string } }): str
     + ` Build it now, in your worktree:\n${steps.map((x, i) => `${i + 1}. ${x}`).join('\n')}\nIf you can't build it from this ticket, call report_blocked and say why.`
 }
 
+/** Bug 556: the step that merges main in, after HQ's own merge of it for the engineer when main changed files its sandbox can't write (basemerge.ts):
+ *  done already, stopped at conflicts for it to finish, or not possible (then it is told why, and to report it if git can't replace them). */
+export function mergeStep(base: string, inProgress: boolean, hq?: BaseMerge): string {
+  const own = `git merge --no-edit ${base} (merge, never rebase, never push).`
+  if (!hq || hq.done === 'none') return inProgress ? 'A merge is already in progress in your worktree: finish it (git status shows what is left).' : own
+  const cant = `${base} changed ${names(hq.files)}, which your sandbox can't write`
+  if (hq.done === 'merged') return `HQ has already merged ${base} into your branch for you, because ${cant}. Leave those files and the merge as they are.`
+  if (hq.done === 'started') return `HQ started merging ${base} into your branch for you, because ${cant}. It stopped at conflicts in ${names(hq.conflicts)}:`
+    + " finish it (git status shows what is left) and don't abort it."
+  return `${own} ${cant}, and HQ couldn't merge it for you: ${hq.why}. If git can't replace those files, call report_blocked and say so.`
+}
 /** HQ's instructions to the engineer that fixes the conflict: to a live engineer as a message, or as a fresh one's launch prompt.
  *  No `files`: the branch already merges cleanly (a fix the last engineer didn't finish), so only the finishing steps are left. */
-export function fixConflictsText(o: { t: Ticket; base: string; files: string[]; merged: string[]; inProgress: boolean; launch?: { worktree: string } }): string {
+export function fixConflictsText(o: { t: Ticket; base: string; files: string[]; merged: string[]; inProgress: boolean; launch?: { worktree: string }
+  hq?: BaseMerge }): string {
   const { t, base } = o
   const list = o.files.length > 20 ? `${o.files.slice(0, 20).join(', ')} and ${o.files.length - 20} more` : o.files.join(', ')
   const intro = o.launch ? `You are the engineer for ticket ${t.key} (${t.size}): ${t.title}. Its work is already finished and committed on branch ${t.branch}`
@@ -219,7 +235,7 @@ export function fixConflictsText(o: { t: Ticket; base: string; files: string[]; 
   const what = o.files.length ? `${branch} has moved on since you finished ${t.key}. ${first} ${t.branch} conflicts with ${base} in ${list}.`
     : `${t.branch} has to merge ${base} in to fix its conflicts, and it already merges cleanly with ${base} now (the merge may be done already).`
   const steps = [
-    o.inProgress ? 'A merge is already in progress in your worktree: finish it (git status shows what is left).' : `git merge --no-edit ${base} (merge, never rebase, never push).`,
+    mergeStep(base, o.inProgress, o.hq),
     ...(o.files.length ? ["In each conflicted file keep both sides' intent: your ticket's change and theirs."] : []),
     'Run the tests.', 'Commit the merge (if git made one already, there is nothing to commit).', 'Call update_handoff(kind: before_pr) saying what you kept.',
     `Call open_pr again with the same title and body, keeping the "## Deviations from approved plan" section${again(t)}`,

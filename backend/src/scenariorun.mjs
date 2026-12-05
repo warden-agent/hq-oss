@@ -1,7 +1,8 @@
 // A scripted scenario (scenario.ts): starts the app on its clean seed with the recorder in front (recorder.mjs), opens HQ's headless browser on the
 // recorder's address, and does the steps one by one, each one stamped, settled and snapshotted. No model: the steps are given. HQ runs `node scenariorun.mjs
 // <spec json>` inside its test sandbox, in a throwaway checkout. What each step did goes to HQ as one signed line on this script's own stdout when it ends
-// (resultline.mjs, Bug 501: not a file in the checkout, which the app and its seed can write too); the recordings stay in spec.out.
+// (resultline.mjs, Bug 501: not a file in the checkout, which the app and its seed can write too). So does each line of the recording (Bug 541): HQ writes
+// the recording's files itself; only the snapshots of the app's data stay in spec.out. The result says how many lines the recording had (`rec`).
 // Plain Node with no imports from HQ; the browser is HQ's own playwright-core, whose folder is in the spec.
 // spec: recorder.mjs's spec + { pwCore, steps, stepMs, expect? }   (expect: what should or shouldn't be on the page after the last step; see steps.mjs holds)
 // stdin: the run's key. A step: { action: 'navigate'|'click'|'fill'|'press'|'select'|'check'|'back'|'reset', role?, name?, text?, value?, url?, label? }
@@ -18,13 +19,13 @@ let rec = null, browser = null, ended = false
 /** Tells HQ the result and ends. Always exit 0: a result was given, whatever it says. */
 async function finish() {
   if (ended) return; ended = true
-  await say('scenario', result); await browser?.close().catch(() => {}); await rec?.stop().catch(() => {})
+  await say('scenario', rec ? { ...result, rec: rec.said() } : result); await browser?.close().catch(() => {}); await rec?.stop().catch(() => {})
   process.exit(0)
 }
 for (const sig of ['SIGTERM', 'SIGINT', 'SIGHUP']) process.on(sig, () => { void finish() })
 
 try {
-  const t0 = Date.now(), started = await startRecording(spec)
+  const t0 = Date.now(), started = await startRecording(spec, (line) => void say('rec', line))
   if (!started.rec) { result.started = false; result.why = started.why; result.output = started.output ?? null; await finish() }
   rec = started.rec
   const { chromium } = await import(path.join(spec.pwCore, 'index.mjs'))

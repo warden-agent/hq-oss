@@ -51,3 +51,10 @@ test('Bug 200: npm test and npm run e2e name their glob through --tests=, quoted
   assert.match(scripts.e2e, /^node \.\.\/scripts\/own-tmp\.mjs --tests='e2e\/\*\.test\.ts' node .* --test .*[^']$/)
   for (const s of [scripts.test, scripts.e2e]) assert.doesNotMatch(s.replace(/--tests='[^']*'/, ''), /\*/) // no second glob after it
 })
+
+// Bug 572: the run's folder for agents' temp folders, not one prefix: each test file (its own HQ_HOME) makes its own in it (config.ts AGENT_TMP)
+test('Bug 572: the command gets HQ_AGENT_TMP_DIR, the run\'s own folder, and no HQ_AGENT_TMP, even one set outside', () => {
+  const env = Object.fromEntries(execFileSync(process.execPath, [ownTmp, '/usr/bin/env'], { encoding: 'utf8', env: { ...process.env, HQ_AGENT_TMP: '/elsewhere/a-' } })
+    .split('\n').filter((l) => l.includes('=')).map((l) => [l.slice(0, l.indexOf('=')), l.slice(l.indexOf('=') + 1)]))
+  assert.equal(env.HQ_AGENT_TMP, undefined); assert.equal(env.HQ_AGENT_TMP_DIR, env.TMPDIR); assert.match(path.basename(env.HQ_AGENT_TMP_DIR ?? ''), /^hqt-\d+-/)
+})

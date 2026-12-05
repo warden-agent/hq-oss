@@ -17,6 +17,9 @@ export type ProtectedKind = {
   /** Engineers' permission rules (`Edit(<rule>)`, relative to the worktree) and sandbox paths (`<worktree>/<path>`): a literal path for Linux, whose
    *  sandbox doesn't apply glob patterns to files that don't exist yet, and a glob for the same files deeper down (macOS). */
   edit: string[]; write: string[]
+  /** Bug 564: names it has in any folder (a file, or a folder when `edit` ends in `/**`). With the worktree's list of folders, an engineer's rules name
+   *  the project's own folders instead of `edit`/`write`'s every-depth ones (projectfolders.ts), so installed packages may ship them. */
+  anyDepth?: string[]
 }
 const low = (s: string) => s.toLowerCase()
 const anyPart = (name: string) => (parts: string[]) => parts.slice(0, -1).some((p) => low(p) === name)
@@ -26,7 +29,7 @@ export const PROTECTED: ProtectedKind[] = [
   { allowAs: '.claude/**', name: 'Claude Code settings (.claude/)', why: "Claude Code runs the hooks and commands in them on the user's machine, outside any sandbox",
     has: anyPart('.claude'), edit: ['.claude/**'], write: ['.claude'] }, // engineers: the root only (packages can ship a .claude/ folder: pip would fail on it)
   { allowAs: '**/.claude-plugin/**', name: 'Claude Code plugins (.claude-plugin/)', why: 'a plugin can run hooks and servers on the user\'s machine',
-    has: anyPart('.claude-plugin'), edit: ['**/.claude-plugin/**'], write: ['.claude-plugin', '**/.claude-plugin/**'] },
+    has: anyPart('.claude-plugin'), edit: ['**/.claude-plugin/**'], write: ['.claude-plugin', '**/.claude-plugin/**'], anyDepth: ['.claude-plugin'] },
   { allowAs: '.mcp.json', name: 'MCP server lists (.mcp.json)', why: "Claude Code starts the servers it lists on the user's machine",
     has: fileNamed('.mcp.json'), edit: ['.mcp.json'], write: ['.mcp.json'] }, // Claude Code keeps every .mcp.json from its sandbox's writes itself
   { allowAs: '.githooks/**', name: 'git hooks (.githooks/)', why: 'git runs them on the user\'s machine as they commit',
@@ -35,8 +38,14 @@ export const PROTECTED: ProtectedKind[] = [
     has: (p) => p.length > 2 && low(p[0]!) === '.github' && low(p[1]!) === 'workflows', edit: ['.github/workflows/**'], write: ['.github/workflows'] },
   { allowAs: 'CLAUDE.md', name: 'CLAUDE.md files', why: 'every Claude Code session in the project, HQ\'s agents too, follows what they say',
     has: fileNamed('claude.md', 'claude.local.md'), edit: ['**/CLAUDE.md', '**/CLAUDE.local.md'],
-    write: ['CLAUDE.md', 'CLAUDE.local.md', '**/CLAUDE.md', '**/CLAUDE.local.md'] },
+    write: ['CLAUDE.md', 'CLAUDE.local.md', '**/CLAUDE.md', '**/CLAUDE.local.md'], anyDepth: ['CLAUDE.md', 'CLAUDE.local.md'] },
 ]
+/** Bug 563: the folders above a protected one that a project may not have yet (`.github`, above `.github/workflows`). Claude Code's sandbox refuses to
+ *  create any folder above a path it shuts (real 2.1.322 on a Mac: `mkdir .github` "Operation not permitted" when the project had none; its Linux sandbox
+ *  puts a stand-in at the first missing part of the path), so an engineer couldn't add `.github/dependabot.yml` or an issue template. HQ makes them in
+ *  the worktree before the agent starts (roles.ts makeProtectedParents): an empty folder, which git doesn't see. The protected folder itself stays shut. */
+export const protectedParents = (kinds: ProtectedKind[]): string[] =>
+  [...new Set(kinds.flatMap((k) => k.write).filter((w) => !/[*?[\]{}]/.test(w) && w.includes('/')).map((w) => w.slice(0, w.lastIndexOf('/'))))]
 /** `.git` inside a repo's files can't be committed (git refuses the name), so it is no kind the user can allow: engineers' rule stays as it always was. */
 export const GIT_DIR_RULE = 'Edit(.git/**)'
 

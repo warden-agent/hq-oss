@@ -13,7 +13,7 @@ import type { AddressInfo } from 'node:net'
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), 'hq-b510-'))
 process.env.HQ_HOME = path.join(root, 'hq'); process.env.HQ_HOOKS_PORT = '0'; process.env.HQ_MCP_PORT = '0'
-// Its agents' temp folders under a prefix of its own: the whole run shares one otherwise (scripts/own-tmp.mjs), and leftovers.test.ts sweeps that one
+// Its agents' temp folders under its own root, so they go with it, also in a run outside scripts/own-tmp.mjs (inside one, each file has its own prefix anyway: Bug 572)
 process.env.HQ_AGENT_TMP = path.join(root, 'a-')
 process.env.HOME = path.join(root, 'home'); fs.mkdirSync(process.env.HOME); fs.writeFileSync(path.join(process.env.HOME, '.claude.json'), '{}')
 const bin = path.join(root, 'bin'); fs.mkdirSync(bin)

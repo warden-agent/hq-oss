@@ -1,8 +1,9 @@
 // Other programs on this machine: which one holds a port, and stopping what still runs inside a folder. Uses lsof and ps.
-import { execFile } from 'node:child_process'
+import { execFile, execFileSync } from 'node:child_process'
+import { randomBytes } from 'node:crypto'
 import os from 'node:os'
 import path from 'node:path'
-import { sleep } from './util.ts'
+import { real, sleep } from './util.ts'
 
 const out = (cmd: string, args: string[]): Promise<string> =>
   new Promise((resolve) => execFile(cmd, args, { maxBuffer: 16 * 1024 * 1024 }, (_err, stdout) => resolve(String(stdout ?? '')))) // lsof exits 1 when nothing matches
@@ -109,9 +110,17 @@ export function lstartMs(f: string[]): number {
   if (f.length !== 5 || mon.length !== 3 || m % 3 || clock.split(':').length !== 3) return NaN
   return Date.UTC(Number(year), m / 3, Number(day), h, min, s)
 }
-/** Process ids whose working folder is `dir` or inside it, from lsof's `-d cwd -Fpn` listing. */
+/** Bug 576: whether a working folder lsof gave is `dir` or inside it. lsof names a folder by its real path, and `dir` may go through a link (a project
+ *  under /tmp, which is /private/tmp on a Mac; a project's `.claude` that is a link), so `dir` counts by its real path as well as by the one given. The
+ *  folders above it are resolved, the folder itself never: one swapped for a link (Bug 509) must not name where it points, whose programs aren't HQ's. */
+export function inFolder(dir: string): (cwd: string | undefined) => boolean {
+  const d = path.resolve(dir), names = [...new Set([d, path.join(real(path.dirname(d)), path.basename(d))])]
+  return (cwd) => !!cwd && names.some((n) => cwd === n || cwd.startsWith(n + path.sep))
+}
+/** Process ids whose working folder is `dir` or inside it (inFolder), from lsof's `-d cwd -Fpn` listing. */
 export function pidsUnder(listing: string, dir: string): number[] {
-  return [...cwdsOf(listing)].filter(([, cwd]) => cwd === dir || cwd.startsWith(dir + path.sep)).map(([pid]) => pid)
+  const inside = inFolder(dir)
+  return [...cwdsOf(listing)].filter(([, cwd]) => inside(cwd)).map(([pid]) => pid)
 }
 /** Each process's listening TCP ports, from lsof's `-iTCP -sTCP:LISTEN -Fpn` listing (`n` lines: 127.0.0.1:3180, *:3180, [::1]:3180). */
 export function listenPorts(listing: string): Map<number, number[]> {
@@ -171,10 +180,10 @@ export function lineOf(procs: Pick<Proc, 'pid' | 'ppid'>[], pids: number[]): Set
   return new Set([...up, ...down])
 }
 /** Bug 537: the process groups that are wholly a folder's: every live process in the group is this user's, has no terminal, and works in `dir` (by
- *  `cwds`) or was started, at any depth, by one that does. A group with anything else in it is left whole: the user's editor, whose language server works
+ *  `cwds`, inFolder: Bug 576) or was started, at any depth, by one that does. A group with anything else in it is left whole: the user's editor, whose language server works
  *  there; a shell the user `cd`'d in (it has a terminal); a program of theirs that started a server there in its own group. Never a `keep` group, or 1. */
 export function groupsUnder(procs: Proc[], cwds: Map<number, string>, dir: string, keep: Set<number>, uid: number): number[] {
-  const live = procs.filter((p) => !zombie(p)), kids = new Map<number, Proc[]>(), inside = (pid: number) => { const c = cwds.get(pid); return !!c && (c === dir || c.startsWith(dir + path.sep)) }
+  const live = procs.filter((p) => !zombie(p)), kids = new Map<number, Proc[]>(), at = inFolder(dir), inside = (pid: number) => at(cwds.get(pid))
   for (const p of live) kids.set(p.ppid, [...(kids.get(p.ppid) ?? []), p])
   const ok = (p: Proc) => p.uid === uid && noTty(p), under = new Set<number>(), todo = live.filter((p) => ok(p) && inside(p.pid))
   while (todo.length) { const p = todo.pop()!; if (under.has(p.pid)) continue; under.add(p.pid); todo.push(...(kids.get(p.pid) ?? []).filter(ok)) }
@@ -197,3 +206,44 @@ export async function killUnder(dir: string, spare: number[] = []): Promise<numb
   }
   return groups
 }
+
+// Bug 547: on a Mac a program a sandboxed run starts can leave the run's process group (a session of its own: Node's `detached`, Python's os.setsid) and
+// its folder, and live on after the run, still able to write the checkout. Its environment still holds the mark HQ gave the run, and macOS's `ps -E` shows
+// the environment a process of the user's started with. (Linux needs none of this: bubblewrap's own process namespace ends with the run.)
+/** The name of the environment variable that marks every process of one sandboxed run: `<backend pid>-<random>`. */
+export const RUN_MARK = 'HQRUN_MARK' // not HQ_…: a run gets no variable of HQ's own (testrun.test.ts)
+export const newRunMark = (): string => `${process.pid}-${randomBytes(8).toString('hex')}`
+const MARKED = new RegExp(`(?:^|\\s)${RUN_MARK}=(\\d+)-([0-9a-f]{16})(?=\\s|$)`)
+/** The processes of user `uid` (never `self`) whose mark `which` takes, from `ps -axww -E -o pid=,uid=,command=`: its command, its arguments, then its
+ *  environment. A mark in the arguments counts too: only a run's own processes know one, and only theirs can carry it. */
+export function markedIn(listing: string, uid: number, which: (backend: number, mark: string) => boolean, self = process.pid): number[] {
+  return listing.split('\n').flatMap((l) => {
+    const [, pid, u, rest] = /^\s*(\d+)\s+(\d+)\s(.*)$/.exec(l) ?? []
+    const m = rest !== undefined ? MARKED.exec(rest) : null
+    return m && Number(u) === uid && Number(pid) !== self && which(Number(m[1]), `${m[1]}-${m[2]}`) ? [Number(pid)] : []
+  })
+}
+const MARK_PS = ['-axww', '-E', '-o', 'pid=,uid=,command=']
+const killAll = (pids: number[]): void => { for (const p of pids) { try { process.kill(p, 'SIGKILL') } catch { /* gone */ } } }
+/** Ends every process still carrying run mark `mark`, at once (the run is over: its own group was killed already). Looks again until none is left (one
+ *  could have started another meanwhile), at most five times. How many it ended. macOS only; elsewhere 0. */
+export async function endMarked(mark: string): Promise<number> {
+  if (process.platform !== 'darwin') return 0
+  const uid = process.getuid?.() ?? -1; let ended = 0
+  for (let round = 0; round < 5; round++) {
+    const pids = markedIn(await psOut(MARK_PS), uid, (_b, m) => m === mark); if (!pids.length) break
+    killAll(pids); ended += pids.length
+  }
+  return ended
+}
+const pidAlive = (pid: number): boolean => { try { process.kill(pid, 0); return true } catch (e) { return (e as NodeJS.ErrnoException).code === 'EPERM' } }
+/** At start-up and on the way down: ends the marked processes of runs whose backend is gone (`all`: this backend's too, as it goes). A backend that died
+ *  mid-run never got to end them. Synchronous (it runs in the exit handler). How many it ended. */
+export function sweepMarked(o: { all?: boolean } = {}): number {
+  if (process.platform !== 'darwin') return 0
+  let listing = ''; try { listing = execFileSync('ps', MARK_PS, { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 }) } catch { return 0 }
+  const pids = markedIn(listing, process.getuid?.() ?? -1, (b) => (o.all && b === process.pid) || (b !== process.pid && !pidAlive(b)))
+  killAll(pids); return pids.length
+}
+const psOut = (args: string[]): Promise<string> =>
+  new Promise((resolve) => execFile('ps', args, { maxBuffer: 64 * 1024 * 1024 }, (_err, stdout) => resolve(String(stdout ?? ''))))

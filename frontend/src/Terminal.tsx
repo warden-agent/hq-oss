@@ -1,12 +1,16 @@
 import { useEffect, useRef } from 'react'
 import { Terminal } from '@xterm/xterm'
 import { FitAddon } from '@xterm/addon-fit'
+import { Boundary } from './Boundary.tsx'
 /** Claude Code shows an edit's diff only in a terminal at least this wide; narrower, it prints "Resize your terminal…" (Bug 123). */
 export const AGENT_MIN_COLS = 110
 type Props = { agentId: string; ws: WebSocket | null; feed: (agentId: string, cb: (d: string) => void) => () => void; minCols?: number }
 /** `minCols`: the terminal is never narrower, whatever the pane's width; a narrower pane scrolls sideways. The app's server
  *  output passes 0: it only prints lines, so it just fits the pane. */
-export function AgentTerminal({ agentId, ws, feed, minCols = AGENT_MIN_COLS }: Props) {
+export function AgentTerminal(p: Props) { // Bug 577: a terminal that fails says so in its place; the panel and the board stay
+  return <Boundary area="terminal" resetKey={p.agentId}><Term {...p} /></Boundary>
+}
+function Term({ agentId, ws, feed, minCols = AGENT_MIN_COLS }: Props) {
   const paneRef = useRef<HTMLDivElement>(null), hostRef = useRef<HTMLDivElement>(null)
   useEffect(() => {
     const pane = paneRef.current, host = hostRef.current

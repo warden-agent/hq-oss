@@ -596,6 +596,17 @@ export function dmAllowed(agent: Agent, to: string, reason: string): { ok: boole
   return { ok: true }
 }
 
+/** Bug 550: team messages are a kind of their own (Bug 86: a limit counts one kind of thing). One goes to the whole team and wakes every agent of the
+ *  project, so an agent sends at most `team_per_hour` an hour; a normal team sends one or two a day. As with DMs, one that passes on what the user told the
+ *  agent since its last team message always gets through (it still counts toward the hour). */
+export function teamAllowed(agent: Agent): { ok: boolean; why?: string } {
+  const last = one<{ r: number | null }>("SELECT MAX(rowid) r FROM messages WHERE from_id = ? AND channel = 'team'", agent.id)!.r ?? 0
+  if (one("SELECT 1 AS x FROM messages WHERE from_id = 'user' AND to_id = ? AND rowid > ? AND created_at > ?", agent.id, last, now() - RELAY_MS)) return { ok: true }
+  const perHour = getSetting('team_per_hour', DEFAULTS.team_per_hour)
+  const sent = one<{ c: number }>("SELECT COUNT(*) c FROM messages WHERE from_id = ? AND channel = 'team' AND created_at > ?", agent.id, now() - 3_600_000)!.c
+  return sent >= perHour ? { ok: false, why: `Team message limit: ${perHour} per hour` } : { ok: true }
+}
+
 /** An engineer's open question as the page shows it (Bug 129): who it asked (`to_target`: an agent id, 'user' or 'team') and what, with
  *  the message's text, which may be older than the page's last 300 messages. Only for tickets still waiting on the answer. */
 export type QuestionView = { id: string; ticket_id: string | null; from_agent_id: string; to_target: string; message_id: string; asked_at: number; answered_at: number | null; body: string }

@@ -20,7 +20,7 @@ const arg = process.argv[2]
 if (arg === '--version' || arg === '-v') { say(pkg.version); process.exit(0) }
 if (arg) {
   const usage = `${NAME} ${pkg.version}: ${pkg.description}\n\nUsage: ${NAME}   start HQ in the tmux session "${SESSION}" and print its address\n`
-    + `HQ needs Node ${pkg.engines.node}, tmux, lsof, gh and Claude Code (see the README). Its state is in HQ_HOME (default ~/.hq).`
+    + `HQ needs Node ${pkg.engines.node}, git 2.38 or later, tmux, lsof, gh and Claude Code (see the README). Its state is in HQ_HOME (default ~/.hq).`
   if (arg === '--help' || arg === '-h') { say(usage); process.exit(0) }
   fail(`unknown option ${arg}\n\n${usage}`)
 }

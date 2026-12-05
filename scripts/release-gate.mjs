@@ -7,6 +7,7 @@
 //     provenance only for a public one, so `npm publish --provenance` would fail after the checks had run).
 import fs from 'node:fs'
 import path from 'node:path'
+import { runDirectly } from './run-directly.mjs'
 
 const VERSION = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/
 
@@ -30,7 +31,7 @@ export function releaseGate({ pkg, event, ref, confirm, repoPrivate }) {
   return { publish: true, message: `publishing ${pkg.name}@${v}`, version: v, distTag: v.includes('-') ? 'next' : 'latest' }
 }
 
-if (process.argv[1] && fs.realpathSync(process.argv[1]) === import.meta.filename) {
+if (runDirectly(import.meta)) {
   const root = path.resolve(import.meta.dirname, '..'), pkg = JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf8'))
   const { EVENT: event, REF: ref, CONFIRM: confirm, REPO_PRIVATE: repoPrivate, GITHUB_OUTPUT: out, GITHUB_STEP_SUMMARY: summary } = process.env
   const r = releaseGate({ pkg, event, ref, confirm, repoPrivate }), text = r.error ?? r.message

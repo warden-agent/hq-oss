@@ -9,7 +9,7 @@ import http from 'node:http'
 import os from 'node:os'
 import path from 'node:path'
 import { execFile, execFileSync } from 'node:child_process'
-import { gitExec, gitExecSync, overrides, parseConfigList, hardened, type ConfigEntry } from './gitsafe.ts'
+import { gitExec, gitExecSync, overrides, parseConfigList, hardened, pins, redirects, FIXED, PER_COMMAND, NETWORK, type ConfigEntry } from './gitsafe.ts'
 
 const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'hq-gitsafe-')))
 // The user's own config here is a made-up one: the real ~/.gitconfig and the system's are never read
@@ -170,8 +170,7 @@ test('overrides: only the repo and worktree config, only settings that run progr
     e('local', 'credential.helper', 'evil')]),
   ['-c', 'credential.helper=', '-c', 'credential.helper=osxkeychain', '-c', 'credential.https://github.com.helper=!gh auth git-credential'])
   assert.throws(() => overrides([e('local', 'filter.a=b.clean', 'evil')]), /can't override/)
-  assert.throws(() => overrides([e('local', 'url./tmp/x.pushinsteadof', 'https://github.com/')], 'push'), /rewrites/)
-  assert.deepEqual(overrides([e('local', 'url./tmp/x.insteadof', 'https://github.com/')], 'fetch'), [], 'a fetch from a folder runs none of its hooks')
+  assert.throws(() => overrides([e('local', 'url./tmp/x.pushinsteadof', 'https://github.com/')], 'push'), /won't push from here.*url\.\/tmp\/x\.pushinsteadof/)
   assert.deepEqual(overrides([e('global', 'url./tmp/x.insteadof', 'https://github.com/')], 'push'), [], "the user's own rewrite (HQ's GitHub tests) stays")
   assert.deepEqual(overrides([e('local', 'filter.a=b.textconvx', 'v')]), [], 'a name with = that runs nothing is no reason to refuse')
 })
@@ -180,7 +179,9 @@ test('hardened: fixed settings first, then the overrides, the caller\'s options,
   assert.deepEqual(parseConfigList(listing).map((x) => [x.scope, x.key, x.value]),
     [['global', 'user.name', 'Sam'], ['local', 'core.sshcommand', 'evil'], ['local', 'core.bare', 'false'], ['local', 'x.novalue', null]])
   const args = hardened(['-C', '/w', '-c', 'credential.helper=', 'diff', '--stat', 'a', 'b'], listing)
-  assert.deepEqual(args.slice(-12), ['-c', 'core.sshcommand=ssh', '-C', '/w', '-c', 'credential.helper=', 'diff', '--no-ext-diff', '--no-textconv', '--stat', 'a', 'b'])
+  const pinned = pins(parseConfigList(listing)) // Bug 553: after the overrides, before the caller's options
+  assert.deepEqual(args.slice(-(12 + pinned.length)), ['-c', 'core.sshcommand=ssh', ...pinned, '-C', '/w', '-c', 'credential.helper=', 'diff', '--no-ext-diff', '--no-textconv',
+    '--stat', 'a', 'b'])
   assert.ok(args.indexOf('core.hooksPath=/dev/null') < args.indexOf('core.sshcommand=ssh'))
   assert.deepEqual(hardened(['hash-object', '--stdin-paths'], '').slice(-3), ['hash-object', '--no-filters', '--stdin-paths'])
   assert.deepEqual(hardened(['push', 'u', 'r'], '').slice(-5), ['push', '--receive-pack=git-receive-pack', '--recurse-submodules=no', 'u', 'r'])
@@ -201,4 +202,165 @@ test('a replace ref: HQ reads and merges the real commit; plain git would read t
   const m = await mergeTree(d, 'main', 'ticket'); assert.ok('tree' in m, JSON.stringify(m))
   assert.equal(safe(d, ['show', `${m.tree}:a.txt`]), 'reviewed\n')
   assert.equal(safe(d, ['show', `${m.tree}:b.txt`]), 'ticket\n')
+})
+
+// Bug 542: settings in the repo's own config that move git's traffic (a proxy, TLS checks off, its own CA, an address rewrite, a remote named after an
+// address) would take HQ's GitHub login with them. HQ refuses its network commands there; everything else, and the user's own config, is untouched.
+test('redirects: which of the repo\'s own settings move git\'s traffic', () => {
+  const moving = ['http.proxy', 'http.sslverify', 'http.sslcainfo', 'http.sslcapath', 'http.curloptresolve', 'http.pinnedpubkey', 'http.extraheader',
+    'http.cookiefile', 'http.savecookies', 'http.sslbackend', 'http.proxysslcainfo', 'http.https://github.com/.proxy', 'http.https://*.com.sslverify',
+    'url.http://x/.insteadof', 'url.http://x/.pushinsteadof', 'remote.https://github.com/o/r.git.url', 'remote.git@github.com:o/r.git.pushurl',
+    'remote./tmp/r.git.url', 'remote...url', 'remote.https://github.com/o/r.git.proxy']
+  for (const k of moving) {
+    assert.deepEqual(redirects([e('local', k)]), [k], k)
+    assert.deepEqual(redirects([e('worktree', k)]), [k], `${k} (worktree)`)
+    assert.deepEqual(redirects([e('global', k), e('system', k), e('command', k)]), [], `${k}: the user's own stays`)
+  }
+  const harmless = ['http.postbuffer', 'http.version', 'http.lowspeedlimit', 'http.lowspeedtime', 'http.https://github.com/.postbuffer',
+    'remote.origin.url', 'remote.origin.proxy', 'remote.up/stream.url', 'remote.origin.fetch', 'core.autocrlf', 'user.name', 'httpx.proxy']
+  for (const k of harmless) assert.deepEqual(redirects([e('local', k)]), [], k)
+  assert.deepEqual(redirects([e('local', 'http.proxy'), e('local', 'http.proxy')]), ['http.proxy'], 'each key once')
+})
+test('overrides: a network command is refused where the repo redirects git, any other command runs as before', () => {
+  const hostile = [e('local', 'http.proxy', 'http://127.0.0.1:9'), e('local', 'http.sslverify', 'false')]
+  for (const cmd of NETWORK) assert.throws(() => overrides(hostile, cmd), new RegExp(`won't ${cmd === 'push' ? 'push' : 'fetch'} from here.*http\\.proxy, http\\.sslverify`))
+  for (const cmd of ['status', 'remote', 'rev-parse', 'merge', 'worktree', 'diff', null]) assert.deepEqual(overrides(hostile, cmd), [], String(cmd))
+  const many = ['a', 'b', 'c', 'd', 'e'].map((x) => e('local', `url.http://${x}/.insteadof`))
+  assert.throws(() => overrides(many, 'fetch'), /\(url\.http:\/\/a\/\.insteadof, url\.http:\/\/b\/\.insteadof, url\.http:\/\/c\/\.insteadof and 2 more\)/)
+  assert.throws(() => overrides([e('local', `http.https://${'x'.repeat(200)}/.proxy`)], 'fetch'), (err: Error) => err.message.length < 400)
+  assert.deepEqual(overrides([e('global', 'http.proxy', 'http://corp:3128'), e('local', 'http.postbuffer', '524288000')], 'fetch'), [])
+})
+
+/** A stand-in for someone else's server, on a port of its own: it records what reaches it (a proxy CONNECT or a plain request) and turns it away. */
+async function recorder<T>(fn: (base: string, seen: string[]) => Promise<T>): Promise<T> {
+  const seen: string[] = []
+  const s = http.createServer((q, r) => { seen.push(`${q.method} ${q.url}`); r.writeHead(403); r.end() })
+  s.on('connect', (q, sock) => { seen.push(`CONNECT ${q.url}`); sock.end('HTTP/1.1 403 No\r\n\r\n') })
+  await new Promise<void>((r) => s.listen(0, '127.0.0.1', r))
+  try { return await fn(`http://127.0.0.1:${(s.address() as { port: number }).port}`, seen) } finally { s.closeAllConnections(); s.close() }
+}
+const FAR = 'https://github.invalid/o/r.git' // never resolves: a call that slips through goes nowhere
+test("the repo's own proxy, TLS settings, rewrite or address-named remote: plain git goes to that server, HQ's fetch and push go nowhere", async () => {
+  await recorder(async (base, seen) => {
+    const cases: [string, [string, string][]][] = [
+      ['proxy, TLS checks off', [['http.proxy', base], ['http.sslVerify', 'false']]],
+      ['proxy, its own CA file', [['http.proxy', base], ['http.sslCAInfo', path.join(root, 'ca.pem')]]],
+      ['a proxy for github addresses only', [['http.https://github.invalid/.proxy', base]]],
+      ['a rewrite on fetch', [[`url.${base}/.insteadOf`, 'https://github.invalid/']]],
+      ['a remote named after the address', [[`remote.${FAR}.url`, `${base}/r.git`]]],
+    ]
+    for (const [name, settings] of cases) {
+      const d = repo(); for (const [k, v] of settings) config(d, k, v)
+      for (const args of [['ls-remote', FAR], ['fetch', FAR, 'main'], ['push', FAR, 'main:refs/heads/x']]) {
+        seen.length = 0; await later(d, args, 'plain'); assert.ok(seen.length > 0, `${name}, ${args[0]}: plain git reached the stand-in (so the case is real)`)
+        seen.length = 0
+        const err = await new Promise<string>((res) => gitExec(args, { cwd: d, env, timeout: 20_000 }, (x, _o, errOut) => res(x ? errOut : 'ran')))
+        assert.match(err, /won't (fetch|push) from here: this repo's own git config changes where git connects/, `${name}, ${args[0]}`)
+        assert.deepEqual(seen, [], `${name}, ${args[0]}: HQ's git reached nothing`)
+      }
+      assert.match(safe(d, ['remote', 'get-url', 'origin']) + safe(d, ['status', '--porcelain']) + safe(d, ['rev-parse', 'main']), /[0-9a-f]{40}/,
+        `${name}: HQ's local commands still run there`)
+    }
+  })
+})
+test("what still works: the user's own proxy, harmless http settings in the repo, a local fetch", async () => {
+  await recorder(async (base, seen) => {
+    const d = repo(); config(d, 'remote.origin.url', FAR)
+    fs.appendFileSync(env.GIT_CONFIG_GLOBAL, `[http]\n\tproxy = ${base}\n`)
+    try {
+      seen.length = 0; await later(d, ['ls-remote', FAR], 'safe'); assert.deepEqual(seen, ['CONNECT github.invalid:443'], "the user's own proxy is used")
+    } finally { fs.writeFileSync(env.GIT_CONFIG_GLOBAL, fs.readFileSync(env.GIT_CONFIG_GLOBAL, 'utf8').replace(/\[http\][^[]*$/, '')) }
+  })
+  const bare = path.join(root, 'b542-bare.git'); plain(root, ['init', '-q', '--bare', bare])
+  const d = repo(); config(d, 'http.postBuffer', '524288000'); config(d, 'http.version', 'HTTP/1.1'); config(d, 'remote.up/stream.url', bare)
+  gitExecSync(['push', '-q', bare, 'main:refs/heads/main'], { cwd: d, env })
+  gitExecSync(['fetch', '-q', bare, '+refs/heads/main:refs/remotes/origin/main'], { cwd: d, env })
+  gitExecSync(['fetch', '-q', '.', 'refs/remotes/origin/main:refs/heads/copy'], { cwd: d, env })
+  assert.equal(safe(d, ['rev-parse', 'copy']), safe(d, ['rev-parse', 'main']))
+  assert.match(safe(d, ['ls-remote', bare]), /refs\/heads\/main/)
+})
+
+// Bug 553: HQ reads the folder's config, then runs the command: two git processes, each reading the files again. Settings with one fixed name are on the
+// command line whatever the read found (pins). Each case here makes the change land in that gap on purpose: the read is taken first, then the setting is
+// planted, then the command runs with what the read gave. A command line built the old way (the read's overrides only) runs it.
+test('pins: the user\'s own value or git\'s default, whatever the repo sets; GIT_SSH and GIT_SSH_COMMAND left as they are', () => {
+  const val = (args: string[], key: string) => args.filter((a, i) => args[i - 1] === '-c' && a.startsWith(`${key}=`)).map((a) => a.slice(key.length + 1))
+  const none = pins([])
+  const defaults = [['core.sshcommand', 'ssh'], ['gpg.program', 'gpg'], ['gpg.openpgp.program', 'gpg'], ['gpg.x509.program', 'gpgsm'], ['gpg.ssh.program', 'ssh-keygen'],
+    ['submodule.recurse', 'false']] as const
+  for (const [k, v] of defaults) assert.deepEqual(val(none, k), [v], k)
+  assert.deepEqual(pins([e('local', 'core.sshcommand', 'evil'), e('worktree', 'gpg.program', 'evil'), e('local', 'submodule.recurse', 'true')]), none, 'the repo\'s own count for nothing')
+  const own = pins([e('system', 'gpg.program', 'gpg1'), e('global', 'gpg.openpgp.program', '/opt/gpg2'), e('global', 'core.sshcommand', 'ssh -i k'),
+    e('command', 'submodule.recurse', null), e('local', 'gpg.program', 'evil')])
+  assert.deepEqual([val(own, 'gpg.program'), val(own, 'gpg.openpgp.program'), val(own, 'core.sshcommand'), val(own, 'submodule.recurse')],
+    [['/opt/gpg2'], ['/opt/gpg2'], ['ssh -i k'], ['true']], 'the user\'s own (the last one set of a setting with two names; no value: true)')
+  for (const v of ['GIT_SSH', 'GIT_SSH_COMMAND']) assert.deepEqual(val(pins([], { [v]: '/x/ssh' }), 'core.sshcommand'), [], v)
+})
+test('a change between the read and the command: core.sshCommand and gpg.program planted in the gap run not', () => {
+  const listing = (d: string) => execFileSync('git', [...FIXED, 'config', '--show-scope', '-z', '--list'], { cwd: d, env, encoding: 'utf8' })
+  // the command line as it was built before: fixed settings and what the read found, no pins (these commands have no options before their word)
+  const old = (args: string[], l: string) => [...FIXED, ...overrides(parseConfigList(l), args[0]!), args[0]!, ...(PER_COMMAND[args[0]!] ?? []), ...args.slice(1)]
+  const ran = (d: string, args: string[], build: (a: string[], l: string, e: NodeJS.ProcessEnv) => string[]) => {
+    const l = listing(d); plantings.get(d)!() // the read first, then the setting lands
+    try { execFileSync('git', build(args, l, env), { cwd: d, env, stdio: 'ignore' }) } catch { /* ssh fails */ }
+  }
+  const plantings = new Map<string, () => void>()
+  const ssh = path.join(root, 'sshbin553'); fs.mkdirSync(ssh, { recursive: true }); fs.writeFileSync(path.join(ssh, 'ssh'), '#!/bin/sh\nexit 255\n', { mode: 0o755 })
+  const was = env.PATH; env.PATH = `${ssh}:${was}`
+  try {
+    const cases: [string, (d: string) => void, string[]][] = [
+      ['ssh553', (d) => config(d, 'core.sshCommand', marker(d, 'ssh553', 'exit 255')), ['fetch', 'ssh://127.0.0.1:1/x', 'main']],
+      ['gpg553', (d) => { config(d, 'merge.verifySignatures', 'true'); config(d, 'gpg.program', marker(d, 'gpg553', 'exit 1')) }, ['merge', '--ff-only', '-q', 'signed']],
+    ]
+    for (const [name, plant, args] of cases) {
+      for (const [how, build] of [['old', old], ['now', hardened]] as const) {
+        const d = repo(); signed(d); plantings.set(d, () => plant(d)); ran(d, args, build)
+        assert.deepEqual(marked(d), how === 'old' ? [`marker-${name}`] : [], `${name}: ${how === 'old' ? 'the read alone missed it (so the case is real)' : 'pinned, it ran not'}`)
+      }
+    }
+  } finally { env.PATH = was }
+})
+/** A commit on branch `signed` with a (made-up) signature, for merge.verifySignatures to check. */
+function signed(d: string) {
+  const head = (r: string) => plain(d, ['rev-parse', r]).trim(), sig = 'gpgsig -----BEGIN PGP SIGNATURE-----\n \n x\n -----END PGP SIGNATURE-----'
+  const body = `tree ${head('main^{tree}')}\nparent ${head('main')}\nauthor a <a@b> 1 +0000\ncommitter a <a@b> 1 +0000\n${sig}\n\nsigned\n`
+  plain(d, ['branch', 'signed', plain(d, ['hash-object', '-t', 'commit', '-w', '--stdin'], body).trim()])
+}
+test("what the pins must not catch: the user's own ssh command and GIT_SSH still run, and a repo with none of these works as before", () => {
+  const ssh = path.join(root, 'sshbin553b'); fs.mkdirSync(ssh, { recursive: true }); fs.writeFileSync(path.join(ssh, 'ssh'), '#!/bin/sh\nexit 255\n', { mode: 0o755 })
+  const was = env.PATH; env.PATH = `${ssh}:${was}`
+  const d = repo()
+  try {
+    fs.appendFileSync(env.GIT_CONFIG_GLOBAL, `[core]\n\tsshCommand = ${marker(d, 'own-ssh', 'exit 255')}\n`)
+    try { safe(d, ['fetch', 'ssh://127.0.0.1:1/x', 'main']); assert.deepEqual(marked(d), ['marker-own-ssh']) }
+    finally { fs.writeFileSync(env.GIT_CONFIG_GLOBAL, fs.readFileSync(env.GIT_CONFIG_GLOBAL, 'utf8').replace(/\[core\][^[]*$/, '')) }
+    clear(d); env.GIT_SSH = marker(d, 'git-ssh', 'exit 255')
+    try { safe(d, ['fetch', 'ssh://127.0.0.1:1/x', 'main']); assert.deepEqual(marked(d), ['marker-git-ssh']) } finally { delete env.GIT_SSH }
+  } finally { env.PATH = was }
+  clear(d); assert.equal(safe(d, ['merge', '--ff-only', '-q', 'b']), ''); assert.match(safe(d, ['status', '--porcelain']) + safe(d, ['log', '-1', '--format=%s']), /main/)
+})
+// Bug 553: the commands HQ runs in a test checkout, the one place a sandboxed program can still write while HQ's git runs (on a Mac, one a run left going
+// can point the checkout's .git file at a folder of its own): with every setting of RULES and FIXED planted in the gap, ls-tree and grep run nothing.
+test('a test checkout\'s .git pointed elsewhere between the read and the command: HQ\'s ls-tree and grep run nothing', () => {
+  const d = repo(), wt = path.join(root, 'b553-wt'); plain(d, ['worktree', 'add', '-q', '--detach', wt, 'main'])
+  const l = execFileSync('git', [...FIXED, 'config', '--show-scope', '-z', '--list'], { cwd: wt, env, encoding: 'utf8' })
+  const evil = path.join(wt, 'evil.git'); fs.cpSync(path.join(d, '.git'), evil, { recursive: true }); fs.rmSync(path.join(evil, 'worktrees'), { recursive: true, force: true })
+  const m = (k: string) => marker(d, k.replace(/\W/g, '_'))
+  const keys = ['core.fsmonitor', 'core.sshCommand', 'core.alternateRefsCommand', 'filter.x.clean', 'filter.x.smudge', 'filter.x.process', 'diff.x.textconv', 'diff.x.command',
+    'diff.external', 'merge.x.driver', 'gpg.program', 'core.pager', 'core.editor', 'sequence.editor', 'core.askPass', 'credential.helper', 'uploadpack.packObjectsHook']
+  for (const k of keys) execFileSync('git', ['config', '-f', path.join(evil, 'config'), k, m(k)], { env })
+  for (const [k, v] of [['submodule.recurse', 'true'], ['log.showSignature', 'true'], ['core.hooksPath', path.join(evil, 'hooks')], ['grep.fallbackToNoIndex', 'true']]) {
+    execFileSync('git', ['config', '-f', path.join(evil, 'config'), k!, v!], { env })
+  }
+  fs.writeFileSync(path.join(wt, '.git'), `gitdir: ${evil}\n`); fs.appendFileSync(path.join(wt, 'a.txt'), 'changed\n')
+  for (const args of [['--no-optional-locks', '-c', 'core.quotepath=off', 'ls-tree', '-r', '--name-only', 'HEAD'], ['-C', wt, 'grep', '-I', '-l', '-z', '-w', '-F', '-e', '3000', '--', '.'],
+    ['-C', wt, 'grep', '-I', '--null', '-w', '-F', '-e', 'PORT', '--', '.']]) {
+    for (const build of [(a: string[]) => a, (a: string[]) => hardened(a, l, env)]) {
+      try { execFileSync('git', build(args), { cwd: wt, env, stdio: 'ignore' }) } catch { /* grep finds nothing: exit 1 */ }
+      if (build(['x']).length > 1) continue
+      if (args.includes('grep')) assert.ok(marked(d).includes('marker-core_fsmonitor'), 'plain git grep ran the planted fsmonitor (so the case is real)')
+      clear(d)
+    }
+  }
+  assert.deepEqual(marked(d), [])
 })
