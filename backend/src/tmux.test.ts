@@ -31,6 +31,16 @@ test('Bug 242: every call names that socket with -S first, the terminal view too
   for (const c of calls) assert.deepEqual(c.slice(0, 2), ['-S', sock], c.join(' '))
   assert.match(fs.readFileSync(new URL('./terminal.ts', import.meta.url), 'utf8'), /pty\.spawn\('tmux', \['-S', socket\(\), 'attach-session'/)
 })
+test('Bug 526: a tmux hook\'s command is plain characters only; HQ\'s own attach line is set as it is', async () => {
+  const before = fs.readFileSync(log, 'utf8').split('\n').length
+  const line = 'curl -s -m 2 -X POST http://127.0.0.1:4781/tmux/eng-1a2b3c4d/AbC_dE-f0123456789abcdefABCDEF01/attached' // what it must not catch
+  await tmux.setHook('s', 'client-attached', line)
+  for (const bad of ['true; rm x', 'echo $HOME', 'echo "x"', 'echo `id`', 'a\nb', 'echo \\x', '~/x', 'a|b', 'a>b']) {
+    await assert.rejects(tmux.setHook('s', 'client-attached', bad), /plain characters/, JSON.stringify(bad))
+  }
+  const calls = fs.readFileSync(log, 'utf8').trim().split('\n').slice(before - 1).map((l) => JSON.parse(l) as string[])
+  assert.equal(calls.length, 1); assert.deepEqual(calls[0]!.slice(2), ['set-hook', '-t', 's', 'client-attached', `run-shell "${line}"`])
+})
 test('Bug 242: start-up makes the socket folder as tmux would, and stops on a TMUX_TMPDIR that is gone', () => {
   const uid = process.getuid?.() ?? 0
   assert.throws(() => prepareSocket(path.join(gone, `tmux-${uid}`, 'default')), /tmux folder .*gone \(TMUX_TMPDIR\) doesn't exist/)

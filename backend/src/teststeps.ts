@@ -10,6 +10,7 @@ import path from 'node:path'
 import { q } from './db.ts'
 import { modelsOf } from './roles.ts'
 import { emit } from './events.ts'
+import { scrub } from './secrets.ts'
 import { attention, resolveKind } from './attention.ts'
 import { getRepo, getTicket, notClearing, type Repo } from './records.ts'
 import { getAgent, launchAgent, stopAgent, type Agent } from './agents.ts'
@@ -21,18 +22,27 @@ import { sendMessage } from './delivery.ts'
 import { repush, serial } from './preview.ts'
 import { onPath } from './apprun.ts'
 import { saveTestCmds } from './heavy.ts'
-import { detectTests, exitedAnyway, failReport, filesAt, testBase, testParts, type Failed } from './testrun.ts'
+import { detectTests, exitedAnyway, failReport, filesAt, oddFolders, printed, testBase, testParts, type Failed } from './testrun.ts'
 import { countWords, ranCount } from './testcounts.ts'
+import { oddName } from './cmdfolder.ts'
 import { notRun, notRunWords, ruleParts, type NotRun } from './testcensus.ts'
-import { chain, checkSteps, gapKey, hasTests, readSteps, stepsSkip, writeSteps, type SavedSteps, type StepsFile, type TestSteps } from './teststepsstore.ts'
+import { chain, checkSteps, gapKey, hasTests, heldOf, okKey, readSteps, stepsSkip, withOks, writeSteps, type DraftSteps, type SavedSteps, type StepsFile
+} from './teststepsstore.ts'
+import { askWords, partAsks, type Ask } from './stepsok.ts'
+import { ranPart } from './refused.ts'
 import { j } from './util.ts'
+import { HQ_FOLDERS } from './names.ts'
 
 export const STEPS_SAVES = 4
-export const STEPS_WORKTREE = 'teststeps-'
+export const STEPS_WORKTREE = HQ_FOLDERS.steps
 const notice = (repoId: string, good = false) => `${good ? 'repo_teststeps_ok' : 'repo_teststeps'}:${repoId}`
+/** Bug 499: the helper's last save waits for the user's OK. A kind of its own: it asks the user for something (the page counts it as theirs to do). */
+const askNotice = (repoId: string): string => `repo_teststeps_ask:${repoId}`
 /** One notice about a project's test steps at a time. Steps that were checked and saved are good news, so they have a kind of their own. */
-const tell = (repoId: string, detail: string, good = false): void => { resolveKind(notice(repoId, !good), null); attention(notice(repoId, good), detail) }
-const untell = (repoId: string): void => { resolveKind(notice(repoId), null); resolveKind(notice(repoId, true), null) }
+const tell = (repoId: string, detail: string, good = false): void => {
+  resolveKind(notice(repoId, !good), null); resolveKind(askNotice(repoId), null); attention(notice(repoId, good), detail)
+}
+const untell = (repoId: string): void => { resolveKind(notice(repoId), null); resolveKind(notice(repoId, true), null); resolveKind(askNotice(repoId), null) }
 /** The helper's model: Sonnet in every mode, unless on Default the user has set one for it (six layouts on real sessions, 2026-11-25: Sonnet's steps
  *  passed HQ's check). */
 const model = (repoId: string): string => modelsOf(repoId).test_steps ?? 'sonnet'
@@ -49,23 +59,33 @@ const update = (repoId: string, fn: (f: StepsFile) => StepsFile): StepsFile => {
 }
 /** Is this agent a test steps helper (so the Launch helper's sweep leaves it alone)? */
 export const stepsHelperOf = (repoId: string): string | null => readSteps(repoId).job?.agent_id ?? null
+/** Bug 499: does the helper's last save wait for the user's OK? */
+export const stepsAsking = (repoId: string): boolean => readSteps(repoId).job?.state === 'asking'
 
 /** What commit `ref` of this project has in test files that HQ would run nothing of, with what it runs now: the saved steps, else its rules. Nothing for a
  *  project with a test command of the user's own: HQ can't tell what that runs, and it is theirs to say. `shaky`: a Python project of the rules' whose setup
  *  they can't be sure of (no uv.lock, and no requirements.txt that names pytest: the rules' `uv sync` and pytest are a guess there; or, Bug 416, a pyproject.toml
  *  that is Poetry's alone, with no [project] table: there `uv sync` passes having installed nothing, not even pytest, whatever uv.lock is left beside it). */
-export async function stepsGap(repo: Repo, ref: string, o: { own?: boolean } = {}): Promise<{ runs: string | null; gaps: NotRun[]; shaky: string[]; key: string }> {
+export async function stepsGap(repo: Repo, ref: string, o: { own?: boolean } = {}): Promise<{ runs: string | null; gaps: NotRun[]; shaky: string[]; key: string
+  odd?: { dir: string; why: string }[] }> {
   if (o.own !== false && repo.test_cmd?.trim()) return { runs: repo.test_cmd.trim(), gaps: [], shaky: [], key: '' } // own: false = what HQ would run without the user's command
   const files = await filesAt(repo.path, ref).catch(() => [] as string[]), set = new Set(files), has = (p: string) => set.has(p)
   const read = (p: string): string => { try { return fs.readFileSync(path.join(repo.path, p), 'utf8') } catch { return '' } }
   const steps = readSteps(repo.id).steps
-  if (steps) { const gaps = stepsSkip(files, steps, has, read); return { runs: chain(steps.parts), gaps, shaky: [], key: gapKey(gaps) } }
-  const plan = detectTests(repo.path), parts = plan ? ruleParts(plan.test) : [], gaps = notRun(files, parts, has, read)
+  if (steps) { const { gaps, odd } = oddApart(stepsSkip(files, steps, has, read)); return { runs: chain(steps.parts), gaps, shaky: [], key: gapKey(gaps), ...odd } }
+  const plan = detectTests(repo.path), parts = plan ? ruleParts(plan.test) : [], { gaps, odd } = oddApart(notRun(files, parts, has, read), oddFolders(repo.path))
   const at = (dir: string, f: string): string => dir === '.' ? f : `${dir}/${f}`
   const poetryOnly = (dir: string): boolean => { const t = read(at(dir, 'pyproject.toml')); return /^\s*\[tool\.poetry[\].]/m.test(t) && !/^\s*\[project\]/m.test(t) }
   const shaky = parts.filter((p) => p.kind === 'python' && ((!has(at(p.dir, 'uv.lock')) && !/^\s*pytest\b/im.test(read(at(p.dir, 'requirements.txt'))))
     || (!has(at(p.dir, 'requirements.txt')) && poetryOnly(p.dir)))).map((p) => p.dir)
-  return { runs: plan?.test ?? null, gaps, shaky, key: [gapKey(gaps), ...shaky.map((d) => `${d}:python-setup`)].filter(Boolean).join(',') }
+  return { runs: plan?.test ?? null, gaps, shaky, key: [gapKey(gaps), ...shaky.map((d) => `${d}:python-setup`)].filter(Boolean).join(','), ...odd }
+}
+/** Bug 502: the folders at the top with tests that no line HQ builds can name (cmdfolder.ts oddName), apart from the gaps: named with why (`odd`, with the
+ *  rules' own such folders, `known`), never a gap a helper is asked about, as the steps it saved couldn't name that folder either (checkSteps). */
+function oddApart(all: NotRun[], known: { dir: string; why: string }[] = []): { gaps: NotRun[]; odd: { odd?: { dir: string; why: string }[] } } {
+  const odd = new Map(known.map((x) => [x.dir, x]))
+  for (const g of all) { const why = g.dir === '.' ? null : oddName(g.dir); if (why && !odd.has(g.dir)) odd.set(g.dir, { dir: g.dir, why }) }
+  return { gaps: all.filter((g) => !odd.has(g.dir)), odd: odd.size ? { odd: [...odd.values()] } : {} }
 }
 /** The package and build tools on HQ's PATH, as the backend (outside any sandbox) sees them. The helper's own sandbox hides the user's home folder, where
  *  many of them live, so `which` there says "not found" for a tool that runs (spike 2026-11-25: it then ignored a uv.lock and installed with pip). */
@@ -79,8 +99,8 @@ function prompt(repo: Repo, why: 'first' | 'again' | 'gap', gap: Awaited<ReturnT
   return [`Project: ${repo.name}. Your job this time is the TEST STEPS (the "Test steps" section of your instructions), not the start steps.`, '',
     ...(ticketKey ? [`You are looking at ${mergeBase(repo).name} with ticket ${ticketKey} merged in: the ticket adds tests HQ's steps don't run yet.`] : []),
     ...(install ? [`HQ's own rules install this project's packages with \`${install.cmd}\`, and that failed on ${mergeBase(repo).name} in HQ's sandbox (network on), so HQ `
-      + 'can\'t test the project at all. Work out how each part installs with the project\'s own tool, and save that as its install. What the install printed:', '```',
-    install.output, '```', ...(repo.test_cmd?.trim() ? ['The user\'s own test command stays what HQ tests with: HQ runs your parts\' installs before it.'] : [])] : []),
+      + 'can\'t test the project at all. Work out how each part installs with the project\'s own tool, and save that as its install.', printed(install.output), // Bug 500: as output
+    ...(repo.test_cmd?.trim() ? ['The user\'s own test command stays what HQ tests with: HQ runs your parts\' installs before it.'] : [])] : []),
     `What HQ runs now: ${gap.runs ? `\`${gap.runs}\`` : 'nothing: its rules found no tests they know how to run'}`,
     ...(gap.gaps.length ? [`Test files that leaves out: ${gap.gaps.map((g) => `${notRunWords(g)}, e.g. ${g.example}`).join('; ')}`] : []),
     ...(gap.shaky.length ? [`HQ's rules can't be sure how the Python project in ${gap.shaky.map((d) => d === '.' ? 'the root' : `${d}/`).join(', ')} installs its packages.`] : []),
@@ -145,6 +165,7 @@ export async function finishSteps(repoId: string, ended: StepsFile['ended'], byU
   const f = readSteps(repoId), repo = getRepo(repoId)
   checks.get(repoId)?.abort(); checks.delete(repoId)
   if (!f.job) return
+  resolveKind(askNotice(repoId), null) // Bug 499: a save that waited for the user's OK goes with its helper
   const gap = f.job.gap // a job that ended with no steps: its gap has been looked at, so it doesn't start another helper by itself
   update(repoId, (x) => ({ ...x, job: null, ended, ...(ended ? { looked: [...x.looked.filter((l) => l.gap !== gap), { gap, at: Date.now(), result: ended.state }].slice(-20) } : {}) }))
   if (live(f.job.agent_id)) await stopAgent(f.job.agent_id, 'test steps helper done').catch(() => {})
@@ -164,12 +185,12 @@ async function removeWorktree(repoPath: string, wt: string): Promise<void> {
 /** HQ's check of test steps, for real: on commit `sha`, every part installs (network on) and passes (network off) in the test sandbox, each part runs at
  *  least one test where HQ can read a count, and every test file HQ can see is under a part or in left_out. Null when it passed, else what's wrong, in words
  *  the helper can act on. `words`: what each part did, for the helper and the user. */
-export async function checkStepsRun(repo: Repo, steps: TestSteps, sha: string, signal: AbortSignal): Promise<{ problem: string | null; words: string; stopped?: boolean }> {
+export async function checkStepsRun(repo: Repo, steps: DraftSteps, sha: string, signal: AbortSignal): Promise<{ problem: string | null; words: string; stopped?: boolean }> {
   const all = steps.parts.map((p) => ({ ...p, tests: false, engineers: true })) // every part runs here, whatever the commit holds
   const r = await testBase(repo.path, sha, `steps-${repo.id.slice(-6)}`, null, signal, { repoId: repo.id, ticketId: null, what: 'steps_check' }, { steps: { parts: all } })
   if (r.kind === 'stopped' || signal.aborted) return { problem: 'HQ\'s check was stopped', words: '', stopped: true }
   if (r.kind === 'error') return { problem: r.why, words: '' }
-  if (r.kind === 'fail') return { problem: `\`${r.test}\` failed${r.hung ? ' (it ran out of time)' : exitedAnyway(r)}. Its output:\n${failReport(r, 3000)}`, words: '' }
+  if (r.kind === 'fail') return { problem: `\`${r.test}\` failed${r.hung ? ' (it ran out of time)' : exitedAnyway(r)}. ${printed(failReport(r, 3000))}`, words: '' }
   if (r.kind !== 'pass') return { problem: `HQ couldn't run the steps (${r.kind})`, words: '' }
   const none = (r.parts ?? []).find((p) => p.counts && ranCount(p.counts) === 0)
   if (none) return { problem: `\`${none.cmd}\` passed but ran no tests: its command has to run that folder's test suite`, words: '' }
@@ -189,6 +210,7 @@ export function saveTestSteps(agent: Agent, input: unknown): Result {
   const repoId = repoOfAgent(agent.id), repo = repoId ? getRepo(repoId) : undefined, f = repoId ? readSteps(repoId) : null
   if (!repoId || !repo || !f?.job) return { ok: false, text: 'HQ is not waiting for test steps from you. Stop here.' }
   if (f.job.state === 'checking') return { ok: false, text: 'HQ is still checking your last steps. End your turn; its message will come.' }
+  if (f.job.state === 'asking') return { ok: false, text: 'Your last steps wait for the user\'s OK. End your turn; HQ messages you when they answer.' }
   const checked = checkSteps(input, f.job.worktree)
   if ('error' in checked) return { ok: false, text: `Not saved: ${checked.error}. Fix it and call save_test_steps again.` }
   const saves = f.job.saves + 1
@@ -197,18 +219,67 @@ export function saveTestSteps(agent: Agent, input: unknown): Result {
     setTimeout(() => { void finishSteps(repoId, { state: 'failed', note: `Claude tried ${STEPS_SAVES} times and couldn't get steps that pass in HQ's sandbox.`, at: Date.now() }) }, 1500)
     return { ok: false, text: `That was save ${saves}; HQ allows ${STEPS_SAVES}. HQ stops you now and tells the user.` }
   }
+  // Bug 499: a command HQ doesn't run by itself (an install that isn't only the package manager's, a test that isn't a plain run) waits for the user's OK,
+  // in every mode. One the user OK'd already, word for word in its folder (in this job, or in the steps in use), isn't asked again
+  const draft: DraftSteps = { ...checked.steps, parts: withOks(withOks(checked.steps.parts, f.job.oked ?? []), okKeysOf(f)) }
+  const asks = partAsks(draft.parts, f.job.worktree)
+  emit({ agentId: agent.id, source: 'system', kind: 'teststeps.saved', payload: { repo: repo.name, saves, steps: checked.steps, ...(asks.length ? { asks } : {}) } })
+  if (asks.length) {
+    update(repoId, (x) => ({ ...x, job: x.job ? { ...x.job, saves, state: 'asking', draft, asks } : x.job }))
+    attention(askNotice(repoId), `${repo.name}: Claude worked out test steps, and HQ runs them only once you OK ${asks.length === 1 ? 'this' : 'these'}: `
+      + `${asks.map(askWords).join('; ')}. OK or refuse in the Auto box.`)
+    return { ok: true, text: `Saved, but HQ doesn't run these steps yet: ${asks.map(askWords).join('; ')}. HQ runs an install by itself only when it is just the `
+      + 'package manager installing what that folder lists, and a test command only when it is a plain run of the test runner, so it asks the user first. '
+      + 'End your turn; HQ messages you when they answer.' }
+  }
   update(repoId, (x) => ({ ...x, job: x.job ? { ...x.job, saves, state: 'checking' } : x.job }))
-  emit({ agentId: agent.id, source: 'system', kind: 'teststeps.saved', payload: { repo: repo.name, saves, steps: checked.steps } })
-  void checkDraft(repoId, agent.id, checked.steps)
+  void checkDraft(repoId, agent.id, draft)
   return { ok: true, text: 'Saved. HQ now runs the steps for real in its own sandbox: each part\'s install, then its tests. End your turn; the result comes to you as a message.' }
 }
-/** Did this agent's session run `cmd` (it ran, pass or fail: Claude Code didn't refuse it, and its sandbox could start it)? */
-function ranInSession(agentId: string, cmd: string): boolean {
-  const squash = (s: string): string => s.trim().replace(/\s+/g, ' '), want = squash(cmd); if (!want) return false
-  return q<{ payload: string }>("SELECT payload FROM events WHERE agent_id = ? AND kind IN ('hook.PostToolUse:Bash', 'hook.PostToolUseFailure:Bash') AND payload LIKE '%\"ran\":%'", agentId)
-    .some((e) => squash(j<{ ran?: string }>(e.payload, {}).ran ?? '').includes(want))
+/** The commands of the steps in use that the user OK'd, as okKeys. */
+const okKeysOf = (f: StepsFile): string[] => (f.steps?.parts ?? []).flatMap((p) => (p.ok ?? []).map((c) => okKey(p.dir, c)))
+/** Bug 499: the user OKs (`yes`) or refuses the commands that wait for their OK: the helper's last save (HQ then checks it as any other, and the helper hears
+ *  how it went), else the steps in use (saved before HQ asked). `cmds`: the commands the page showed; when they aren't the ones waiting now (the helper's
+ *  job ended, or another tab answered), nothing is done and the page is told to look again. */
+export function answerSteps(repoId: string, yes: boolean, cmds: unknown): StepsFile {
+  const repo = getRepo(repoId); if (!repo) throw new Error('unknown repo')
+  const f = readSteps(repoId), job = f.job, asking = job?.state === 'asking' && job.draft ? job : null
+  const waiting: Ask[] = asking ? asking.asks ?? [] : heldOf(f, repo.path, !!repo.test_cmd?.trim())
+  const shown = Array.isArray(cmds) ? cmds.map(String) : null
+  if (!waiting.length || !shown || shown.length !== waiting.length || waiting.some((a, i) => a.cmd !== shown[i])) {
+    throw new Error(waiting.length ? 'The steps waiting for your OK changed. Look at them again.' : 'No test steps are waiting for your OK.')
+  }
+  const keys = waiting.map((a) => okKey(a.dir, a.cmd))
+  if (!asking) { // the steps in use: an OK marks their commands; a No leaves them as they are (Work it out again asks Claude for others)
+    if (!yes) throw new Error('Nothing to refuse: press Work it out again for other steps.')
+    emit({ agentId: null, source: 'ui', kind: 'teststeps.approved', payload: { repo: repo.name, cmds: waiting.map((a) => a.cmd), saved: true } })
+    return update(repoId, (x) => ({ ...x, steps: x.steps ? { ...x.steps, parts: withOks(x.steps.parts, keys) } : x.steps }))
+  }
+  resolveKind(askNotice(repoId), null)
+  const helper = live(asking.agent_id)
+  if (!yes) {
+    emit({ agentId: asking.agent_id, source: 'ui', kind: 'teststeps.refused', payload: { repo: repo.name, cmds: waiting.map((a) => a.cmd) } })
+    const next = update(repoId, (x) => ({ ...x, job: x.job ? { ...x.job, state: 'working', draft: null, asks: [] } : x.job }))
+    if (helper) sendMessage({ channel: 'dm', from: 'hq', to: asking.agent_id, reason: 'fyi', body: `The user said no to: ${waiting.map(askWords).join('; ')}. HQ ran nothing `
+      + `of your last save (save ${asking.saves} of ${STEPS_SAVES}). Save steps whose installs are only the project's package manager installing what each folder `
+      + 'lists (npm ci, uv sync, poetry install, a .venv then pip install -r a file of the folder\'s, go mod download, cargo fetch) and whose test commands are a '
+      + 'plain run of the test runner, or call report_cant_test_steps.' })
+    return next
+  }
+  const oked = [...new Set([...(asking.oked ?? []), ...keys])], steps: DraftSteps = { ...asking.draft!, parts: withOks(asking.draft!.parts, oked) }
+  emit({ agentId: asking.agent_id, source: 'ui', kind: 'teststeps.approved', payload: { repo: repo.name, cmds: waiting.map((a) => a.cmd) } })
+  const next = update(repoId, (x) => ({ ...x, job: x.job ? { ...x.job, state: 'checking', draft: null, asks: [], oked } : x.job }))
+  void checkDraft(repoId, asking.agent_id, steps)
+  return next
 }
-async function checkDraft(repoId: string, agentId: string, steps: TestSteps): Promise<void> {
+/** Did this agent's session run the part `test` of folder `dir` (it ran, pass or fail: Claude Code didn't refuse it, and its sandbox could start it)? Bug 499:
+ *  read with the shared shell reader (refused.ts ranPart), not as a substring: `echo "npm test"` ran no tests. */
+export function ranInSession(agentId: string, dir: string, test: string, worktree: string): boolean {
+  if (!test.trim()) return false
+  return q<{ payload: string }>("SELECT payload FROM events WHERE agent_id = ? AND kind IN ('hook.PostToolUse:Bash', 'hook.PostToolUseFailure:Bash') AND payload LIKE '%\"ran\":%'", agentId)
+    .some((e) => ranPart(scrub(j<{ ran?: string }>(e.payload, {}).ran ?? ''), dir, scrub(test), worktree)) // Bug 505: kept with its secrets hidden
+}
+async function checkDraft(repoId: string, agentId: string, steps: DraftSteps): Promise<void> {
   const repo0 = getRepo(repoId), job = readSteps(repoId).job; if (!repo0 || !job) return
   const stop = new AbortController(); checks.get(repoId)?.abort(); checks.set(repoId, stop)
   const c = await checkStepsRun(repo0, steps, job.sha, stop.signal).catch((e) => ({ problem: `HQ's check broke off: ${(e as Error).message}`, words: '' }))
@@ -227,7 +298,7 @@ async function checkDraft(repoId: string, agentId: string, steps: TestSteps): Pr
   // engineers ran before there were steps (a helper often doesn't try `npm test` again: seen on a real session, 2026-11-25). Any other is HQ's alone
   const rules = detectTests(f.job.worktree)?.test ?? '', known = new Set((testParts(rules) ?? (rules ? [{ dir: '.', run: rules }] : [])).map((p) => `${p.dir}\0${p.run}`))
   const saved: SavedSteps = { ...steps, parts: steps.parts.map((p) => ({ ...p, tests: hasTests(files, p.dir),
-    engineers: ranInSession(agentId, p.test) || known.has(`${p.dir}\0${p.test}`) })) }
+    engineers: ranInSession(agentId, p.dir, p.test, f.job!.worktree) || known.has(`${p.dir}\0${p.test}`) })) }
   update(repoId, (x) => ({ ...x, steps: saved, saved_at: Date.now(), by: 'Claude (test steps)', seen: false, checked: { sha: f.job!.sha, at: Date.now() } }))
   saveTestCmds() // the turn gate knows the new commands, also while HQ is down
   const left = saved.left_out.length ? ` Left out: ${saved.left_out.map((l) => `${l.path} (${l.why})`).join('; ')}.` : ''
@@ -247,6 +318,7 @@ export function cantSteps(agent: Agent, reason: string): Result {
 }
 /** The user stops the helper, or says they've seen the steps. */
 export async function dismissSteps(repoId: string): Promise<StepsFile> {
+  if (!getRepo(repoId)) throw new Error('unknown repo') // Bug 526: as dismissSetup
   untell(repoId)
   if (readSteps(repoId).job) await finishSteps(repoId, { state: 'failed', note: YOU_STOPPED, at: Date.now() }, true)
   return update(repoId, (x) => ({ ...x, seen: true }))

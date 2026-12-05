@@ -1,18 +1,31 @@
 # On every PR and on main: typecheck, unit tests and lint in `check`; the whole end-to-end suite (tmux + fake Claude Code, auto mode in
-# Linux's real sandbox) in `e2e`; macOS's sandbox tests in `sandbox-mac`.
+# Linux's real sandbox) in `e2e`; macOS's sandbox tests in `sandbox-mac`; known advisories in what HQ ships in `audit`. release.yml runs the
+# same jobs on a release's commit before it packs anything (workflow_call).
+# Bug 524: every action is pinned to a commit (the tag it was is in the comment), no
+# checkout keeps the token in .git/config, every job has a time limit, and a new commit on a PR cancels that PR's older run.
+# backend/src/workflows.test.ts checks those rules on every workflow file here.
 name: CI
 on:
   pull_request:
   push:
     branches: [main]
+  workflow_call:
 permissions:
   contents: read
+concurrency:
+  # A PR's runs share one group, so a new commit cancels the older run. Every other run (main, a release) has a group of its own: nothing
+  # cancels or holds it, so each commit on main gets its full result.
+  group: ci-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 jobs:
   check:
     runs-on: ubuntu-latest
+    timeout-minutes: 15 # about 4.5 min on GitHub (2026-12-02: 4 min 15 s, 3 min 15 s of it the unit tests)
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false # no later step uses git's token
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 25 # node:sqlite and --experimental-strip-types, as HQ runs locally
           cache: npm
@@ -35,11 +48,23 @@ jobs:
         run: node scripts/fixed-waits.mjs
       - name: Every tmux call names its socket
         run: node scripts/tmux-socket.mjs
+      - name: Every git call goes through gitsafe.ts
+        run: node scripts/git-calls.mjs
+      - name: The npm package holds what HQ runs and nothing private # Bug 496: builds the page and the backend, then npm pack --dry-run
+        run: node scripts/pack-check.mjs
   e2e:
     runs-on: ubuntu-latest
+    timeout-minutes: 25 # the suite's own step limit (20) plus set-up; the backstop for a hung install
+    # Bug 483: the suite in two halves, side by side, each running two test files at once (see the step).
+    strategy:
+      fail-fast: false # one half failing still lets the other finish: a re-run costs more than the minutes saved
+      matrix:
+        shard: [1, 2]
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 25
           cache: npm
@@ -51,14 +76,21 @@ jobs:
         working-directory: backend
         # Bug 113: once every test had ended, a test file never exited and held the job 16 minutes, with the failure's details unprinted. --test-force-exit
         # (in the npm script) ends each file when its tests are done; the harness itself fails a test whose HQ leaves its output held. The step limit is the
-        # backstop (a normal run takes about 4 min on Linux).
+        # backstop.
+        # Bug 483: this repo's runner has 2 cores, and node --test runs (cores - 1) files at once by default: one at a time here. That way the whole suite
+        # takes 30-37 min on GitHub (its tests' own times summed; on 2026-12-02 it ran out of the 20 min half way, no test failed, nothing hung). The
+        # files mostly wait on their HQ, so two at once (one per core) and two halves side by side should take about 10-15 min a half, plus about 1 min
+        # of set-up; to be confirmed by the first run with credits. In Docker on the Mac (14 cores, 13 files at once) the whole suite takes about 4 min.
         timeout-minutes: 20
-        run: npm run e2e
+        run: npm run e2e -- --test-shard=${{ matrix.shard }}/2 --test-concurrency=2
   sandbox-mac:
     runs-on: macos-latest
+    timeout-minutes: 15 # 44 s on 2026-11-15; the tests have grown (about 80 s on a busy dev Mac), and a fresh install builds node-pty
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 25
           cache: npm
@@ -68,3 +100,18 @@ jobs:
       - name: Sandbox tests
         working-directory: backend
         run: node --experimental-strip-types --test --test-timeout=60000 --test-force-exit src/testrun.test.ts src/uitester.test.ts # the UI tester's host and lockdown (its browser test skips: no browser)
+  audit:
+    # Bug 524: an advisory published against a package HQ ships (dev tools left out) shows here, in its own job, so it never hides check's results.
+    # npm audit reads package-lock.json and asks the registry: no install needed. High and critical only: the moderate ones so far (hono's paths
+    # behind a reverse proxy, fast-uri) don't reach HQ, and would turn every PR red the day one is published.
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 25
+      - name: No known high or critical advisory in what HQ ships
+        run: npm audit --omit=dev --audit-level=high

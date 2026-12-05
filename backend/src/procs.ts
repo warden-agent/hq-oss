@@ -141,17 +141,59 @@ export const groupPids = async (pgid: number): Promise<number[]> =>
 /** The process group of `pid`, or null when it's gone. */
 export const pgidOf = async (pid: number): Promise<number | null> => { const g = Number((await out('ps', ['-o', 'pgid=', '-p', String(pid)])).trim()); return g > 0 ? g : null }
 
-/** Stops every process group with a process working inside `dir`, except `spare` groups (and HQ's own): SIGTERM, then SIGKILL
- *  after 2 s. The Launch helper's test servers outlive it this way: its sandbox won't let it kill them, and they're orphaned
- *  when its shell ends (spike 2026-10-30), so they'd hold the ports HQ's real run needs. Returns the groups signalled. */
+export type Proc = { pid: number; ppid: number; pgid: number; uid: number; tty: string; stat: string; start: number }
+export const PS = 'pid=,ppid=,pgid=,uid=,tty=,stat=,lstart='
+/** `ps -axo` with the fields of PS, read with psEnv: fixed ones only (macOS's comm is a path and can hold spaces). `start` is when the process
+ *  began, from ps's own date for it (Bug 319: whole seconds, so up to a second or two early, however long ps took; `now` when ps doesn't say). */
+export const parsePs = (s: string, now = Date.now()): Proc[] => s.split('\n').map((l) => l.trim().split(/\s+/)).filter((f) => f.length >= 7 && Number(f[0]) > 0)
+  .map(([pid, ppid, pgid, uid, tty, stat, ...began]) => { const ms = lstartMs(began)
+    return { pid: Number(pid), ppid: Number(ppid), pgid: Number(pgid), uid: Number(uid), tty: tty!, stat: stat!, start: Number.isFinite(ms) ? ms : now } })
+/** Every process, from one ps with the fields of PS. */
+export const allProcs = async (): Promise<Proc[]> => parsePs(await outEnv('ps', ['-axo', PS], psEnv()))
+const outEnv = (cmd: string, args: string[], env: NodeJS.ProcessEnv): Promise<string> =>
+  new Promise((resolve) => execFile(cmd, args, { maxBuffer: 16 * 1024 * 1024, env }, (_err, stdout) => resolve(String(stdout ?? ''))))
+export const noTty = (p: Pick<Proc, 'tty'>): boolean => /^\?+$/.test(p.tty) // macOS shows ??, Linux ?
+export const zombie = (p: Pick<Proc, 'stat'>): boolean => p.stat.startsWith('Z')
+type Seen = Pick<Proc, 'pid' | 'pgid' | 'start'>
+/** Bug 537: is this the process HQ looked at, not a new one that got its pid since: the same pid with the same start date. A delayed signal (a SIGKILL after
+ *  the grace) goes only to what this says. */
+export const stillThere = (was: Seen, now: Seen[]): boolean => now.some((p) => p.pid === was.pid && p.start === was.start)
+/** Bug 537: is process group `g` still the one HQ looked at: one of the processes it had then is still in it. A group whose processes have all ended is gone,
+ *  and its number may lead a new process's group by now. */
+export const sameGroup = (g: number, was: Seen[], now: Seen[]): boolean => was.some((p) => p.pgid === g && now.some((n) => n.pgid === g && n.pid === p.pid && n.start === p.start))
+
+/** Bug 537: these processes' own line: each of them, what started it (its parent, that one's parent, and so on) and everything it started. */
+export function lineOf(procs: Pick<Proc, 'pid' | 'ppid'>[], pids: number[]): Set<number> {
+  const parent = new Map(procs.map((p) => [p.pid, p.ppid])), kids = new Map<number, number[]>(), up = new Set<number>(), down = new Set<number>()
+  for (const p of procs) kids.set(p.ppid, [...(kids.get(p.ppid) ?? []), p.pid])
+  for (const pid of pids) { for (let p: number | undefined = pid; p && p > 1 && !up.has(p); p = parent.get(p)) up.add(p) }
+  const todo = [...pids]; while (todo.length) { const p = todo.pop()!; for (const k of kids.get(p) ?? []) if (!down.has(k)) { down.add(k); todo.push(k) } }
+  return new Set([...up, ...down])
+}
+/** Bug 537: the process groups that are wholly a folder's: every live process in the group is this user's, has no terminal, and works in `dir` (by
+ *  `cwds`) or was started, at any depth, by one that does. A group with anything else in it is left whole: the user's editor, whose language server works
+ *  there; a shell the user `cd`'d in (it has a terminal); a program of theirs that started a server there in its own group. Never a `keep` group, or 1. */
+export function groupsUnder(procs: Proc[], cwds: Map<number, string>, dir: string, keep: Set<number>, uid: number): number[] {
+  const live = procs.filter((p) => !zombie(p)), kids = new Map<number, Proc[]>(), inside = (pid: number) => { const c = cwds.get(pid); return !!c && (c === dir || c.startsWith(dir + path.sep)) }
+  for (const p of live) kids.set(p.ppid, [...(kids.get(p.ppid) ?? []), p])
+  const ok = (p: Proc) => p.uid === uid && noTty(p), under = new Set<number>(), todo = live.filter((p) => ok(p) && inside(p.pid))
+  while (todo.length) { const p = todo.pop()!; if (under.has(p.pid)) continue; under.add(p.pid); todo.push(...(kids.get(p.pid) ?? []).filter(ok)) }
+  return [...new Set(live.filter((p) => under.has(p.pid)).map((p) => p.pgid))].filter((g) => g > 1 && !keep.has(g) && live.every((p) => p.pgid !== g || under.has(p.pid)))
+}
+/** Stops every process group that is wholly `dir`'s (groupsUnder), except `spare` groups (and HQ's own): SIGTERM, then SIGKILL after 2 s to those groups
+ *  still the ones it looked at (Bug 537). The Launch helper's test servers outlive it this way: its sandbox won't let it kill them, and they're orphaned
+ *  when its shell ends (spike 2026-10-30), so they'd hold the ports HQ's real run needs. Returns the groups signalled. One ps of everything and one lsof
+ *  of this user's processes with no terminal (not of every process, as before); a second ps only when something was signalled. */
 export async function killUnder(dir: string, spare: number[] = []): Promise<number[]> {
-  const keep = new Set([...spare, (await pgidOf(process.pid)) ?? -1])
-  const groups = new Set<number>()
-  for (const p of pidsUnder(await out('lsof', ['-d', 'cwd', '-Fpn']), dir)) { const g = await pgidOf(p); if (g && g > 1 && !keep.has(g)) groups.add(g) }
+  const procs = await allProcs(), uid = process.getuid?.() ?? -1
+  const keep = new Set([...spare, procs.find((p) => p.pid === process.pid)?.pgid ?? -1])
+  const ask = procs.filter((p) => p.uid === uid && noTty(p) && !zombie(p) && p.pid !== process.pid).map((p) => p.pid); if (!ask.length) return []
+  const groups = groupsUnder(procs, cwdsOf(await out('lsof', ['-a', '-d', 'cwd', '-p', ask.join(','), '-Fpn'])), dir, keep, uid)
   for (const g of groups) { try { process.kill(-g, 'SIGTERM') } catch { /* gone */ } }
-  if (groups.size) {
+  if (groups.length) {
     await sleep(2000)
-    for (const g of groups) { try { process.kill(-g, 'SIGKILL') } catch { /* stopped */ } }
+    const now = await allProcs()
+    for (const g of groups) if (sameGroup(g, procs, now)) { try { process.kill(-g, 'SIGKILL') } catch { /* stopped */ } }
   }
-  return [...groups]
+  return groups
 }

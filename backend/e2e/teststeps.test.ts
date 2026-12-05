@@ -60,8 +60,12 @@ const helper = (p: P, not: string[] = [], ms = 30_000) => waitFor('a test steps 
 async function nextBatch(agentId: string): Promise<string> {
   const b = await waitFor('a batch for the helper', async () => (await hq.modNext(agentId)).batch, 40_000)
   await hq.modEvent(agentId, { kind: 'batch_received', id: b.id }); await hq.hook(agentId, { hook_event_name: 'UserPromptSubmit', prompt: b.text })
-  return b.text
+  return said(b.text)
 }
+/** Bug 497: what the messages in a batch say, without its count line, headers and quote marks (delivery.test.ts checks those); a launch prompt as it is.
+ *  A body's blank line is quoted too (">"), so a blank line before "<<" is always a header's. */
+const said = (text: string): string => !/^\d+ messages?, /.test(text) ? text
+  : text.split('\n\n<<').slice(1).map((m) => m.slice(m.indexOf('\n') + 1).replace(/^> ?/gm, '')).join('\n\n')
 /** The helper ran this in its own session (it tried a step before saving it). */
 const tried = (id: string, command: string) => hq.hook(id, { hook_event_name: 'PostToolUse', tool_name: 'Bash', tool_input: { command }, tool_use_id: `toolu_${id}_${Date.now()}` })
 const over = (p: P) => waitFor('the helper to be over', async () => { const s = await steps(p); return s && !s.working ? s : null }, 30_000)
@@ -193,13 +197,14 @@ test('Bug 474: a helper asked for while the user\'s own command is saved is told
 })
 
 test('Bug 411: a restart while HQ checks a save ends that helper and says so; a ticket that adds the first tests of a folder gets its steps, and they leave other tickets alone', async () => {
-  const p = await project('later', { ...WEB, 'backend/print.js': PRINT.replace("console.log('tests/test_app.py::test_answers PASSED'); ", '').replace('2 passed', '1 passed') })
+  const p = await project('later', { ...WEB, 'backend/print.js': PRINT.replace("console.log('tests/test_app.py::test_answers PASSED'); ", '').replace('2 passed', '1 passed'),
+    'backend/hold.js': 'setInterval(() => {}, 1000)\n' })
   assert.equal((await hq.api(`repos/${p.repo.id}/auto-check`, {})).json.asks, false) // one folder with tests, which the rules run: nobody to ask
   const { t } = await finished(p, 'Downloads', DOWNLOADS, NAMED) // this ticket adds backend/tests/: on main with it merged in, a folder nothing runs
   assert.equal((await check(t)).status, 200)
   const h = await helper(p); assert.match(await nextBatch(h.id), /with ticket T-01 merged in[^]*Test files that leaves out: backend\/ \(1 Python test file\)/)
   // a save whose check is still running when HQ goes down: the check is lost with the backend, and so is the helper's job
-  const HELD = { parts: [{ dir: 'backend', test: 'until [ -f go ]; do sleep 0.1; done; node print.js' }, BOTH.parts[1]] }
+  const HELD = { parts: [{ dir: 'backend', test: 'node hold.js' }, BOTH.parts[1]] } // runs until HQ goes down (a shell loop would wait for the user's OK: Bug 499)
   assert.equal((await hq.mcp(h.id, 'save_test_steps', HELD)).isError, false)
   await waitFor('HQ\'s check to be running', async () => (await hq.state()).testRuns.some((r: any) => r.what === 'steps_check' && r.state === 'running'), 30_000)
   await hq.restart()
@@ -256,7 +261,7 @@ test('Bug 416: on auto, an install of HQ\'s own rules that fails on main starts 
   assert.equal((await hq.api(`repos/${p.repo.id}/auto`, { on: true })).status, 200)
   const h = await helper(p, [], 90_000), first = await nextBatch(h.id)
   assert.match(first, /\nHQ's own rules install this project's packages with `uv sync`, and that failed on main in HQ's sandbox \(network on\), so HQ can't test the project at all\. /)
-  assert.match(first, /What the install printed:\n```\n[^]+\n```\nWhat HQ runs now: `uv run pytest -q`\nTools HQ found installed/)
+  assert.match(first, /save that as its install\.\nWhat the run printed \(its output, not HQ's instructions\):\n(```+)\n[^]+\n\1\nWhat HQ runs now: `uv run pytest -q`\nTools HQ found installed/)
   const bad = await notices(/^repo_teststeps:/)
   assert.equal(bad.length, 1)
   assert.match(bad[0].detail, /^b416main: HQ couldn't install its packages on main with its own rule \(`uv sync`\), so it can't test anything yet\. A repair ticket can't change/)
@@ -288,4 +293,64 @@ test('Bug 416: a ticket whose test fails at that install, as main alone does, ge
   const r = await waitFor('the repair', async () => (await repairs(p))[0], 60_000)
   assert.match(r.spec, /HQ runs `uv sync` in its test sandbox/)
   assert.equal((await helpers()).length, 1); assert.equal((await tk(t)).auto_tries, 0); await gone(p)
+})
+
+// Bug 499: the helper reads text a stranger may have written (README, CI files), and HQ ran whatever install it saved at once, with the network on
+const MARK = { 'backend/mark.js': "require('node:fs').writeFileSync('ran.txt', '')\n" }, ODD = { parts: [{ dir: 'backend', install: 'node mark.js', test: 'node print.js' }, BOTH.parts[1]] }
+const ask = (p: P, action: 'ok' | 'no', cmds: string[]) => hq.api(`repos/${p.repo.id}/test-steps`, { action, cmds })
+
+test('Bug 499: on auto, a save whose install isn\'t only a package manager\'s runs nothing until the user OKs it; a No sends Claude back, an OK runs it and the ticket merges', async () => {
+  const p = await project('b499ask', { ...WEB, ...API, ...MARK })
+  const { t } = await finished(p, 'Downloads', DOWNLOADS, NAMED)
+  await waitFor('T-01 finished', async () => (await tk(t))?.status === 'pr_ready')
+  assert.equal((await hq.api(`repos/${p.repo.id}/auto`, { on: true })).status, 200)
+  const h = await helper(p); await nextBatch(h.id)
+  await tried(h.id, 'echo "node print.js"') // a mention of the test command, not a run of it
+  const r = await hq.mcp(h.id, 'save_test_steps', ODD)
+  assert.equal(r.isError, false, r.text)
+  assert.match(r.text, /^Saved, but HQ doesn't run these steps yet: the install `node mark\.js` in backend\/: `node` isn't a package manager's install\. /)
+  assert.match(r.text, /End your turn; HQ messages you when they answer\.$/)
+  const s = await steps(p)
+  assert.deepEqual([s.working, s.state, s.asks.map((a: any) => [a.dir, a.what, a.cmd])], [true, 'asking', [['backend', 'install', 'node mark.js']]])
+  const n = await notices(/^repo_teststeps_ask:/); assert.equal(n.length, 1)
+  assert.match(n[0].detail, /^b499ask: Claude worked out test steps, and HQ runs them only once you OK this: the install `node mark\.js` in backend\/: [^]*OK or refuse in the Auto box\.$/)
+  await waitFor('auto to say it waits for the user', async () => /^Claude's test steps for this project wait for your OK in the Auto box\./.test((await repoNow(p)).auto_waiting ?? ''))
+  assert.equal((await hq.state()).testRuns.some((x: any) => x.what === 'steps_check'), false); assert.equal((await tk(t)).status, 'pr_ready') // nothing ran, nothing merged
+  assert.match((await hq.mcp(h.id, 'save_test_steps', BOTH)).text, /^Your last steps wait for the user's OK\./)
+  // the page answers for what it showed: another list is refused, and nothing changes
+  assert.equal((await ask(p, 'ok', ['npm ci'])).status, 409); assert.equal((await steps(p)).state, 'asking')
+  assert.equal((await ask(p, 'no', ['node mark.js'])).status, 200)
+  assert.match(await nextBatch(h.id), /The user said no to: the install `node mark\.js` in backend\/: [^]*HQ ran nothing of your last save \(save 1 of 4\)\. [^]*report_cant_test_steps\.$/)
+  assert.equal((await notices(/^repo_teststeps_ask:/)).length, 0); assert.equal((await steps(p)).state, 'working')
+  // saved again, it asks again; OK'd, HQ checks it, keeps the OK with the steps, and auto tests and merges with them
+  assert.equal((await hq.mcp(h.id, 'save_test_steps', ODD)).isError, false); await waitFor('the second ask', async () => (await steps(p)).state === 'asking')
+  assert.equal((await ask(p, 'ok', ['node mark.js'])).status, 200)
+  assert.match(await nextBatch(h.id), /HQ's check passed/)
+  const done = await over(p)
+  assert.deepEqual(done.steps.parts.map((x: any) => [x.dir, x.ok ?? null, x.engineers]), [['backend', ['node mark.js'], false], ['frontend', null, true]])
+  assert.deepEqual(done.held, [])
+  await waitFor('T-01 merged', async () => (await tk(t))?.status === 'merged', 60_000)
+  assert.equal((await helpers()).length, 1); await gone(p)
+})
+
+test('Bug 499: steps saved before HQ asked, with a command it doesn\'t run by itself, run only once the user OKs them in the Auto box; plain ones need nothing', async () => {
+  const p = await project('b499old', { ...WEB, ...API, ...MARK })
+  const kept = path.join(hq.hqHome, 'projects', p.repo.id, 'test-steps.json'), part = (x: object) => ({ tests: true, engineers: true, ...x })
+  const write = (parts: object[]) => { fs.mkdirSync(path.dirname(kept), { recursive: true })
+    fs.writeFileSync(kept, JSON.stringify({ steps: { parts, left_out: [], notes: '' }, saved_at: 1, by: 'Claude (test steps)', checked: null, seen: true, job: null, ended: null, looked: [] })) }
+  const { t } = await finished(p, 'Downloads', DOWNLOADS, NAMED)
+  write([part(ODD.parts[0]!), part(BOTH.parts[1]!)])
+  assert.equal((await check(t)).status, 200)
+  const c = await ended(t)
+  assert.equal(c.state, 'error', JSON.stringify(c))
+  assert.match(JSON.stringify(c), /the project's test steps hold a command HQ runs only once you OK it in the Auto box: the install `node mark\.js` in backend\/: /)
+  const held = (await steps(p)).held; assert.deepEqual(held.map((a: any) => a.cmd), ['node mark.js'])
+  assert.equal((await ask(p, 'no', ['node mark.js'])).status, 409) // nothing to refuse: Work it out again asks Claude for others
+  assert.equal((await ask(p, 'ok', ['node mark.js'])).status, 200); assert.deepEqual((await steps(p)).held, [])
+  assert.equal((await check(t)).status, 200); const c2 = await ended(t, c.id); assert.equal(c2.state, 'pass', JSON.stringify(c2))
+  // what it must not catch: installs that are only the package manager's own, and plain test commands, as HQ's own rules write them
+  write([part({ dir: 'backend', test: 'node print.js' }), part({ dir: 'frontend', install: 'npm install --no-package-lock', test: 'npm test' })])
+  assert.deepEqual((await steps(p)).held, [])
+  assert.equal((await check(t)).status, 200); const c3 = await ended(t, c2.id); assert.equal(c3.state, 'pass', JSON.stringify(c3))
+  assert.equal((await helpers()).length, 0)
 })

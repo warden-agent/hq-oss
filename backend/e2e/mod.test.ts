@@ -52,12 +52,15 @@ test('a message sent after the last one went in arrives with no tick', async () 
   assert.deepEqual(box.prompts.slice(1), ['One.', 'Two.', 'Three.'])
 })
 
-test('HQ restarts under a waiting mod: one ask per tick while it is away, and the next message arrives once it is back', async () => {
+test('HQ restarts under a waiting mod: one try per tick while it is away, and the next message arrives once it is back', async () => {
   const { tpm, mod, box } = await tpmWithMod('mod-restart')
   await waitFor('the mod waiting again', () => mod.asks() === 2) // asked by itself once the launch prompt was in
   await hq.down()
-  await waitFor('its request to fail', () => mod.ended() === 2); await turn(); assert.equal(mod.asks(), 2)
-  mod.tick(); await waitFor('the next to fail', () => mod.ended() === 3); await turn(); assert.equal(mod.asks(), 3)
+  // its open request fails, and so does the hello before its report of that (poll_error): with HQ away no request carries the token (Bug 510)
+  await waitFor('its request to fail', () => mod.ended() === 2 && mod.unanswered() === 2)
+  const hellos = mod.hellos()
+  mod.tick(); await waitFor('the next try to find no one', () => mod.unanswered() === 3); await turn()
+  assert.equal(mod.hellos(), hellos + 1); assert.equal(mod.asks(), 2) // one try, a hello: no ask went out
   await hq.up()
   await say(tpm.id, 'After the restart.')
   mod.tick()
@@ -78,8 +81,8 @@ async function inWhileAway(name: string) {
   const failed = mod.unanswered()
   idle() // the turn ends: the prompt goes in
   await waitFor('the prompt', () => box.prompts.includes('Sent before the restart.'))
-  // the mod's "it's in", its next ask and its report that the ask failed
-  await waitFor('the report and the ask after it to fail', () => mod.unanswered() === failed + 3); await turn()
+  // the hellos before the mod's "it's in" and before its next ask (Bug 510: with HQ away neither goes out)
+  await waitFor('the report and the ask after it to find no one', () => mod.unanswered() === failed + 2); await turn()
   return { tpm, mod, box, id }
 }
 

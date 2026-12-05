@@ -1,8 +1,10 @@
 // SQLite (node:sqlite) wrapper with migrations. SQLite is authoritative for live state.
 import { DatabaseSync, type SQLInputValue } from 'node:sqlite'
 import { PATHS } from './config.ts'
+import { privateDb } from './privatehome.ts'
 
 export type Row = Record<string, SQLInputValue | null>
+privateDb(PATHS.db) // Bug 512: everything HQ stores, the owner's only
 export const db = new DatabaseSync(PATHS.db)
 db.exec('PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;')
 
@@ -241,6 +243,13 @@ UPDATE repos SET clear_tpm_was_on = 1 WHERE clearing_at IS NOT NULL AND EXISTS (
 // Every project from before is on Default, which is what HQ ran until now. An agent keeps the mode its session started under, so the page can tell which
 // running agents a later change of mode hasn't reached (NULL: started before modes, so on Default's models).
 `ALTER TABLE repos ADD COLUMN model_mode TEXT NOT NULL DEFAULT 'default'; ALTER TABLE agents ADD COLUMN model_mode TEXT;`,
+// Migration 50 (Bug 481): a fresh start that continues is starting the new session that takes over from this agent's note (freshstart.ts completeFreshStart),
+// from just before this session ends until the new one is recorded or didn't start. It was in memory only (Bug 476), so a restart in between lost the new
+// session: start-up starts it now (finishFreshNexts). The page shows "fresh start · new session starting" while it is set. NULL: none starting.
+`ALTER TABLE agents ADD COLUMN fresh_next_at INTEGER;`,
+// Migration 51 (Bug 495): what auto mode merged into main that the preview hasn't run (JSON { keys, at }, preview.ts holdMerge): code nobody has read
+// doesn't start on the user's machine by itself; the preview shows "Restart on main" instead. NULL: nothing held (a start on main clears it).
+`ALTER TABLE previews ADD COLUMN held TEXT;`,
 ]
 
 /** Applies the migrations not applied yet, up to `until` (all of them by default; tests replay one on its own). */

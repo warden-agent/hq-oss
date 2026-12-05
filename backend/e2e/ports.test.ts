@@ -62,3 +62,36 @@ test('Bug 44: a port something holds on IPv6 alone is skipped when HQ picks one'
   const up = await waitFor('the app', async () => { const x = await preview(repo.id); return x.status === 'running' ? x : null }, 20_000)
   assert.equal(await page(up.url), 'v6 app')
 })
+
+// Bug 537: Stop it… stops the program the user was shown, and its own group only when that group is all its own line: never an app whose helper held the port
+// (a browser's or an editor's helpers share their app's group), and never a program the user wasn't shown
+test('Bug 537: Stop it… leaves the rest of a group that isn\'t the program\'s own, and a holder the user wasn\'t shown', async () => {
+  const repo = (await hq.api('repos', { path: app('b537x', 'b537 app', 2500) })).json, alive = (pid: number) => { try { process.kill(pid, 0); return true } catch { return false } }
+  await hq.api(`previews/${repo.id}/command`, { command: 'npm start' })
+  const clash = () => waitFor('the clash', async () => { const x = await preview(repo.id); return x.port_holders?.length ? x : null }, 20_000)
+  let r = await hq.api(`previews/${repo.id}/start`, {}); assert.equal(r.status, 200, JSON.stringify(r.json)); const port: number = r.json.port
+  // an "editor": its own group, a helper of it holding the port, another helper beside it
+  const editor = spawn(process.execPath, ['-e', `const { spawn } = require('child_process')
+    const a = spawn(process.execPath, ['-e', "require('http').createServer((q, s) => s.end('helper')).listen(${port}, '::1')"], { stdio: 'ignore' })
+    const b = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1e6)', 'b537-beside'], { stdio: 'ignore' })
+    console.log(a.pid, b.pid); setInterval(() => {}, 1e6)`], { detached: true, stdio: ['ignore', 'pipe', 'ignore'] }); kids.push(editor)
+  const [helper, beside] = (await new Promise<string>((resolve) => editor.stdout!.once('data', (d) => resolve(String(d))))).trim().split(' ').map(Number) as [number, number]
+  await answers(port)
+  let p = await clash()
+  assert.deepEqual(p.port_holders.map((x: any) => [x.pid, x.pgid]), [[helper, editor.pid]])
+  r = await hq.api(`previews/${repo.id}/free-port`, { pids: [helper] }); assert.equal(r.status, 200, JSON.stringify(r.json))
+  assert.ok(!alive(helper), 'the program the user was shown stopped')
+  assert.ok(alive(editor.pid!) && alive(beside), 'the rest of its group is left: it is not that program\'s own')
+  const up = await waitFor('the app', async () => { const x = await preview(repo.id); return x.status === 'running' ? x : null }, 20_000)
+  assert.equal(await page(up.url), 'b537 app')
+  await hq.api(`previews/${repo.id}/stop`, {})
+
+  // another program takes the port after the user was shown the first: a request naming it is refused, whatever pid it names
+  r = await hq.api(`previews/${repo.id}/start`, {}); assert.equal(r.status, 200, JSON.stringify(r.json))
+  const shown = squatter(r.json.port); await answers(r.json.port); p = await clash()
+  assert.deepEqual(p.port_holders.map((x: any) => x.pid), [shown.pid])
+  process.kill(-shown.pid!, 'SIGKILL'); await waitFor('the shown one to go', () => !alive(shown.pid!))
+  const other = squatter(r.json.port); await answers(r.json.port)
+  r = await hq.api(`previews/${repo.id}/free-port`, { pids: [other.pid] }); assert.equal(r.status, 409, JSON.stringify(r.json))
+  assert.match(r.json.error, /Something else holds the port now/); assert.ok(alive(other.pid!), 'what the user wasn\'t shown is left')
+})

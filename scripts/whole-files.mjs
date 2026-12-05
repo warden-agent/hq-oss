@@ -4,7 +4,8 @@
 // `await` are dropped when the earlier ones finish first), left its missing tests out of the count and the run said OK.
 // own-tmp.mjs adds it next to the usual reporter for `npm test` and `npm run e2e`. It says nothing when every file is whole.
 // A file is whole when: it sent its own end-of-file summary; every test it started finished; and it ran at least as many top-level
-// tests as its text declares. The last check is skipped when the run was asked for part of the tests (a name pattern, a shard, only).
+// tests as its text declares. The last check is skipped when the run was asked for part of a file's tests (a name pattern, only);
+// a shard (CI's e2e job, Bug 483) is part of the files, each still run whole, so it keeps the check.
 import fs from 'node:fs'
 import path from 'node:path'
 
@@ -20,7 +21,7 @@ export function declared(text) {
   return n
 }
 
-const PART = /^--test-(name-pattern|skip-pattern|shard|only)\b/ // the run was asked for some of the tests: fewer than declared is right
+const PART = /^--test-(name-pattern|skip-pattern|only)\b/ // the run was asked for some of a file's tests: fewer than declared is right
 /** What is wrong with each file, from what the runner was told about it. `files`: file → { started, finished, top (null: no summary), last (test started) }. */
 export function problems(files, { part = false, read = (f) => fs.readFileSync(f, 'utf8') } = {}) {
   const out = []

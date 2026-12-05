@@ -4,6 +4,7 @@ import { planCheckOf } from '../../backend/src/checks.ts'
 import { LIMIT_REACHED } from '../../backend/src/readiness.ts'
 import { interrupted, pauseStopped, stopWord } from '../../backend/src/stopword.ts'
 import { sendHere } from './atend.ts'
+import { whoIsThere } from './hello.ts'
 export type Agent = Record<string, any> & { id: string; role: string; status: string }
 /** A project's feature map as the page gets it (backend mapstore.ts MapView). */
 export type MapView = { id: string; text: string; by: { at: number; by: string } | null; pending: { ticket: string; key: string; screens: string; unchanged: boolean }[]
@@ -22,10 +23,20 @@ export type State = { autoRuns?: any[]; findings?: any[];
   /** Bug 224: HQ's archive folder, home shown as ~ (Clear and Remove name it). */
   archive?: string
   /** Engineers working in every repo (forRepo sets it: the parallel limit counts them all). */
-  working?: number }
+  working?: number
+  /** Bug 491: the key HQ's proof is checked with before the page's cookie goes out again (hello.ts). */
+  hello?: string }
+let helloKey: string | null = null, linkUp = false
+/** Bug 491: App says whether its socket to HQ is open, and passes on the key from each snapshot. */
+export function setLink(up: boolean, key?: string | null): void { linkUp = up; if (key) helloKey = key }
+/** The key HQ's proof is checked with; null until the first snapshot (the page was just served by HQ itself then). */
+export const helloKeyNow = (): string | null => helloKey
 /** A failed api() call names the request (`path`), so its red bar can go once the same request works (Bug 278). */
 export async function api<T = any>(path: string, body?: unknown): Promise<T> {
-  const r = await fetch(`/api/${path}`, { method: body ? 'POST' : 'GET', headers: { 'content-type': 'application/json' }, body: body ? JSON.stringify(body) : undefined })
+  // Bug 491: with the socket down HQ may be away, and another program on its port would get the cookie: HQ proves itself first. Not HQ: as if nothing answered
+  if (helloKey && !linkUp && await whoIsThere(helloKey) !== 'hq') throw Object.assign(new TypeError("HQ isn't answering"), { path })
+  // x-hq-page: HQ takes a change on the cookie only with this header (Bug 490: a page on another port can't send it)
+  const r = await fetch(`/api/${path}`, { method: body ? 'POST' : 'GET', headers: { 'content-type': 'application/json', 'x-hq-page': '1' }, body: body ? JSON.stringify(body) : undefined })
     .catch((e: Error) => { throw Object.assign(e, { path }) }) // a TypeError still: nothing answered
   clearErrors((m) => !!m.away || (r.ok && m.from === path)) // HQ answered, so "Can't reach HQ" is out of date; and this request worked this time
   if (!r.ok) throw Object.assign(new Error(await r.text()), { path })

@@ -1,21 +1,22 @@
 // HQ's look at a built app (smoke.ts): starts the app's parts as its launch recipe says, opens its pages in a headless browser, and writes down what it saw.
 // HQ runs `node smokerun.mjs <spec json>` inside its test sandbox (testrun.ts), in the run's own throwaway checkout: localhost only, no credentials, nothing
 // writable outside that checkout and the run's temp folder. What's wrong with what it saw is decided by HQ (smokerules.ts), not here.
+// What it saw goes to HQ as one signed line on its own stdout (resultline.mjs, Bug 501), never a file in the checkout, which the app can write too.
 // Plain Node with no imports from HQ; the browser is HQ's own playwright-core, whose folder is in the spec.
-// spec: { parts: [{ name, cwd, run, port: number | 'auto' }], show, out, pwCore, startMs, pageMs, maxPages, depth }
-import fs from 'node:fs'
+// spec: { parts: [{ name, cwd, run, port: number | 'auto' }], show, pwCore, startMs, pageMs, maxPages, depth }   stdin: the run's key
 import path from 'node:path'
 import { allowPorts, startApp } from './appstart.mjs'
+import { readKey, sayer } from './resultline.mjs'
 
-const spec = JSON.parse(process.argv[2])
+const spec = JSON.parse(process.argv[2]), say = sayer(readKey()) // the key first, before anything starts that could read stdin
 const ANSI = /\x1b\[[0-9;?]*[A-Za-z]/g
 const cut = (s, n = 300) => String(s).replace(ANSI, '').slice(0, n)
 let ended = false, browser = null, kids = []
-/** Writes the result where HQ reads it and ends. Always exit 0: a result was written, whatever it says. The app's parts are in this process's group, and
- *  whoever ran this ends the whole group once it has gone (testrun.ts runSandboxed), so what a part started goes too. */
+/** Tells HQ the result and ends. Always exit 0: a result was given, whatever it says. The app's parts are in this process's group, and whoever ran this
+ *  ends the whole group once it has gone (testrun.ts runSandboxed), so what a part started goes too. */
 async function finish(result) {
   if (ended) return; ended = true
-  fs.writeFileSync(spec.out, JSON.stringify(result))
+  await say('look', result)
   await browser?.close().catch(() => {})
   for (const k of kids) { try { k.kill('SIGKILL') } catch { /* gone */ } }
   process.exit(0)

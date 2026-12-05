@@ -2,7 +2,7 @@
 // file, the branch adds or changes at least one of them, and what its diff does to existing tests and to files outside the plan. Git only: no test runs here
 // (auto mode's own run checks the names again as it tests the ticket), no model, no tokens.
 import { git } from './reposync.ts'
-import { flagsFor, proofProblem, tidyProof, type Changed, type Criterion, type Proof, type ProofEntry } from './criteria.ts'
+import { changedLines, flagsFor, proofProblem, tidyProof, type Changed, type Criterion, type Proof, type ProofEntry } from './criteria.ts'
 
 const ok = (p: Promise<unknown>): Promise<boolean> => p.then(() => true, () => false)
 const fields = (s: string): string[] => { const a = s.split('\0'); if (a.at(-1) === '') a.pop(); return a }
@@ -31,7 +31,7 @@ export async function changedSince(repoPath: string, base: string, branch: strin
 export async function checkProof(o: { repoPath: string; base: string; branch: string; criteria: Criterion[]; tests: ProofEntry[] | null; expected: string[]; at: number }):
   Promise<{ problem: string } | { proof: Proof }> {
   const rev = `refs/heads/${o.branch}`, changed = await changedSince(o.repoPath, o.base, rev)
-  if (!o.criteria.length) return { proof: { at: o.at, tests: [], flags: flagsFor(changed, o.expected, []) } }
+  if (!o.criteria.length) return { proof: { at: o.at, tests: [], flags: flagsFor(changed, o.expected, []), lines: changedLines(changed) } }
   if (!o.tests?.length) {
     return { problem: `This ticket has acceptance criteria (${o.criteria.map((c) => c.id).join(', ')}; get_ticket lists them), so open_pr needs \`tests\`: for each one, `
       + 'the test that proves it ({ criterion, file, name }), or { criterion, cant_test: "why nothing can test it" }.' }
@@ -52,5 +52,5 @@ export async function checkProof(o: { repoPath: string; base: string; branch: st
     return { problem: `Your branch adds or changes none of the test files you named (${files.join(', ')}): they are as they were before this ticket, so nothing new is `
       + 'tested. Write a test for what you built and name it; for a criterion that truly can\'t be tested, give cant_test and the reason.' }
   }
-  return { proof: { at: o.at, tests, flags: flagsFor(changed, o.expected, files) } }
+  return { proof: { at: o.at, tests, flags: flagsFor(changed, o.expected, files), lines: changedLines(changed) } }
 }

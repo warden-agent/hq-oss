@@ -10,11 +10,12 @@ import path from 'node:path'
 import { createRequire } from 'node:module'
 import { DEFAULTS, PATHS } from './config.ts'
 import { modelsOf } from './roles.ts'
-import { call, PLAIN } from './checker.ts'
+import { call, STREAMED, toolCalls, type ToolCall } from './checker.ts'
 import { appSpec, blocked, browsersPrefix, prepareApp, startWhy, type LookPlan } from './smoke.ts'
-import { cleanEnv, inCheckout, ownTmp, runSandboxed, sandboxCommand } from './testrun.ts'
+import { cleanEnv, inCheckout, ownTmp, runCache, runSandboxed, sandboxCommand } from './testrun.ts'
 import { keepReport, testerPrompt, TESTER_SYSTEM, type ToTry, type Tried } from './testerrules.ts'
 import { shq } from './util.ts'
+import { readPlain } from './safefs.mjs'
 
 const MCP = path.join(import.meta.dirname, 'testermcp.mjs')
 /** Actions a feature gets (each open, click or type), and how long the whole try may take. */
@@ -29,13 +30,26 @@ const zod = (): string => path.dirname(require.resolve('zod'))
 export const testerModel = (repoId: string): string => { const m = modelsOf(repoId); return m.tester ?? m.engineer_s ?? DEFAULTS.models.engineer_s }
 
 type Out = { started: boolean | null; why: string | null; actions: { tool: string; ok: boolean }[]; report: unknown }
+/** What a browse session (this tester's, or the first-map session's: firstmap.ts) ended with, as Claude Code itself told HQ (checker.ts toolCalls), never from
+ *  the file the tools' server keeps in the checkout, which the app under test can write too (Bug 501). `report`: the input of the last `last` call the server
+ *  took (an `ok` answer), null when none was; `actions`: the opens, clicks and typing it asked for. */
+export function browseOutcome(calls: ToolCall[], last: 'done' | 'write_map'): { report: Record<string, unknown> | null; actions: number } {
+  const ours = calls.filter((c) => c.name.startsWith('mcp__browse__')), name = (c: ToolCall) => c.name.slice('mcp__browse__'.length)
+  return { report: ours.filter((c) => name(c) === last && c.ok === true).at(-1)?.input ?? null, actions: ours.filter((c) => ['open', 'click', 'type'].includes(name(c))).length }
+}
+/** What the server's file says about why the app didn't start, as words only (its `started: false`): a file the app can write, so it never outweighs a
+ *  report Claude Code told HQ of; it only explains a session that ended without one. */
+export const notStarted = (seen: { started?: unknown; why?: unknown } | null): string | null =>
+  seen?.started === false ? (typeof seen.why === 'string' && seen.why ? seen.why.slice(0, 300) : 'the app couldn\'t be started') : null
 /** The command Claude Code starts the browser tools with: HQ's test sandbox around the MCP server, in `wt`, with the clean environment a test run gets
  *  (Claude Code starts its MCP servers bare). `out`: where the server writes what the agent did, in the checkout, the one folder HQ and it both reach.
  *  `plan`: as prepareApp left it for this checkout (a port it moved is refused to the sandbox, Bug 374). */
 export function serverCommand(wt: string, plan: LookPlan, out: string, tmp: string | null, more: Record<string, unknown> = {}): { command: string; args: string[] } {
   const spec = { ...appSpec(wt, plan), sdk: sdk(), zod: zod(), cap: TESTER_ACTIONS, out, ...more } // more: the first-map session's mode, cap and rules (firstmap.ts)
-  const inner = `cd ${shq(wt)} && ${browsersPrefix()}exec ${shq(process.execPath)} ${shq(MCP)} ${shq(JSON.stringify(spec))}`, box = sandboxCommand(wt, inner, { network: false, block: blocked(plan) })
-  return { command: '/usr/bin/env', args: ['-i', ...Object.entries(cleanEnv(tmp)).map(([k, v]) => `${k}=${v}`), box.bin, ...box.args] }
+  const inner = `cd ${shq(wt)} && ${browsersPrefix()}exec ${shq(process.execPath)} ${shq(MCP)} ${shq(JSON.stringify(spec))}`
+  const cache = runCache(wt, tmp, false) // Bug 517: its project's package caches, which it may only read
+  const box = sandboxCommand(wt, inner, { network: false, block: blocked(plan), tmp, cache }) // Bug 498: its own temp folder, the one it may write
+  return { command: '/usr/bin/env', args: ['-i', ...Object.entries(cleanEnv(tmp, null, cache)).map(([k, v]) => `${k}=${v}`), box.bin, ...box.args] }
 }
 /** Tries one feature on `sha` (main as the run leaves it). `stopped`: auto mode went off or stopped meanwhile; nothing is kept. Everything it starts (the
  *  checkout, the call, the sandboxed server with the app and the browser under it) ends with it, however it ends. */
@@ -47,19 +61,20 @@ export function tryFeature(o: { repoPath: string; repoId: string; sha: string; p
     if (got.kind === 'stopped') return 'stopped'
     if (got.kind !== 'ready') return skipped(got.kind === 'no_start' ? `the app couldn't be started (${got.why})` : got.why)
     const plan = got.plan
-    const out = path.join(wt, '.hq-tester.json'), own = ownTmp()
+    const out = path.join(wt, '.hq-tester.json'), own = ownTmp(), said = toolCalls()
     try {
       const servers = { mcpServers: { browse: { type: 'stdio', ...serverCommand(wt, plan, out, own.tmp) } } }
       const m = testerModel(o.repoId), today = new Date().toISOString().slice(0, 10)
-      const c = await call({ args: ['--model', m, '--tools', '', '--strict-mcp-config', '--mcp-config', JSON.stringify(servers), '--allowedTools', TOOLS, ...PLAIN, '--system-prompt', TESTER_SYSTEM],
-        prompt: testerPrompt(f, TESTER_ACTIONS, today), signal, timeoutMs: TIMEOUT_MS, env: { HQ_TESTER_OUT: out } }) // HQ_TESTER_OUT: for the e2e's stand-in, which has no MCP
+      const c = await call({ args: ['--model', m, '--tools', '', '--strict-mcp-config', '--mcp-config', JSON.stringify(servers), '--allowedTools', TOOLS, ...STREAMED,
+        '--system-prompt', TESTER_SYSTEM],
+        prompt: testerPrompt(f, TESTER_ACTIONS, today), signal, timeoutMs: TIMEOUT_MS, onEvent: said.onEvent })
       if (c.kind === 'stopped') return 'stopped'
-      let seen: Out | null = null; try { seen = JSON.parse(fs.readFileSync(out, 'utf8')) as Out } catch { /* the server never wrote one */ }
+      let seen: Out | null = null; try { seen = JSON.parse(readPlain(out)) as Out } catch { /* the server never wrote one, or not as a plain file (Bug 484) */ }
       keep(o.repoId, o.runId, f.handle, seen)
       if (c.kind === 'error') return skipped(`the tester couldn't be asked (${c.why})`)
-      if (seen?.started === false) return skipped(startWhy(seen.why ?? 'the app couldn\'t be started', plan))
-      if (!seen?.report) return skipped(seen ? 'the tester ended without saying what it found' : 'the tester\'s browser tools never started')
-      return { ...base, state: 'tried', ...keepReport(seen.report, f.criteria.map((x) => x.id)), actions: seen.actions.length, ms: c.ms, tokens: c.tokens, model: m }
+      const got = browseOutcome(said.calls(), 'done'), down = notStarted(seen)
+      if (!got.report) return skipped(down ? startWhy(down, plan) : 'the tester ended without saying what it found')
+      return { ...base, state: 'tried', ...keepReport(got.report, f.criteria.map((x) => x.id)), actions: got.actions, ms: c.ms, tokens: c.tokens, model: m }
     } finally { await own.done() }
   })
 }

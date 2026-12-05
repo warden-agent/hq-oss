@@ -3,16 +3,17 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { agentTmpDir, PATHS, PORTS, CLAUDE_BIN, newToken } from './config.ts'
-import { db, one, q, run, now } from './db.ts'
+import { db, getSetting, one, q, run, now, setSetting } from './db.ts'
 import { bus, emit, patch, type Patch } from './events.ts'
 import { id, sha, shq } from './util.ts'
 import * as tmux from './tmux.ts'
-import { buildMcp, buildSettings, modeOf, roleFlags, rolePromptPath, HOOK_HEADER_FILE, hookHeaderLine, type Role } from './roles.ts'
-import { ensureTrusted } from './trust.ts'
+import { buildMcp, buildSettings, modeOf, roleFlags, rolePromptPath, HOOK_HEADER_FILE, hookHeaderLine, TOKEN_HEADER, type Role } from './roles.ts'
 import { resolveEndedAgent, resolveKind } from './attention.ts'
 import { settleEnded } from './allowhosts.ts'
 import { checkClaude } from './claudecheck.ts'
+import { cleanStart, heldNames, quietEnv } from './agentenv.ts'
 import { agentChanged } from './wake.ts'
+import { readSecret, TOKEN_SHAPE } from './secretfile.ts'
 
 export type Agent = {
   id: string; role: Role; repo_id: string | null; feature_id: string | null; ticket_id: string | null; review_request_id: string | null; model_alias: string; model_live: string | null
@@ -22,6 +23,8 @@ export type Agent = {
   status: string; in_plan_mode: number; last_event_at: number | null; takeover_locked_until: number | null; mod_seen_at: number | null; last_gate_allow_at: number | null
   paused_reason: string | null; started_at: number; ended_at: number | null; exit_code: number | null; launch_prompt: string | null; display_name: string | null
   fresh_start_at: number | null; fresh_start_then: string | null; fresh_start_msg: string | null; interrupted_at: number | null; ended_why: string | null
+  /** Bugs 476, 481: a fresh start that continues is starting the session that takes over from this one (freshstart.ts completeFreshStart). */
+  fresh_next_at: number | null
   /** Bug 195: when HQ cut a turn of its own short because its role is paused (pause.ts). Cleared when the role is resumed and HQ's "carry on" is on its way. */
   pause_stopped_at: number | null
   /** Why a `blocked` agent is blocked (Bug 72): 'dialog', or 'api_error' (its turn ended with an API error). Read only while the status is `blocked`; any other status clears it (update, Bug 218). */
@@ -36,7 +39,10 @@ export const onDialog = (a: Agent): boolean => a.status === 'paused' || (a.statu
 export const agentDir = (agentId: string): string => path.join(PATHS.agents, agentId)
 export const tmuxName = (agentId: string): string => `hq-${agentId}`
 export function getAgent(agentId: string): Agent | undefined { return one<Agent>('SELECT * FROM agents WHERE id = ?', agentId) }
-export function agentByToken(token: string): Agent | undefined {
+/** The live agent whose token this is. Bug 513: only a token in newToken's shape is looked up, so '' (an empty header or bearer, a scrubbed or empty
+ *  token file an agent's script read) finds no one, whatever rows hold. The lookup is by hash, so its time says nothing about the token. */
+export function agentByToken(token: unknown): Agent | undefined {
+  if (typeof token !== 'string' || !TOKEN_SHAPE.test(token)) return undefined
   const a = one<Agent>('SELECT * FROM agents WHERE token_hash = ?', sha(token)); if (!a || a.token_revoked_at) return undefined; return a
 }
 export function agentBySession(sessionId: string): Agent | undefined { return one<Agent>('SELECT * FROM agents WHERE claude_session_id = ?', sessionId) }
@@ -73,11 +79,23 @@ export type LaunchSpec = {
   role: Exclude<Role, 'tester'>; // the UI tester is no agent on the board: a headless call (uitester.ts)
   repoId?: string; featureId?: string; ticketId?: string; reviewRequestId?: string; model: string; cwd: string; displayName: string
   launchPrompt: string; worktreeName?: string; permissionMode?: 'plan' | 'acceptEdits'
-  extraEnv?: Record<string, string>; extraFlags?: string[]; repoAllowlist?: string[]; editOverrides?: string[]; size?: string
+  extraEnv?: Record<string, string>; repoAllowlist?: string[]; editOverrides?: string[]; size?: string
+  /** Folders the session works in besides `cwd` (--add-dir: the TPM's project). Its settings keep their secret files from it too (Bug 511). */
+  addDirs?: string[]
   /** Network: localhost only, not even the package registries (the test setup helper, testsetup.ts). */
   localOnly?: boolean
+  /** Bug 520: the ports the session's own servers use (an engineer's block, the Launch helper's test ports): its sandbox reaches this machine through
+   *  its proxy only on these (roles.ts ownLoopback). */
+  localPorts?: number[]
 }
 
+/** Bug 519: Claude Code asks whether to trust a folder before a session starts there, and with --worktree it won't start at all in one it doesn't trust.
+ *  HQ used to answer for the user with a trust record for the project in ~/.claude.json, which also let the user's own `claude` there load the project's
+ *  hooks and MCP servers with no question, ever after. Claude Code's own CLAUDE_CODE_SANDBOXED (for hosts that run it in a sandbox of their own) trusts the
+ *  folder for that session only and records nothing (real 2.1.322, 2026-12-03: an engineer with --worktree and a TPM start with no record and no dialog,
+ *  the engineer's Bash sandbox still refuses writes; the same code in 2.1.300 and 2.1.332). What a session loads from the project doesn't change:
+ *  engineers run --restricted and the TPM --setting-sources '', so nothing comes from it either way. HQ never writes ~/.claude.json. */
+export const SESSION_TRUST: Record<string, string> = { CLAUDE_CODE_SANDBOXED: '1' }
 /** The agent's own temp folder (Bug 81), private as Claude Code wants it; null when something not ours is already there (/tmp is
  *  everyone's): then the agent uses Claude Code's shared one, as before. */
 function agentTmp(agentId: string): string | null {
@@ -92,16 +110,18 @@ export async function launchAgent(spec: LaunchSpec): Promise<Agent> {
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 })
   fs.writeFileSync(path.join(dir, 'token'), token, { mode: 0o600 })
   fs.writeFileSync(path.join(dir, HOOK_HEADER_FILE), hookHeaderLine(token), { mode: 0o600 }) // what the SessionStart hook sends (Bug 87)
-  fs.writeFileSync(path.join(dir, 'settings.json'), JSON.stringify(buildSettings(spec.role, token, { agentDir: dir, repoId: spec.repoId, repoPath: spec.cwd, repoAllowlist: spec.repoAllowlist, editOverrides: spec.editOverrides, localOnly: spec.localOnly }), null, 2), { mode: 0o600 })
+  fs.writeFileSync(path.join(dir, 'settings.json'), JSON.stringify(buildSettings(spec.role, token, { agentDir: dir, repoId: spec.repoId, repoPath: spec.cwd, worktreeName: spec.worktreeName, repoAllowlist: spec.repoAllowlist, editOverrides: spec.editOverrides, localOnly: spec.localOnly, addDirs: spec.addDirs, localPorts: spec.localPorts }), null, 2), { mode: 0o600 })
   fs.writeFileSync(path.join(dir, 'mcp.json'), JSON.stringify(buildMcp(path.join(dir, 'token')), null, 2), { mode: 0o600 })
   fs.writeFileSync(path.join(dir, 'prompt.md'), spec.launchPrompt)
   const sessionId = randomUUID(), tmp = agentTmp(agentId) // made in the same tick as the agent's row below: a sweep never sees one without the other
   const env: Record<string, string> = { HQ_AGENT_ID: agentId, HQ_BACKEND: `http://127.0.0.1:${PORTS.hooks}`, HQ_TOKEN_FILE: path.join(dir, 'token'), DISABLE_AUTOUPDATER: '1', CLAUDE_CODE_ENABLE_TODO_TOOLS: '1',
-    ...(tmp ? { CLAUDE_CODE_TMPDIR: tmp } : {}), ...spec.extraEnv }
+    ...quietEnv(), ...SESSION_TRUST, ...(tmp ? { CLAUDE_CODE_TMPDIR: tmp } : {}), ...spec.extraEnv }
   const flags = ['--session-id', sessionId, '--name', spec.displayName, '--settings', path.join(dir, 'settings.json'), '--strict-mcp-config', '--mcp-config', path.join(dir, 'mcp.json'),
     '--plugin-dir', PATHS.plugin, '--append-system-prompt-file', rolePromptPath(spec.role),
-    ...roleFlags(spec.role, { worktreeName: spec.worktreeName, model: spec.model, permissionMode: spec.permissionMode }), ...(spec.extraFlags ?? [])]
-  const script = ['#!/bin/bash', ...Object.entries(env).map(([k, v]) => `export ${k}=${shq(v)}`), `cd ${shq(spec.cwd)}`, `exec ${shq(CLAUDE_BIN)} ${flags.map(shq).join(' ')}`].join('\n') + '\n'
+    ...roleFlags(spec.role, { worktreeName: spec.worktreeName, model: spec.model, permissionMode: spec.permissionMode }), ...(spec.addDirs ?? []).flatMap((d) => ['--add-dir', d])]
+  // Bug 494: only the names agentenv.ts keeps from the terminal's environment (tmux's: the user's whole shell), then HQ's own
+  const script = ['#!/bin/bash', ...Object.entries(env).map(([k, v]) => `export ${k}=${shq(v)}`), `cd ${shq(spec.cwd)}`,
+    ...cleanStart(Object.keys(env), [CLAUDE_BIN, ...flags].map(shq).join(' '))].join('\n') + '\n'
   const scriptPath = path.join(dir, 'launch.sh'); fs.writeFileSync(scriptPath, script, { mode: 0o700 })
   const t = now()
   run(`INSERT INTO agents(id, role, repo_id, feature_id, ticket_id, review_request_id, model_alias, model_mode, claude_session_id, tmux_session, cwd, token_hash, status, in_plan_mode, started_at,
@@ -113,7 +133,6 @@ export async function launchAgent(spec: LaunchSpec): Promise<Agent> {
   // Bug 97: the binary may have changed since the last look (an update, when HQ_CLAUDE_BIN names the user's own). Never what stops a launch
   const claude = (await checkClaude().catch(() => null))?.runs ?? null
   try {
-    await ensureTrusted(spec.cwd)
     await tmux.newSession(tmuxName(agentId), `bash ${shq(scriptPath)}; echo HQ-AGENT-EXITED; sleep 86400`, { cwd: spec.cwd })
   } catch (e) {
     lost(agentId, { launch: String(e) }); throw e // a launch that never started doesn't count against the parallel limit
@@ -121,7 +140,9 @@ export async function launchAgent(spec: LaunchSpec): Promise<Agent> {
   const tk = newToken(); fs.writeFileSync(path.join(dir, 'tmux-token'), tk, { mode: 0o600 })
   await tmux.setHook(tmuxName(agentId), 'client-attached', `curl -s -m 2 -X POST http://127.0.0.1:${PORTS.hooks}/tmux/${agentId}/${tk}/attached`)
   await tmux.setHook(tmuxName(agentId), 'client-detached', `curl -s -m 2 -X POST http://127.0.0.1:${PORTS.hooks}/tmux/${agentId}/${tk}/detached`)
-  emit({ agentId, source: 'system', kind: 'agent.launched', payload: { role: spec.role, model: spec.model, cwd: spec.cwd, sessionId, claude } })
+  // Bug 494: what it started without, by name, so a tool that fails for want of one has its reason on the agent's Events tab
+  const held = await tmux.paneEnvNames(tmuxName(agentId)).then((names) => heldNames(Object.fromEntries(names.map((n) => [n, '1'])), Object.keys(env)), () => [])
+  emit({ agentId, source: 'system', kind: 'agent.launched', payload: { role: spec.role, model: spec.model, cwd: spec.cwd, sessionId, claude, held } })
   const a = getAgent(agentId)!; patch('agent', agentId, pageAgent(a)); return a
 }
 
@@ -149,9 +170,36 @@ export function lost(agentId: string, payload: Record<string, unknown> = {}): vo
 }
 export function revokeToken(agentId: string): void {
   update(agentId, { token_revoked_at: now() })
-  for (const f of ['token', HOOK_HEADER_FILE]) { try { fs.rmSync(path.join(agentDir(agentId), f)) } catch {} }
+  scrubTokens(agentId)
 }
-export function tmuxToken(agentId: string): string | null { try { return fs.readFileSync(path.join(agentDir(agentId), 'tmux-token'), 'utf8').trim() } catch { return null } }
+/** Bug 510: the agent's token leaves its folder once it is no good: its http hooks' copies in `settings.json` (an X-HQ-Token header for each kind
+ *  of hook) are taken out, the rest of the file kept (HQ reads its sandbox lists after the agent has gone), then `token` and `hook-header` go, and
+ *  (Bug 526) `tmux-token`, its terminal's attach hooks' own: an ended agent's attach or detach is no business of HQ's any more.
+ *  In that order, so a folder that still has `token` may still hold a copy, and start-up scrubs it again (scrubEnded). Nothing else there holds
+ *  the token: launch.sh and mcp.json name the token file, not what is in it (agenttoken.test.ts reads every file of a launched agent). */
+export function scrubTokens(agentId: string): void {
+  const dir = agentDir(agentId), file = path.join(dir, 'settings.json')
+  try {
+    const text = fs.readFileSync(file, 'utf8')
+    if (text.includes(TOKEN_HEADER)) fs.writeFileSync(file, JSON.stringify(JSON.parse(text, (k, v) => k === TOKEN_HEADER ? undefined : v), null, 2), { mode: 0o600 })
+  } catch { /* no settings, or not JSON: nothing of ours to take out */ }
+  for (const f of ['tmux-token', 'token', HOOK_HEADER_FILE]) { try { fs.rmSync(path.join(dir, f)) } catch {} } // Bug 526: the attach hooks' token too
+}
+/** Bug 510: at start-up, the folders of agents that ended with their token still on disk: one that ended halfway through its scrub, and once
+ *  (`tokens_scrubbed`) every agent that ended before the scrub existed. The rest are only checked for a `token`, `hook-header` or (Bug 526) `tmux-token`
+ *  file: agents that ended before the tmux one was taken out too. */
+export function scrubEnded(): number {
+  const all = !getSetting('tokens_scrubbed', false); let n = 0
+  for (const { id: agentId } of q<{ id: string }>("SELECT id FROM agents WHERE status = 'exited' OR token_revoked_at IS NOT NULL")) {
+    const dir = agentDir(agentId)
+    if (!all && !['token', HOOK_HEADER_FILE, 'tmux-token'].some((f) => fs.existsSync(path.join(dir, f)))) continue
+    if (fs.existsSync(dir)) { scrubTokens(agentId); n++ }
+  }
+  if (all) setSetting('tokens_scrubbed', true)
+  return n
+}
+/** The agent's tmux token (the attach/detach hooks send it), or null: none in its file, or none of newToken's shape (Bug 513). Check one with sameSecret. */
+export const tmuxToken = (agentId: string): string | null => readSecret(path.join(agentDir(agentId), 'tmux-token'), TOKEN_SHAPE)
 
 /** On startup: reconcile DB agents with live tmux sessions. */
 export async function recoverAgents(): Promise<void> {

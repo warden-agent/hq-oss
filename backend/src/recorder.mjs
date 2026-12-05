@@ -8,6 +8,8 @@
 //   through it is one line in api.jsonl: method, path, status, when, how long, and a hash of the body (never the body). Streams (Server-Sent Events) are
 //   piped as they come and marked.
 // - Every line the app prints goes to server.log, stamped. Console errors and failed requests from the browser page go to browser.jsonl.
+// - Bug 505: no secret is written down (redact.mjs): a URL keeps its path and its parameters' names, a secret's value is [hidden], and so is every secret
+//   value of the app's own .env files (HQ's copy of the user's, in the checkout), word for word, wherever the app prints it.
 // - After each action, once the app has gone quiet, the state paths are copied to snapshots/<n>/ when they changed (snaps.jsonl says which). HQ diffs
 //   them afterwards (timeline.ts).
 // Plain Node, no imports from HQ. Each of the app's parts runs in a process group of its own, so a reset ends all of it with no `ps` (Bug 170: `npm start`
@@ -18,8 +20,10 @@ import http from 'node:http'
 import net from 'node:net'
 import path from 'node:path'
 import { spawn } from 'node:child_process'
-import { createHash } from 'node:crypto'
+import { createHash, createHmac, randomBytes } from 'node:crypto'
 import { startApp, stopApp } from './appstart.mjs'
+import { copyPlain, isPlainFile, readPlain } from './safefs.mjs'
+import { HIDDEN, KEY_LINES, envSecrets, keyLine, redactDeep, redactText, redactUrl } from './redact.mjs'
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
 /** How long the app must have had no request in flight and none new before an action counts as settled, and the most a settle waits. Not a flag: a wait. */
@@ -40,24 +44,53 @@ function sh(command, cwd, timeoutMs) {
 }
 /** A state path's own files, and for a SQLite file its -wal and -shm, which hold what isn't in the main file yet. */
 const withSidecars = (rel) => [rel, `${rel}-wal`, `${rel}-shm`, `${rel}-journal`]
-/** Copies the state paths from `from` to `to` (both roots), only what exists. */
+/** Copies the state paths from `from` to `to` (both roots), only what exists, and of that only plain files and folders: a link is no data of the app's, and
+ *  HQ reads the snapshots outside the sandbox (Bug 484). */
 function copyState(paths, from, to) {
   for (const rel of paths.flatMap(withSidecars)) {
     const src = path.join(from, rel); if (!fs.existsSync(src)) continue
-    const dst = path.join(to, rel); fs.mkdirSync(path.dirname(dst), { recursive: true }); fs.cpSync(src, dst, { recursive: true })
+    const dst = path.join(to, rel); fs.mkdirSync(path.dirname(dst), { recursive: true }); fs.rmSync(dst, { recursive: true, force: true }); copyPlain(src, dst, { under: from })
   }
 }
 const clearState = (paths, root) => { for (const rel of paths.flatMap(withSidecars)) fs.rmSync(path.join(root, rel), { recursive: true, force: true }) }
-/** A fingerprint of the state paths: every file's path and contents. */
+/** A fingerprint of the state paths: every plain file's path and contents (what copyState copies). */
 function stateHash(paths, root) {
   const h = createHash('sha256')
   const walk = (abs, rel) => {
-    let st; try { st = fs.statSync(abs) } catch { return }
+    let st; try { st = fs.lstatSync(abs) } catch { return }
     if (st.isDirectory()) { for (const n of fs.readdirSync(abs).sort()) walk(path.join(abs, n), `${rel}/${n}`); return }
-    h.update(`${rel}\0`); h.update(fs.readFileSync(abs)); h.update('\0')
+    if (!isPlainFile(st)) return
+    let data; try { data = readPlain(abs, { encoding: null }) } catch { return }
+    h.update(`${rel}\0`); h.update(data); h.update('\0')
   }
   for (const rel of paths.flatMap(withSidecars)) walk(path.join(root, rel), rel)
   return h.digest('hex')
+}
+/** The secret values of the app's .env files (`.env`, `.env.local`, …) in its root and in each part's folder: what HQ copied from the user's checkout. */
+function envValues(spec) {
+  const out = []
+  for (const dir of new Set([spec.root, ...spec.parts.map((p) => p.cwd)])) {
+    let names = []; try { names = fs.readdirSync(dir).filter((n) => /^\.env(\..+)?$/.test(n)) } catch { continue }
+    for (const n of names) { try { const f = path.join(dir, n); if (isPlainFile(fs.lstatSync(f))) out.push(...envSecrets(readPlain(f))) } catch { /* unreadable */ } }
+  }
+  return out
+}
+const BEGIN_LINE = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/, END_LINE = /-----END [A-Z0-9 ]*PRIVATE KEY-----/
+/** server.log's line handler (appstart.mjs onLine): each line stamped, with its secrets hidden (Bug 505). A private key printed over several lines comes a line
+ *  at a time, so after a BEGIN line with no END on it the key's body lines are hidden too: per part and per stream (stdout and stderr are two pipes, read in
+ *  any order), until its END line, the first line that isn't key material, or KEY_LINES lines, whichever comes first. The line that ends it is an ordinary
+ *  line, redacted by the usual rules: an unfinished key, or a message that names the marker, never blanks the log after it. `write(text)` writes a line. */
+export function serverLines(write, known) {
+  const inKey = new Map() // `${part}\0${stream}` → body lines hidden so far
+  return (part, line, at, stream = '') => {
+    const key = `${part}\0${stream}`, n = inKey.get(key)
+    let l = line.slice(0, 2600)
+    if (n !== undefined) {
+      if (n < KEY_LINES && !END_LINE.test(l) && keyLine(l)) { inKey.set(key, n + 1); l = HIDDEN } else inKey.delete(key)
+    }
+    if (l !== HIDDEN && BEGIN_LINE.test(l) && !END_LINE.test(l)) inKey.set(key, 0)
+    write(`${at}\t${part}\t${redactText(l, known).slice(0, 2000)}\n`)
+  }
 }
 const freePort = () => new Promise((resolve, reject) => {
   const s = net.createServer(); s.on('error', reject); s.listen(0, '127.0.0.1', () => { const { port } = s.address(); s.close(() => resolve(port)) })
@@ -69,13 +102,22 @@ export async function startRecording(spec) {
   const root = spec.root
   // The logs' folder: spec.out, until `cut` names another (the UI tester's host gives each scenario its own). The seed's copy stays in spec.out.
   let out = spec.out, files = {}, serverLog = -1
+  // Bug 505: what is written down has its secrets hidden. A call whose path changed keeps `pathKey`, a keyed hash of the path as it was (the key is this
+  // recording's, never written), so two calls are still told apart or matched (the timeline's "the same write twice") without the secret
+  const known = { values: envValues(spec) }, salt = randomBytes(16)
+  const clean = (o) => {
+    const c = redactDeep(o, known)
+    if (typeof o.path === 'string') { c.path = redactUrl(o.path, known); if (c.path !== o.path) c.pathKey = createHmac('sha256', salt).update(o.path).digest('hex').slice(0, 16) }
+    return c
+  }
+  const said = (s) => typeof s === 'string' ? redactText(s, known) : s
   const openLogs = (dir) => {
     out = dir; fs.mkdirSync(path.join(out, 'snapshots'), { recursive: true })
     files = Object.fromEntries(['actions', 'api', 'browser', 'snaps'].map((n) => [n, fs.openSync(path.join(out, `${n}.jsonl`), 'a')]))
     serverLog = fs.openSync(path.join(out, 'server.log'), 'a')
   }
-  const log = (n, o) => { try { fs.writeSync(files[n], `${JSON.stringify(o)}\n`) } catch { /* closed: the run is over */ } }
-  const onLine = (part, line, at) => { try { fs.writeSync(serverLog, `${at}\t${part}\t${line.slice(0, 2000)}\n`) } catch { /* closed */ } }
+  const log = (n, o) => { try { fs.writeSync(files[n], `${JSON.stringify(clean(o))}\n`) } catch { /* closed: the run is over */ } }
+  const onLine = serverLines((text) => { try { fs.writeSync(serverLog, text) } catch { /* closed */ } }, known)
   const closeLogs = () => { for (const fd of [...Object.values(files), serverLog]) { try { fs.closeSync(fd) } catch { /* closed */ } } }
   openLogs(spec.out)
 
@@ -83,18 +125,18 @@ export async function startRecording(spec) {
   const seedDir = path.join(spec.out, 'seed')
   clearState(spec.snapshot, root)
   const s = await sh(spec.seed, root, 120_000)
-  if (s.code !== 0) { closeLogs(); return { kind: 'no_seed', why: `the seed command failed (code ${s.code})`, output: s.output } }
+  if (s.code !== 0) { closeLogs(); return { kind: 'no_seed', why: `the seed command failed (code ${s.code})`, output: said(s.output) } }
   if (!spec.snapshot.some((rel) => fs.existsSync(path.join(root, rel)))) {
-    closeLogs(); return { kind: 'no_seed', why: `the seed command wrote none of ${spec.snapshot.join(', ')}`, output: s.output }
+    closeLogs(); return { kind: 'no_seed', why: `the seed command wrote none of ${spec.snapshot.join(', ')}`, output: said(s.output) }
   }
   copyState(spec.snapshot, root, seedDir)
   for (const p of spec.parts.filter((x) => x.build)) {
     const b = await sh(p.build, p.cwd, 10 * 60_000)
-    if (b.code !== 0) { closeLogs(); return { kind: 'no_build', why: `building its ${p.name} part failed (\`${p.build}\`, code ${b.code})`, output: b.output } }
+    if (b.code !== 0) { closeLogs(); return { kind: 'no_build', why: `building its ${p.name} part failed (\`${p.build}\`, code ${b.code})`, output: said(b.output) } }
   }
 
   let app = await startApp(spec, { onLine, group: true })
-  if (!app.port) { await stopApp(app.kids); closeLogs(); return { kind: app.kind, why: app.why, output: app.output } }
+  if (!app.port) { await stopApp(app.kids); closeLogs(); return { kind: app.kind, why: said(app.why), output: said(app.output) } }
   let target = app.port, down = false // `down`: during a reset, when there is no app to send a request to
 
   // The proxy: every request is piped to the app as it comes, and its reply back; a stream's line is written when its reply starts, the rest when it ends.
@@ -197,7 +239,7 @@ export async function startRecording(spec) {
       await stopApp(app.kids, Object.values(app.ports ?? {}))
       clearState(spec.snapshot, root); copyState(spec.snapshot, seedDir, root)
       const again = await startApp(spec, { ports: app.ports, onLine, group: true })
-      if (!again.port) { await stopApp(again.kids); rec.mark('reset', 'end', { ok: false, why: again.why }); throw new Error(`the app didn't start again after the reset: ${again.why}`) }
+      if (!again.port) { await stopApp(again.kids); rec.mark('reset', 'end', { ok: false, why: again.why }); throw new Error(`the app didn't start again after the reset: ${said(again.why)}`) }
       app = again; target = again.port; down = false; lastHash = null
       const n = snapshot('reset'); rec.mark('reset', 'end', { ok: true }); return n
     },

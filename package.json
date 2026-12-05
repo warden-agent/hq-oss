@@ -4,10 +4,36 @@
   "license": "MIT",
   "version": "0.0.1",
   "description": "HQ: local multi-agent Claude Code control room",
-  "workspaces": ["backend", "frontend"],
+  "engines": {
+    "node": ">=25"
+  },
+  "bin": "bin/start.mjs",
+  "files": [
+    "bin/start.mjs",
+    "backend/dist/",
+    "backend/roles/",
+    "plugin/",
+    "frontend/dist/",
+    "scripts/fix-pty-helper.mjs",
+    "npm-shrinkwrap.json"
+  ],
+  "workspaces": [
+    "backend",
+    "frontend"
+  ],
   "scripts": {
     "postinstall": "node scripts/fix-pty-helper.mjs",
     "backend": "npm --workspace backend run dev",
-    "frontend": "npm --workspace frontend run dev"
+    "frontend": "npm --workspace frontend run dev",
+    "prepack": "node scripts/pack-build.mjs",
+    "postpack": "node scripts/pack-build.mjs --clean"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.32.1",
+    "@playwright/mcp": "0.0.86",
+    "node-pty": "^1.1.0",
+    "playwright-core": "1.65.2",
+    "ws": "^8.23.1",
+    "zod": "^4.6.7"
   }
 }

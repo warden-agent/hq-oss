@@ -3,15 +3,18 @@
 import { test, before, after } from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
+import http from 'node:http'
 import os from 'node:os'
 import net from 'node:net'
 import path from 'node:path'
 import { execFileSync, spawn, spawnSync } from 'node:child_process'
+import { createHmac } from 'node:crypto'
 import { pathToFileURL } from 'node:url'
 import { WebSocket } from 'ws'
 import { startHq, waitFor, sh, exitPlanMode, lockOf, leftoverGroups, claimPorts, PORT_BLOCKS, type Hq, pending } from './harness.ts'
 import { pidsUnder } from '../src/procs.ts'
-import { PORT_TAKEN_EXIT } from '../src/ports.ts'
+import { cantListen, PORT_TAKEN_EXIT } from '../src/ports.ts'
+import { proofOf } from '../src/hqhello.mjs'
 import { EPHEMERAL_FROM } from '../src/apprun.ts'
 import { slotWindow } from '../src/slotports.ts'
 
@@ -41,14 +44,15 @@ test('fake agents report in, hooks and MCP work as the agent, the plan gate hold
   const answer = await held
   assert.equal(answer.hookSpecificOutput.decision.behavior, 'allow'); assert.equal(answer.hookSpecificOutput.decision.updatedInput.plan, 'Plan: add b.txt')
 
-  // Isolation: the agents live on the harness's own tmux server, and HQ's trust entries went to the harness's home only. Bug 241: shown on that server
-  // alone (its pane is that server's child); a look at the default server for comparison was a call on the user's live one.
+  // Isolation: the agents live on the harness's own tmux server. Bug 241: shown on that server alone (its pane is that server's child); a look at the
+  // default server for comparison was a call on the user's live one.
   assert.match(hq.tmux('ls'), new RegExp(`hq-${eng.id}`))
   const [server, pane] = hq.tmux('display-message', '-p', '-t', `hq-${eng.id}`, '#{pid} #{pane_pid}').trim().split(' ').map(Number)
   assert.ok(server! > 0 && pane! > 0); assert.equal(Number(execFileSync('ps', ['-o', 'ppid=', '-p', String(pane)], { encoding: 'utf8' }).trim()), server)
-  const trusted = (file: string) => fs.existsSync(file) ? Object.keys(JSON.parse(fs.readFileSync(file, 'utf8')).projects ?? {}) : []
-  assert.ok(trusted(path.join(hq.home, '.claude.json')).some((p) => p.startsWith(path.dirname(hq.home))))
-  assert.ok(!trusted(path.join(os.homedir(), '.claude.json')).some((p) => p.startsWith(path.dirname(hq.home))))
+  // Bug 519: a TPM and an engineer started, and HQ wrote no trust record (the harness's home holds what it was given, untouched): they trust their folder
+  // for their own session only (the fake refuses one that isn't, as Claude Code does), so the user's own `claude` in the project still asks
+  assert.equal(fs.readFileSync(path.join(hq.home, '.claude.json'), 'utf8'), '{ "projects": {} }')
+  assert.match(fs.readFileSync(path.join(hq.hqHome, 'agents', eng.id, 'launch.sh'), 'utf8'), /^export CLAUDE_CODE_SANDBOXED='?1'?$/m)
 })
 
 test('a Stop HQ answers with a message goes on like Claude Code: the turn ends again, and the agent is idle', async () => {
@@ -258,6 +262,10 @@ const squat = (port: number): Promise<net.Server> => new Promise((resolve, rejec
   const s = net.createServer((c) => c.end('HTTP/1.1 404 Not Found\r\ncontent-length: 2\r\n\r\n{}')); s.on('error', reject); s.listen(port, '127.0.0.1', () => resolve(s))
 })
 const closed = (s: net.Server) => new Promise((r) => s.close(r))
+/** The same on another address (Bug 491). */
+const squatOn = (port: number, host: string): Promise<net.Server> => new Promise((resolve, reject) => {
+  const s = net.createServer((c) => c.end('HTTP/1.1 404 Not Found\r\ncontent-length: 2\r\n\r\n{}')); s.on('error', reject); s.listen(port, host, () => resolve(s))
+})
 const freeNow = async (): Promise<number> => { const s = await squat(0), p = (s.address() as net.AddressInfo).port; await closed(s); return p }
 
 test('lockOf asks git again when a lock went while git was reading it, and only then', () => {
@@ -376,6 +384,55 @@ test('Bug 118: a second backend on a running HQ\'s ports stops before it touches
   } finally { await hq.stop() }
 })
 
+test('Bug 491: a running HQ holds ::1 too and proves itself on each server; a restart beside a program on its port on all addresses stops, naming it', async () => {
+  const hq = await startHq(), v6 = await cantListen(0, '::1') === null
+  try {
+    const key = fs.readFileSync(path.join(hq.hqHome, 'agents', 'hello-key'), 'utf8').trim(), n = 'ab'.repeat(16)
+    const pageKey = createHmac('sha256', key).update('hq-hello:page-key').digest('hex') // what the page checks with (hello.ts pageKey)
+    for (const [role, url] of [['hooks', `http://127.0.0.1:${hq.ports.hooks}/hello?n=${n}`], ['mcp', `http://127.0.0.1:${hq.ports.mcp}/hello?n=${n}`],
+      ['ui', `http://127.0.0.1:${hq.ports.ui}/api/hello?n=${n}`]] as const) {
+      const r = await fetch(url); assert.equal(r.status, 200, role)
+      assert.equal((await r.json()).proof, proofOf(role === 'ui' ? pageKey : key, role, n), role)
+    }
+    if (v6) {
+      for (const p of Object.values(hq.ports)) assert.equal(await cantListen(p, '::1'), 'EADDRINUSE', `${p}: no other program can take ::1`)
+      const token = fs.readFileSync(path.join(hq.hqHome, 'ui-token'), 'utf8').trim()
+      const viaV6 = await new Promise<number>((resolve, reject) => { // localhost may mean ::1: the page and its API answer there too
+        const q = http.request({ host: '::1', port: hq.ports.ui, path: '/api/state', headers: { host: `localhost:${hq.ports.ui}`, authorization: `Bearer ${token}` } },
+          (res) => { res.resume(); resolve(res.statusCode ?? 0) }); q.on('error', reject); q.end()
+      })
+      assert.equal(viaV6, 200)
+    }
+    await hq.down()
+    const host = v6 ? '::' : '0.0.0.0', other = await squatOn(hq.ports.hooks, host)
+    const where = v6 ? 'on all addresses \\(::\\)' : 'on all IPv4 addresses \\(0\\.0\\.0\\.0\\)'
+    try {
+      // On Linux a program on all addresses keeps 127.0.0.1 off too, so there it is named the way any taken port is
+      const line = `port ${hq.ports.hooks} \\(agents' hooks, HQ_HOOKS_PORT\\) is in use`, by = `by node \\(pid ${process.pid}\\)`
+      const said = process.platform === 'darwin' ? new RegExp(`${line} ${where} ${by}[^]*HQ itself listens on 127\\.0\\.0\\.1 and ::1`) : new RegExp(`${line} [^\\n]*${by}`)
+      await assert.rejects(hq.up(), said)
+    } finally { await closed(other) }
+    await hq.up(); assert.equal((await hq.api('state')).status, 200, 'and it starts once that program is gone')
+  } finally { await hq.stop() }
+})
+
+// Bug 517: HQ's package caches were in a folder of /tmp anyone could make first (on Linux, another user), or a link a run had left in its place
+test('Bug 517: a package cache folder that isn\'t HQ\'s own (a link, a file) stops HQ at start-up, naming it; a folder of its own starts it', async () => {
+  const hq = await startHq()
+  try {
+    const started = () => { const db = hq.db({ readOnly: true }); try { return db.prepare("SELECT count(*) AS n FROM events WHERE kind = 'backend.started'").get()!.n } finally { db.close() } }
+    await hq.down(); const before = started(), at = path.join(fs.realpathSync(hq.home), 'b517-cache'), decoy = fs.mkdtempSync(path.join(hq.home, 'b517-decoy-'))
+    const start = () => spawnSync(process.execPath, ['--experimental-strip-types', 'src/index.ts'], { cwd: path.resolve(import.meta.dirname, '..'),
+      env: { ...hq.env, HQ_ENGINEER_CACHE: at }, encoding: 'utf8', timeout: 30_000 })
+    for (const [put, why] of [[() => fs.symlinkSync(decoy, at), 'it is a link to another place, not a folder HQ made'], [() => fs.writeFileSync(at, ''), 'it is a file, not a folder']] as const) {
+      put(); const r = start()
+      assert.equal(r.status, 1, r.stderr); assert.ok(r.stderr.includes(`HQ can't start: HQ's package cache folder ${at} isn't one HQ can use: ${why}.`), r.stderr)
+      assert.doesNotMatch(r.stdout, /HQ backend up/); assert.equal(started(), before, 'it stopped before writing anything'); fs.rmSync(at)
+    }
+    assert.deepEqual(fs.readdirSync(decoy), [], 'nothing made where the link pointed')
+    await hq.up(); assert.equal((await hq.api('state')).status, 200, 'its own folder starts it')
+  } finally { await hq.stop() }
+})
 test('Bug 434: a port browsers and fetch refuse stops HQ at start-up, naming the port and its variable; the usual ports start it', async () => {
   const hq = await startHq()
   try {

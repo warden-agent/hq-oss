@@ -5,7 +5,8 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { execFileSync, spawn } from 'node:child_process'
-import { boundTo, inTestCopy, listenersUnder, listenPorts, lstartMs, pgidOf, pidsUnder, portHolder, portHolders, psEnv, whoAnswers, whose } from './procs.ts'
+import { boundTo, groupsUnder, inTestCopy, killUnder, lineOf, listenersUnder, listenPorts, lstartMs, pgidOf, pidsUnder, portHolder, portHolders, psEnv, sameGroup, stillThere, whoAnswers,
+  whose } from './procs.ts'
 
 test('lstartMs (Bug 319): ps\'s date for a process, in UTC; anything else is no date', () => {
   const f = (s: string) => lstartMs(s.trim().split(/\s+/))
@@ -128,4 +129,70 @@ test('portHolders: a listener is named both ways; a client connected to it is no
   assert.deepEqual((await portHolders(port)).map((h) => h.pid), [l.k.pid]) // the listener's end of the connection it took is its own
   assert.deepEqual((await portHolders(port, 'listening')).map((h) => h.pid), [l.k.pid])
   assert.match((await portHolder(port))!, new RegExp(`\\(pid ${l.k.pid}\\)$`))
+})
+
+// Bug 537: killUnder stops only a process group that is wholly the folder's. Pid 1 is init; 50 is HQ; the folder is /w/launch-1.
+const P = (pid: number, ppid: number, pgid: number, o: { uid?: number; tty?: string; stat?: string; start?: number } = {}) =>
+  ({ pid, ppid, pgid, uid: o.uid ?? 501, tty: o.tty ?? '??', stat: o.stat ?? 'S', start: o.start ?? 1000 })
+test('groupsUnder (Bug 537): a group wholly working in the folder, or started there, is stopped; one with anything else in it is left whole', () => {
+  const W = '/w/launch-1', procs = [P(50, 1, 50),
+    P(200, 1, 200), P(201, 200, 200), P(202, 201, 200), // an orphaned test server, its child elsewhere: started there, so the folder's
+    P(300, 1, 300), P(301, 300, 300), P(302, 300, 300), // the user's editor: its language server works in the folder, the rest elsewhere
+    P(400, 1, 400, { tty: 'ttys004' }), // the user's shell, cd'd into the folder (a terminal)
+    P(410, 1, 410), P(411, 410, 410, { tty: 'ttys004' }), // started there, but a child with a terminal is in its group
+    P(500, 1, 500, { uid: 502 }), // another user's
+    P(600, 1, 600), P(610, 1, 610), P(620, 1, 620, { stat: 'Z' }), P(621, 1, 620)] // the folder's own spared group (the helper); one next door; a zombie
+  const cwds = new Map([[200, W], [201, `${W}/server`], [202, '/elsewhere'], [300, '/Applications'], [301, `${W}/src`], [302, '/'], [400, W], [410, W], [411, W],
+    [500, W], [600, W], [610, '/w/launch-10'], [620, W], [621, W]])
+  assert.deepEqual(groupsUnder(procs, cwds, W, new Set([600]), 501), [200, 620])
+  assert.deepEqual(groupsUnder(procs, cwds, W, new Set(), 501), [200, 600, 620])
+  assert.deepEqual(groupsUnder(procs, new Map(), W, new Set(), 501), [])
+})
+
+test('lineOf, sameGroup, stillThere (Bug 537): a program\'s own line; a delayed signal only to the process or group HQ looked at', () => {
+  const ps = [P(10, 1, 10), P(11, 10, 11), P(12, 11, 11), P(13, 12, 11), P(14, 11, 11), P(15, 14, 11), P(20, 1, 20)]
+  assert.deepEqual([...lineOf(ps, [12])].sort((a, b) => a - b), [10, 11, 12, 13]) // what started it and what it started, not its sibling 14 or 15
+  assert.deepEqual([...lineOf(ps, [12, 14])].sort((a, b) => a - b), [10, 11, 12, 13, 14, 15])
+  const was = [P(30, 1, 30, { start: 1000 }), P(31, 30, 30, { start: 1000 })]
+  assert.equal(sameGroup(30, was, [P(31, 1, 30, { start: 1000 })]), true) // its leader has gone, a member it had is still in it
+  assert.equal(sameGroup(30, was, [P(30, 1, 30, { start: 5000 })]), false) // all gone: 30 is a new program's own group now
+  assert.equal(sameGroup(30, was, []), false)
+  assert.equal(stillThere(was[0]!, [P(30, 1, 30, { start: 1000 })]), true)
+  assert.equal(stillThere(was[0]!, [P(30, 1, 30, { start: 5000 })]), false)
+})
+
+test('for real (Bug 537): killUnder stops the leftover server in the folder; the user\'s shell there, an editor whose child works there, and a folder next door are left', async (t) => {
+  const base = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'hq-under-'))), dir = path.join(base, 'launch-1'), next = path.join(base, 'launch-10')
+  fs.mkdirSync(dir); fs.mkdirSync(next)
+  const tag = `537.${process.pid}`, groups: number[] = [], alive = (pid: number) => { try { process.kill(pid, 0); return true } catch { return false } }
+  t.after(() => { for (const g of groups) { try { process.kill(-g, 'SIGKILL') } catch { /* gone */ } } fs.rmSync(base, { recursive: true, force: true }) })
+  const childOf = async (ppid: number) => {
+    for (const end = Date.now() + 10_000; Date.now() < end; await new Promise((r) => setTimeout(r, 20))) {
+      const f = execFileSync('ps', ['-axo', 'pid=,ppid=']).toString().split('\n').map((l) => l.trim().split(/\s+/).map(Number)).find((x) => x[1] === ppid)
+      if (f) return f[0]!
+    }
+    throw new Error(`no child of ${ppid}`)
+  }
+  // HQ's leftover: a server its command put in the background, orphaned when the command's shell ended (a group of its own, no terminal)
+  const cmd = spawn('sh', ['-c', `sleep ${tag}1 & echo $!`], { cwd: dir, detached: true, stdio: ['ignore', 'pipe', 'ignore'] }); groups.push(cmd.pid!)
+  const server = Number(await new Promise<string>((resolve) => cmd.stdout!.once('data', (d) => resolve(String(d).trim()))))
+  // the user's editor: started elsewhere, in a group of its own, with a child (its language server) working in the folder, in the editor's group
+  const editor = spawn(process.execPath, ['-e', `require('child_process').spawn('sleep', ['${tag}2'], { cwd: ${JSON.stringify(dir)}, stdio: 'ignore' }); setInterval(() => {}, 1e6)`],
+    { cwd: base, detached: true, stdio: 'ignore' }); groups.push(editor.pid!)
+  const server2 = await childOf(editor.pid!)
+  // the user's own shell sitting in the folder, with a terminal; and a server in the folder next door
+  const pty = (await import('node-pty')).default.spawn('sleep', [`${tag}3`], { cwd: dir, cols: 80, rows: 24 }); groups.push(pty.pid)
+  t.after(() => { try { pty.kill('SIGKILL') } catch { /* gone */ } })
+  const nextDoor = spawn('sleep', [`${tag}4`], { cwd: next, detached: true, stdio: 'ignore' }); groups.push(nextDoor.pid!)
+  const shows = (pid: number) => { try { return execFileSync('ps', ['-o', 'tty=,command=', '-p', String(pid)]).toString().trim() } catch { return 'stopped' } }
+  for (const end = Date.now() + 10_000; !/^(tty|pts\/)\S*\s+sleep /.test(shows(pty.pid));) {
+    assert.ok(Date.now() < end, 'the shell never got its terminal'); await new Promise((r) => setTimeout(r, 20))
+  }
+  for (const pid of [server, server2, pty.pid, nextDoor.pid!]) assert.ok(alive(pid), `${pid} is up`)
+  const hit = await killUnder(dir)
+  assert.deepEqual(hit, [cmd.pid], `only the leftover's own group, not ${hit.filter((g) => g !== cmd.pid).map((g) => `${g} (${shows(g)})`).join(', ')}`)
+  for (const end = Date.now() + 5000; alive(server) && Date.now() < end;) await new Promise((r) => setTimeout(r, 50))
+  assert.ok(!alive(server), 'the leftover server stopped')
+  assert.ok(alive(editor.pid!) && alive(server2), 'the editor and its child are left'); assert.ok(alive(pty.pid), 'the shell with a terminal is left')
+  assert.ok(alive(nextDoor.pid!), 'the folder next door is not inside')
 })

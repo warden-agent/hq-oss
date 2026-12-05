@@ -9,7 +9,7 @@ import { parseGithubRemote, syncCheckout, repoRoot, findRepos, branchMerged } fr
 
 const sh = (cwd: string, ...args: string[]): string => execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', '-c', 'core.hooksPath=/dev/null', ...args], { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim()
 const tmp = (): string => fs.mkdtempSync(path.join(os.tmpdir(), 'hq-sync-'))
-const opts = (fetchUrl: string) => ({ ghConfigDir: '/nonexistent', account: 'warden-agent', fetchUrl })
+const opts = (fetchUrl: string) => ({ ghConfigDir: '/nonexistent', account: 'hq-e2e-bot', fetchUrl })
 
 /** Bare "GitHub" repo with one commit on main, and a clone of it whose origin claims to be github.com/o/r. */
 function setup(): { bare: string; clone: string; push: (msg: string) => string } {
@@ -28,6 +28,11 @@ test('parseGithubRemote', () => {
   assert.equal(parseGithubRemote('ssh://git@github.com/o/r'), 'o/r')
   assert.equal(parseGithubRemote('https://gitlab.com/o/r.git'), null)
   assert.equal(parseGithubRemote(''), null)
+  // Bug 526: no `.` or `..` for the owner or the repo, however written; a name with dots in it is still one
+  for (const u of ['https://github.com/../r.git', 'https://github.com/o/..', 'git@github.com:o/...git', 'git@github.com:./r', 'ssh://git@github.com/o/.']) {
+    assert.equal(parseGithubRemote(u), null, u)
+  }
+  assert.equal(parseGithubRemote('https://github.com/o/.github.git'), 'o/.github'); assert.equal(parseGithubRemote('git@github.com:o/a..b'), 'o/a..b')
 })
 
 test('not a git repo / missing path is refused', async () => {

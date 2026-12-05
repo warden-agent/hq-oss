@@ -75,7 +75,7 @@ async function launch(repoId: string, o: { message?: string | null; cleared?: bo
       // Bug 480: the first session after a Clear is told of it however it starts (HQ's restart, the user's message, Start TPM again)
       board: board(repoId), messages: prev ? lastTalk(repoId) : [], message: o.message, cleared: o.cleared || !!kept, clearedSince: !!kept,
       context: fs.existsSync(path.join(ws, 'CONTEXT.md')), localOnly: localOnly(repo) })
-    const a = await launchAgent({ role: 'tpm', repoId, model: modelFor('tpm', repoId), cwd: ws, displayName: `TPM ${repo.name}`, launchPrompt: prompt, extraFlags: ['--add-dir', repo.path] })
+    const a = await launchAgent({ role: 'tpm', repoId, model: modelFor('tpm', repoId), cwd: ws, displayName: `TPM ${repo.name}`, launchPrompt: prompt, addDirs: [repo.path] })
     return took(repoId, a, prev, { why: o.why })
   } finally { starting.delete(repoId) }
 }
@@ -102,10 +102,26 @@ export async function messageTpm(repoId: string, text: string, o: { keepAsks?: b
     if (!o.keepAsks) answerOpenAsks(repoId, body)
     return { agent: live, message }
   }
+  const next = nextSessionOf(repo)
+  if (next) { // Bug 482: it waits for the new session, which gets it once recorded (took: handOver), as one for a session writing its note does
+    const message = sendMessage({ repoId, channel: 'dm', from: 'user', to: next.id, reason: 'fyi', body })
+    if (!o.keepAsks) answerOpenAsks(repoId, body)
+    return { agent: next, message }
+  }
   if (repo.empty && !repo.context_doc_path && !one('SELECT 1 AS x FROM features WHERE repo_id = ?', repoId)) keepFirstRequest(repo, body)
   const agent = await launch(repoId, { message: body, why: 'message' })
   if (!o.keepAsks) answerOpenAsks(repoId, body)
   return { agent, message: recordUserMessage(repoId, agent.id, body) }
+}
+/** Bug 482: the project's last TPM session, when its new session is starting now: the old one's fresh start goes on (`fresh_next_at`, kept across a
+ *  restart, whose start-up starts it again: Bug 481), or HQ is starting the TPM for another reason (coming back to the project, Start TPM again, a
+ *  message a moment ago). A message then used to start a second TPM, refused with "starting right now; try again", which nothing would wake: the box
+ *  offered "Send and start" and the user had to send it again. A message to it is kept in the database and moves to the new session when HQ records
+ *  it, so a restart meanwhile neither loses nor doubles it. Not when the TPM is parked and nothing starts it: the user's message brings it back. */
+function nextSessionOf(repo: Repo): Agent | undefined {
+  const prev = repo.tpm_agent_id ? getAgent(repo.tpm_agent_id) : undefined
+  if (!prev || prev.status !== 'exited') return undefined
+  return (prev.fresh_next_at && !repo.tpm_parked_at) || starting.has(repo.id) ? prev : undefined
 }
 /** A new TPM session for the repo with no message of the user's: a fresh start, coming back to the project, "Start TPM again",
  *  or after a Clear. */

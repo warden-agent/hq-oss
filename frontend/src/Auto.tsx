@@ -4,6 +4,8 @@ import { useEffect, useRef, useState } from 'react'
 import { api, askUntilAnswered, errText, type State } from './api'
 import { DO_REST, OPEN_AUTO, OPEN_SUMMARY, openAuto, openSummary, undoConfirm, useBusy } from './board'
 import { Backdrop, Md } from './ui'
+import { ghAccount } from './ghaccount.ts'
+import { noAccount } from '../../backend/src/ghwords.ts'
 import { yourTurn } from './needs.ts'
 import { Findings } from './Findings'
 import { stepsAskAt } from './stepsask.ts'
@@ -47,20 +49,38 @@ function autoPreview(all: State, repoId: string): string[] {
   return [plans ? `${count(plans, 'plan')} approved` : '', ready ? `${count(ready, 'ticket')} started` : '',
     done ? `${count(done, 'finished ticket')} tested on ${base} and merged` : ''].filter(Boolean)
 }
+/** Bug 499: a command of the test steps HQ runs only once the user OKs it, and why. */
+type Ask = { dir: string; what: 'install' | 'test'; cmd: string; why: string }
 type StepsView = { steps: { parts: { dir: string; install?: string; test: string; engineers: boolean }[]; left_out: { path: string; why: string }[]; notes: string } | null
-  by: string | null; checked: { sha: string; at: number } | null; working: boolean; state: string | null; note: string | null; saves: number }
+  by: string | null; checked: { sha: string; at: number } | null; working: boolean; state: string | null; note: string | null; saves: number; asks?: Ask[]; held?: Ask[] }
+type StepsAct = 'dismiss' | 'ok' | 'no'
+/** Bug 499: the commands that wait for the user's OK, a line each: where, what, the command whole, and why HQ asks. */
+const Asks = ({ asks }: { asks: Ask[] }) => <ul className="flex flex-col gap-0.5">{asks.map((a) => <li key={`${a.dir} ${a.what} ${a.cmd}`} className="break-words">
+  <span className="text-zinc-100">{a.dir === '.' ? 'top folder' : `${a.dir}/`}</span> {a.what === 'install' ? 'install (internet on)' : 'test command'}{' '}
+  <span className="break-words font-mono text-zinc-200">{a.cmd}</span><span className="text-zinc-400"> · {a.why}</span></li>)}</ul>
 const when = (at: number): string => new Date(at).toLocaleString([], { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' })
 /** Bug 411: the project's test steps in the Auto box: the helper at work, the steps it worked out (a folder a line, what is left out and why), or why it
  *  couldn't. `own`: the field holds a command of the user's, which is what HQ runs then. */
 function TestSteps({ ts, repo, own, doing, ask, askAt }: { ts: StepsView | undefined; repo: any; own: boolean; doing: Doing
-  ask: (action?: 'dismiss') => Promise<void>; askAt: ReturnType<typeof stepsAskAt> }) {
+  ask: (action?: StepsAct, cmds?: string[]) => Promise<void>; askAt: ReturnType<typeof stepsAskAt> }) {
   if (!ts) return null
   const busy = doing !== null
   const box = (tone: string, body: React.ReactNode) => <div className={`flex flex-col gap-1 break-words rounded-md border p-2 ${tone}`}>{body}</div>
   const row = (body: React.ReactNode) => <div className="flex flex-wrap items-center gap-x-2 gap-y-1">{body}</div>
+  const stop = <button type="button" className="btn-sm" disabled={busy} onClick={() => void ask('dismiss')}>{doing === 'stop' ? 'Stopping…' : 'Stop Claude'}</button>
+  // Bug 499: Claude's last save holds commands HQ doesn't run by itself: nothing of it runs until the user OKs them (or says no, and Claude tries again)
+  const asks = ts.asks ?? []
+  if (ts.working && ts.state === 'asking' && asks.length) return box('border-amber-500/40 bg-amber-950/30 text-amber-200', <>
+    <span>Claude worked out test steps for {repo.name}. HQ runs {asks.length === 1 ? 'this' : 'these'} only once you OK {asks.length === 1 ? 'it' : 'them'}:</span>
+    <Asks asks={asks} />
+    {row(<><span className="min-w-0 grow text-amber-300/80">With your OK HQ checks the steps in its sandbox; with a No, Claude tries other steps.</span>
+      <button type="button" className="btn-sm" disabled={busy} title="HQ runs them in its sandbox. An install runs with the internet on."
+        onClick={() => void ask('ok', asks.map((a) => a.cmd))}>{doing === 'ok' ? 'Starting…' : 'OK, run them'}</button>
+      <button type="button" className="btn-sm" disabled={busy} onClick={() => void ask('no', asks.map((a) => a.cmd))}>{doing === 'no' ? 'Sending…' : 'No'}</button>
+      {stop}</>)}</>)
   if (ts.working) return box('border-amber-500/40 bg-amber-950/30 text-amber-200', row(<><span className="min-w-0 grow">{ts.state === 'checking'
     ? `HQ is running Claude's test steps for ${repo.name} in its sandbox (save ${ts.saves} of 4).` : `Claude is working out how to test ${repo.name} (once, a few minutes).`}</span>
-    <button type="button" className="btn-sm" disabled={busy} onClick={() => void ask('dismiss')}>{doing === 'stop' ? 'Stopping…' : 'Stop Claude'}</button></>))
+    {stop}</>))
   const again = <button type="button" className="btn-sm" disabled={busy} onClick={() => void ask()}
     title="A one-off Claude Code session works the test steps out afresh. HQ checks them in its sandbox before using them.">
     {doing === 'ask' ? 'Starting…' : ts.steps ? 'Work it out again' : 'Ask Claude again'}</button>
@@ -76,16 +96,20 @@ function TestSteps({ ts, repo, own, doing, ask, askAt }: { ts: StepsView | undef
       <span className="font-mono text-zinc-300">{p.test}</span>{p.install ? <span className="text-zinc-500"> · installs with <span className="font-mono">{p.install}</span></span> : null}
       {!p.engineers && <span className="text-zinc-500"> · HQ runs this one itself: an engineer's session can't</span>}</li>)}</ul>
     {s.left_out.length > 0 && <ul className="flex flex-col gap-0.5 text-amber-300/80">{s.left_out.map((l) => <li key={l.path}>Not run: {l.path} · {l.why}</li>)}</ul>}
-    {s.notes && <div className="text-zinc-500">{s.notes}</div>}</>)}</>
+    {s.notes && <div className="text-zinc-500">{s.notes}</div>}
+    {(ts.held ?? []).length > 0 && <div role="note" className="flex flex-col gap-1 rounded-md border border-amber-500/40 bg-amber-950/30 p-2 text-amber-200">
+      <span>HQ doesn't test with these steps until you OK {ts.held!.length === 1 ? 'this' : 'these'}:</span><Asks asks={ts.held!} />
+      {row(<><span className="min-w-0 grow" /><button type="button" className="btn-sm" disabled={busy} title="HQ runs them in its sandbox. An install runs with the internet on."
+        onClick={() => void ask('ok', ts.held!.map((a) => a.cmd))}>{doing === 'ok' ? 'Saving…' : 'OK them'}</button></>)}</div>}</>)}</>
 }
 /** Bug 475: what the Auto box is sending, so only the button pressed says so (the rest are just dimmed): the main button's save, "Save command only",
- *  an ask to Claude for the test steps, or Stop Claude. */
-type Doing = 'save' | 'only' | 'ask' | 'stop' | null
+ *  an ask to Claude for the test steps, or Stop Claude; Bug 499: the user's OK or No to test steps' commands. */
+type Doing = 'save' | 'only' | 'ask' | 'stop' | 'ok' | 'no' | null
 /** Turning auto mode on: what happens right now, and how HQ will test. */
 export function AutoDialog({ all }: { all: State }) {
   const [repoId, setRepoId] = useState<string | null>(null)
   const [check, setCheck] = useState<{ custom: string | null; found: string | null; sandbox: string | null; not_run?: string[]; asks?: boolean
-    stop?: string | null; no_tool?: string | null } | null>(null)
+    stop?: string | null; no_tool?: string | null; odd?: number } | null>(null)
   const [cmd, setCmd] = useState(''), [doing, setDoing] = useState<Doing>(null), [err, setErr] = useState(''), [away, setAway] = useState(false)
   const repo = all.repos.find((r) => r.id === repoId), [uiTest, setUiTest] = useState<boolean | null>(null) // null: as the project has it
   const testing = uiTest ?? repo?.ui_test !== 'off', busy = doing !== null
@@ -113,10 +137,11 @@ export function AutoDialog({ all }: { all: State }) {
   const noTool = check ? (cmd.trim() ? check.stop : check.stop ?? check.no_tool) ?? null : null
   // The project's test steps (a helper worked them out, HQ checked them) and the helper at work on them, live from the page's state
   const ts: StepsView | undefined = (all.previews ?? []).find((x: any) => x.id === repo.id)?.test_steps, shown = !!ts?.steps && !cmd.trim()
-  const askAt = stepsAskAt(ts, skipped.length) // Bug 440: one ask to Claude in the box, never two
-  const askSteps = async (action?: 'dismiss') => {
-    setDoing(action ? 'stop' : 'ask'); setErr('')
-    try { await api(`repos/${repo.id}/test-steps`, action ? { action } : {}) } catch (e) { setErr(errText(e as Error)) } finally { setDoing(null) }
+  // Bug 440: one ask to Claude in the box, never two. Bug 502: none for a folder left out for its name alone (its steps couldn't name it either)
+  const askAt = stepsAskAt(ts, skipped.length - (skipped.length ? check?.odd ?? 0 : 0))
+  const askSteps = async (action?: StepsAct, cmds?: string[]) => {
+    setDoing(action === 'dismiss' ? 'stop' : action ?? 'ask'); setErr('')
+    try { await api(`repos/${repo.id}/test-steps`, action ? { action, ...(cmds ? { cmds } : {}) } : {}) } catch (e) { setErr(errText(e as Error)) } finally { setDoing(null) }
   }
   const go = async () => {
     setDoing('save'); setErr('')
@@ -163,7 +188,8 @@ export function AutoDialog({ all }: { all: State }) {
       {cantRun && <div role="note" className="break-words text-amber-300/80">Claude Code refuses this command in an engineer's session, so engineers can't run the full tests.
         {bad?.ticket ? ` HQ opened ${bad.ticket} to fix it.` : ' With auto mode on, HQ opens a ticket that fixes it.'} Or write
         one that works above: the same line inside a script in the repo (an npm script, for one) does.</div>}
-      {repo.kind === 'github' && repo.can_push !== 0 && <div>Merges go to {repo.default_branch} on GitHub as {all.defaults?.github_account ?? 'the HQ account'}.</div>}
+      {repo.kind === 'github' && repo.can_push !== 0 && <div className="break-words">{ghAccount(all) ? `Merges go to ${repo.default_branch} on GitHub as ${ghAccount(all)!.account}.`
+        : noAccount('merge on GitHub')}</div>}
       {!refused && <div>Your computer stays awake during a run, but closing a laptop's lid still sleeps it.</div>}
       {away && <div role="status" className="text-amber-300/80">Can't reach HQ. It may be restarting. Trying again…</div>}
       {err && <div role="alert" className="break-words rounded-md border border-rose-500/40 bg-rose-950/30 p-2 text-rose-200">{err}</div>}
@@ -201,7 +227,7 @@ function SummaryDialog({ run, name, onClose, all }: { run: any; name: string; on
 export function AutoBanner({ all, repo }: { all: State; repo: any }) {
   const [busy, run] = useBusy(), [shownId, setShownId] = useState<string | null>(null)
   const done = finishedNotice(all, repo.id), last = latestRun(all, repo.id), shown = runsOf(all, repo.id).find((r) => r.id === shownId)
-  const proposed = repo.test_cmd_proposed ? JSON.parse(repo.test_cmd_proposed) as { now: string; left_out: string } : null
+  const proposed = repo.test_cmd_proposed ? JSON.parse(repo.test_cmd_proposed) as { now: string; left_out: string; why?: string } : null
   useEffect(() => {
     const open = (e: Event) => { if ((e as CustomEvent<string>).detail === repo.id) setShownId(latestRun(all, repo.id)?.id ?? null) }
     window.addEventListener(OPEN_SUMMARY, open); return () => window.removeEventListener(OPEN_SUMMARY, open)
@@ -215,8 +241,10 @@ export function AutoBanner({ all, repo }: { all: State; repo: any }) {
       <button className="btn-sm" disabled={busy} title="HQ looks again, and stops again if the reason is still there" onClick={() => run(() => api(`repos/${repo.id}/auto-resume`, {}))}>Resume</button>
       <button className="btn-sm" disabled={busy} onClick={() => run(() => api(`repos/${repo.id}/auto`, { on: false }))}>Turn off</button></>)}
     {!repo.auto_stopped_why && repo.auto_waiting && row('border-amber-500/40 bg-amber-950/30 text-amber-200', repo.auto_waiting,
-      /^No tests/.test(repo.auto_waiting) ? <button className="btn-sm" onClick={() => openAuto(repo.id)}>Add a test command</button> : null)}
-    {proposed && row('border-amber-500/40 bg-amber-950/30 text-amber-200', `A repair wants to change the test command to: ${proposed.now}. It leaves out: ${proposed.left_out}`, <>
+      /^No tests/.test(repo.auto_waiting) ? <button className="btn-sm" onClick={() => openAuto(repo.id)}>Add a test command</button>
+        : /wait for your OK in the Auto box/.test(repo.auto_waiting) ? <button className="btn-sm" onClick={() => openAuto(repo.id)}>Show them</button> : null)}
+    {proposed && row('border-amber-500/40 bg-amber-950/30 text-amber-200', `A repair wants to change the test command to: ${proposed.now}. It leaves out: ${proposed.left_out}`
+      + (proposed.why ? `. HQ didn't take it by itself: ${proposed.why}.` : ''), <>
       <button className="btn-sm" disabled={busy} onClick={() => run(() => api(`repos/${repo.id}/test-cmd-answer`, { use: true }))}>Use it</button>
       <button className="btn-sm" disabled={busy} onClick={() => run(() => api(`repos/${repo.id}/test-cmd-answer`, { use: false }))}>Keep the old one</button></>)}
     {done && last && row('border-emerald-500/40 bg-emerald-950/30 text-emerald-200', `Auto mode finished in ${repo.name}.`, <>

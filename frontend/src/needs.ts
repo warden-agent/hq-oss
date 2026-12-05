@@ -98,8 +98,12 @@ export const ALERT_KINDS = new Set(['stuck', 'blocked', 'dialog', 'message_for_u
   'review_stalled', 'change_stalled', 'delivery_failed', 'dm_refused', 'tpm_away', 'unexpected_prompt', 'usage_limit', 'rate_limit', 'api_error',
   'pr_failed', 'push_failed', 'auto_parked', 'leftovers_stuck', 'leftovers_cant_check', 'bg_stalled', 'engineer_idle',
   'model_fallback', // Bug 195: its role is paused and its agents stopped until the user's Resume
+  'protected_files', // Bug 487: HQ won't push or merge a ticket until the user allows its protected files or its engineer takes them out
   'download_refused', // Bug 444: its Allow <host> (PR #418) is the user's to press; it closes once every host is allowed and its agent ended
+  'github_account', // Bug 492: finished tickets on GitHub wait, unchecked, until the user chooses a GitHub account for HQ
+  'port_other', // Bug 491: a program on HQ's port on all addresses would get what is sent to HQ while it restarts; the user stops it
   'claude_unchecked']) // Bug 97: agents on a Claude Code HQ wasn't checked on. A newer one merely installed (claude_newer) is information
+// (Bug 523: one far ahead, claude_behind, is shown red in the ⚠ menu but pops up nothing: HQ's agents work on as before)
 /** Good news: green, not red, because nothing is wrong (Bug 61). */
 export const goodNews = (kind: string): boolean => kind === 'merged' || kind === 'conflicts_fixed' || kind.startsWith('auto_finished:') || kind.startsWith('project_removed') // Bug 66's notice
   || kind.startsWith('repo_cleared:') || kind.startsWith('repo_testsetup_ok:') // Bug 251: a clean Clear, a checked test setup (their problems have kinds of their own)
@@ -107,8 +111,11 @@ export const goodNews = (kind: string): boolean => kind === 'merged' || kind ===
 /** Plain information: nothing is wrong and nothing is asked, so neither red nor green (Bug 97: a newer Claude Code is installed, and HQ's agents stay put). */
 export const plainNews = (kind: string): boolean => kind === 'claude_newer'
 /** Notices about a whole project that need the user: they name their project in the kind. Auto mode's own, a test command engineers can't run (Bug 107),
- *  and a Clear that left worktrees or whose TPM didn't start again (Bug 285; its good news, `repo_cleared:`, is green and doesn't count). */
-export const projectNeeds = (k: string): boolean => /^(auto_stopped|auto_finished|test_cmd_proposed|test_cmd_refused|repo_cleared_left|repo_clear_tpm):/.test(k)
+ *  a Clear that left worktrees or whose TPM didn't start again (Bug 285; its good news, `repo_cleared:`, is green and doesn't count), test steps that
+ *  wait for the user's OK (Bug 499), a test command a repair saved on auto before HQ asked about it (Bug 500), and a ticket's change to the test setup
+ *  that waits for the user's OK (Bug 508). */
+export const projectNeeds = (k: string): boolean =>
+  /^(auto_stopped|auto_finished|test_cmd_proposed|test_cmd_refused|test_cmd_unasked|repo_cleared_left|repo_clear_tpm|repo_teststeps_ask|repo_testsetup_ask):/.test(k)
 
 /** Everything that needs the user right now, oldest kind first: the TPM's questions and tickets ready to start (Bug 43), plans
  *  waiting for review, finished tickets waiting for their merge (or for Fix conflicts), then alerting notices. `mergeAct` says what a finished ticket waits for (board.ts mergeActs). */

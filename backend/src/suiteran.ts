@@ -10,7 +10,7 @@
 // run too would make any test that writes files look like a change. So only a line with a command after the test command that may change
 // files (changerAfter: anything but reading, printing and committing what is there) has its state taken before it starts too (keepBefore, at
 // its PreToolUse hook), and the run doesn't count at open_pr if the files changed during the line, or if HQ couldn't see them before it.
-import { execFile, execFileSync } from 'node:child_process'
+import { gitExec, gitExecSync } from './gitsafe.ts'
 import crypto from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
@@ -21,6 +21,7 @@ import { afterTestCmd, bare, isRefusal, ranTestCmd, refusedTestCmd } from './ref
 import { detectTests } from './testrun.ts'
 import { chain, partsHere, stepsOf } from './teststepsstore.ts'
 import { j } from './util.ts'
+import { scrub } from './secrets.ts'
 
 const squeezed = (s: string): string => s.trim().replace(/\s+/g, ' ')
 const unquoted = (s: string): string => s.replace(/'[^']*'|"(?:[^"\\]|\\.)*"/g, ' Q ') // `git commit -m "npm test"` runs no tests
@@ -38,8 +39,8 @@ function filesIn(wt: string): string[] {
   const kept = listed.get(wt); if (kept && Date.now() - kept.at < 1000) return kept.files
   let files: string[] = []
   try {
-    files = execFileSync('git', ['--no-optional-locks', '-c', 'core.quotepath=off', 'ls-files', '--cached', '--others', '--exclude-standard'],
-      { cwd: wt, encoding: 'utf8', maxBuffer: 256 << 20, timeout: 10_000, stdio: ['ignore', 'pipe', 'ignore'] }).split('\n').filter(Boolean)
+    files = gitExecSync(['--no-optional-locks', '-c', 'core.quotepath=off', 'ls-files', '--cached', '--others', '--exclude-standard'],
+      { cwd: wt, maxBuffer: 256 << 20, timeout: 10_000 }).split('\n').filter(Boolean)
   } catch { /* no checkout to list: no part applies, and the rules decide */ }
   if (listed.size > 200) listed.clear()
   listed.set(wt, { at: Date.now(), files }); return files
@@ -73,8 +74,7 @@ export function suiteRan(agent: Agent, command: string, error?: string): string 
   return cmd && runsSuite(command, cmd, t.worktree_path, error !== undefined && isRefusal(error)) ? cmd : undefined
 }
 const gitOut = (cwd: string, args: string[], input?: string): Promise<string> => new Promise((resolve, reject) => { // no optional locks: the engineer's git goes on
-  const p = execFile('git', ['--no-optional-locks', ...args], { cwd, maxBuffer: 64 << 20, timeout: 30_000 }, (e, out) => e ? reject(e) : resolve(out))
-  if (input !== undefined) p.stdin?.end(input)
+  gitExec(['--no-optional-locks', ...args], { cwd, maxBuffer: 64 << 20, timeout: 30_000, input }, (e, out) => e ? reject(e) : resolve(out))
 })
 const hex = (algo: string, s: string): string => crypto.createHash(algo).update(s).digest('hex')
 const LOOKS = 3 // Bug 429: how many times worktreeState reads HEAD's files and `git status` when HEAD moves during each read
@@ -148,7 +148,7 @@ export async function suiteProblem(t: Ticket): Promise<string | null> {
   if (j<{ cmd?: string } | null>(repo.test_cmd_refused, null)?.cmd === repo.test_cmd) return null // Claude Code refuses it for engineers: HQ already says so
   const last = (where: string, ...args: string[]): number => one<{ id: number | null }>(`SELECT MAX(e.id) AS id FROM events e JOIN agents a ON a.id = e.agent_id
     WHERE a.ticket_id = ? AND ${where}`, t.id, ...args)?.id ?? 0
-  const ran = last(`e.kind IN ('hook.PostToolUse:Bash', 'hook.PostToolUseFailure:Bash') AND json_extract(e.payload, '$.suite') = ?`, cmd)
+  const ran = last(`e.kind IN ('hook.PostToolUse:Bash', 'hook.PostToolUseFailure:Bash') AND json_extract(e.payload, '$.suite') IN (?, ?)`, cmd, scrub(cmd)) // Bug 505
   await taking.get(ran) // the run's worktreeState, if it is still being taken
   const row = ran ? one<{ tree: string | null; late: string | null }>(`SELECT json_extract(payload, '$.tree') AS tree, json_extract(payload, '$.late') AS late
     FROM events WHERE id = ?`, ran) : undefined

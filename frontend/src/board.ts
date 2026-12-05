@@ -6,7 +6,7 @@ import { agentPlanWait, agentWord, alertFrom, api, planWait, interrupted, errTex
   unmergedDeps, waitLine, type Agent, type State } from './api'
 import { ALERT_KINDS, askedWho, firstLine, goodNews, hqAnswersPlan, keysText, ticketQuestion, turnQuestionText, yourTurn, type Ask, type Question, type Turn } from './needs.ts'
 import { featureTestsLine, mergeTestOf, mergeTestWords, runWords } from './testruns.ts'
-import { planWaitsWhy } from '../../backend/src/checks.ts'
+import { diffCheckOf, planWaitsWhy, whoReadWords } from '../../backend/src/checks.ts'
 import { autoRetries, nextMover } from '../../backend/src/mover.ts'
 import { boxCriteria, criteriaOf } from '../../backend/src/criteria.ts'
 import { checkButton, checkOf, commandGap, fixBack, gapWords, outOfDate, roundOf, unseenCount, unseenOnly, unseenWords } from '../../backend/src/hqcheckrules.ts'
@@ -35,7 +35,8 @@ export type Act = { kind: 'launch'; waits: string[] } | { kind: 'read-plan' } | 
 /** A feature: one request of the project's TPM, a branch of the board (Bug 52: it has no TPM of its own). */
 export type FeatureView = { f: any; lines: Line[]; att: any[]; total: number; collapsed: boolean; done: boolean; border: string }
 /** The project's TPM box (Bug 52), always top-centre: where the user talks to the TPM, with its questions and what's ready to start. */
-export type TpmView = { repo: any; tpm: Agent | null; live: boolean; lines: Line[]; att: any[]; turn: Turn; border: string; empty: boolean; tpmIds: string[] }
+export type TpmView = { repo: any; tpm: Agent | null; live: boolean; lines: Line[]; att: any[]; turn: Turn; border: string; empty: boolean; tpmIds: string[]
+  gap: boolean } // Bug 482: its fresh start's new session is starting, and a message waits for it (Nodes.tsx TpmInput)
 /** `question`: the open question its engineer asked, and `askedWho` whom (Bug 129). */
 /** `hqPlan`: its plan waits for HQ's plan check, not for the user (its project is on auto): the box doesn't ask them for it. */
 /** `crit`: the line that opens its acceptance criteria ("Criteria: 2 on the screen · 1 behind it"), null with none. */
@@ -139,12 +140,12 @@ export const parksOnSwitch = (a: Agent, all: State): boolean => !freshBlocker(a,
  *  is on is stopped, after HQ's dialog. `leaving`: the repo being switched away from; its TPMs and engineers each save a handoff
  *  note and stop (parked), and pick up from it when the user comes back. False when the user cancels. Bug 362: it returns once those apps have
  *  stopped, so a start that follows never finds the port of an app the user just agreed to stop still taken (two projects can hard-wire one port). */
-export async function stopOthers(all: State, keepId: string, doing: { title: string; go: string }, leaving: string | null = null): Promise<boolean> {
+export async function stopOthers(all: State, keepId: string, doing: { title: string; go: string; body?: string }, leaving: string | null = null): Promise<boolean> {
   const name = (id: string) => all.repos.find((r) => r.id === id)?.name ?? id
   const apps = all.previews.filter((p) => p.id !== keepId && isOn(p))
   const stays = !!all.repos.find((r) => r.id === leaving)?.auto_mode // a project on auto keeps running while the user looks elsewhere
   const agents = all.agents.filter((a) => live(a) && (a.role === 'tpm' || a.role === 'engineer') && !!leaving && !stays && leaving !== keepId && repoOfAgent(all, a) === leaving)
-  if (!apps.length && !agents.length) return true
+  if (!apps.length && !agents.length && !doing.body) return true // with words to say (Try it, Bug 495) it asks all the same
   const parks = agents.filter((a) => parksOnSwitch(a, all)), left = agents.filter((a) => !parksOnSwitch(a, all))
   const go = await ask({ ...doing, leaving: leaving && name(leaving), parks: parks.map((a) => about(all, a)), stays: left.map((a) => `${about(all, a)}: ${freshBlocker(a, all)}`),
     apps: apps.map((p) => `${name(p.id)}'s app${p.port ? ` (on :${p.url ? new URL(p.url).port : p.port})` : ''}`) })
@@ -154,6 +155,11 @@ export async function stopOthers(all: State, keepId: string, doing: { title: str
   await Promise.all(stops)
   return true
 }
+/** Bug 495: what Try it does, said before it runs: the ticket's code isn't merged or (often) read by anyone, and it runs on this machine as the user's own app
+ *  would, outside HQ's sandbox. One dialog with the apps it stops first (one app at a time). */
+export const tryText = (t: any): string => `Try it runs ${t.key}'s unmerged code on your machine, outside HQ's sandbox, with your environment and a copy of your `
+  + `project's settings and data (.env, databases). ${whoReadWords(diffCheckOf(t), t)} Main isn't changed.`
+export const tryConfirm = (all: State, repoId: string, t: any): Promise<boolean> => stopOthers(all, repoId, { title: `Try ${t.key} on your machine?`, go: 'Try it', body: tryText(t) })
 /** HQ's confirm before stopping a program on a port the app needs (Bug 42), when HQ didn't start it: whose it is, and each
  *  process with its folder. HQ's own leftovers (`hq`) are stopped without asking. */
 export function portConfirm(repo: any, holders: any[]): Promise<boolean> {
@@ -246,11 +252,16 @@ export const featureDone = (s: State, fid: string): boolean => {
 const RESUMABLE = ['planning', 'implementing', 'awaiting_answer', 'resolving']
 /** Bug 476: a fresh start that continues ends the old session, then HQ gets the branch, the worktree and its packages ready and starts the new one (a few
  *  seconds on a GitHub project). Meanwhile the box says so, with no Resume (HQ would answer "already starting"). The backend marks the old agent
- *  (`fresh_next_at`, in memory only: a restart meanwhile starts nothing, and the mark is gone) and clears it once the new one runs or failed; the time
+ *  (`fresh_next_at`, kept across a restart, which starts the new session again: Bug 481) and clears it once the new one runs or failed; the time
  *  limit keeps a mark the page never saw cleared from sticking. */
 export const FRESH_NEXT_MS = 60_000
 export const FRESH_NEXT = 'fresh start · new session starting'
 const freshNext = (a: Agent | null | undefined, now: number): boolean => !!a?.fresh_next_at && now - a.fresh_next_at < FRESH_NEXT_MS
+/** The TPM box's send button (Nodes.tsx TpmInput). Bug 482: in its fresh start's gap nothing new starts on the message: HQ keeps it for the new session,
+ *  which gets it as soon as it runs (tpm.ts messageTpm). */
+export const tpmSend = (v: Pick<TpmView, 'live' | 'gap'>): { label: string; tip: string } => v.live ? { label: 'Send', tip: 'Send it to the TPM' }
+  : v.gap ? { label: 'Send', tip: 'HQ is starting the TPM\'s new session (fresh start): it gets this as soon as it runs' }
+  : { label: 'Send and start', tip: 'Starts the TPM with this message' }
 /** Bug 476: `t` waits for the new session of its engineer's fresh start: none runs on it yet, and HQ didn't park it. */
 export const freshGap = (t: any, s: State, now = Date.now()): boolean => RESUMABLE.includes(t.status) && !t.parked_at && !liveEngineer(t, s)
   && s.agents.some((a) => a.role === 'engineer' && a.ticket_id === t.id && freshNext(a, now))
@@ -337,7 +348,8 @@ export const DO_REST = 'Do the rest automatically'
 /** A notice's kind in words (the ⚠ menu and box lines); unknown kinds lose their underscores. */
 export const kindLabel = (k: string): string => k.startsWith('auto_stopped:') ? 'Auto mode stopped' : k.startsWith('auto_finished:') ? 'Auto mode finished' :
   k.startsWith('test_cmd_proposed:') ? 'New test command, for your OK' :
-  k.startsWith('map_failed:') ? 'First map not written' : k.startsWith('test_cmd_refused:') ? "Engineers can't run the test command" :
+  k.startsWith('test_cmd_unasked:') ? 'Test command saved without your OK' : // Bug 500
+  k.startsWith('map_failed:') ? 'First map not written' :  k.startsWith('test_cmd_refused:') ? "Engineers can't run the test command" :
   ({ auto_parked: 'Parked by auto mode', merged: 'Merged', stuck: 'Looks stuck', engineer_exited: 'Engineer stopped', agent_exited: 'Agent stopped',
   message_for_user: 'Message for you', blocked: 'Blocked', dialog: 'Waiting on a dialog', usage_limit: 'Usage limit', merge_conflict: 'Merge conflict', fix_stalled: 'Fix stalled',
   look_stalled: 'Fix stalled', review_stalled: 'Fix stalled',
@@ -348,13 +360,17 @@ export const kindLabel = (k: string): string => k.startsWith('auto_stopped:') ? 
   leftovers_stuck: "Leftover programs won't stop", leftovers_cant_check: "Can't check for leftovers", bg_stalled: 'Run frozen',
   model_fallback: 'Paused by HQ', // Bug 195: its words say whose model switched
   engineer_idle: 'Engineer idle', claude_unchecked: 'Claude Code not checked', claude_newer: 'Newer Claude Code installed',
-  download_refused: 'Download refused' } as Record<string, string>)[k] // Bugs 412, 415
+  claude_behind: "HQ's Claude Code is behind", // Bug 523: the user's own is far ahead; not an alert, but not plain information either
+  download_refused: 'Download refused', // Bugs 412, 415
+  port_other: "Another program on HQ's port", // Bug 491
+  protected_files: 'Protected files' } as Record<string, string>)[k] // Bug 487
   ?? projectLabel(k) ?? k.replace(/_/g, ' ').replace(/^./, (c) => c.toUpperCase())
 /** Notices about a whole project (`repo_<what>:<repo id>`) say what about it (Bug 251: not a bare red "Repo" over good news). */
 const projectLabel = (k: string): string | null => !k.startsWith('repo_') ? null : ({ repo_cleared: 'Project cleared',
   repo_cleared_left: 'Cleared, worktrees left', repo_clear_tpm: "TPM didn't start after Clear", repo_clear_failed: "Clear didn't finish",
   repo_sync: "Couldn't sync", repo_local: 'Pushing to GitHub', repo_launch: 'Starting the app', repo_testsetup: 'Test setup problem',
-  repo_testsetup_ok: 'Test setup ready', repo_teststeps: 'Test steps problem', repo_teststeps_ok: 'Test steps ready' } as Record<string, string>)[k.split(':')[0]!]
+  repo_testsetup_ok: 'Test setup ready', repo_teststeps: 'Test steps problem', repo_teststeps_ok: 'Test steps ready',
+  repo_teststeps_ask: 'Test steps to OK', repo_testsetup_ask: 'Test setup change to OK' } as Record<string, string>)[k.split(':')[0]!]
   ?? 'Project'
 const steps = (a: Agent) => a.steps_total ? ` · step ${a.steps_done}/${a.steps_total}` : ''
 // "Your turn" on the TPM box (Bug 43, Bug 52): the TPM's questions with a button per choice, and the tickets ready to start.
@@ -569,7 +585,7 @@ export function buildBoard(s: State, now = Date.now(), repo: any = s.repos[0] ??
     if (reply) { const p = replyPreview(reply.body); lines.push({ text: `💬 ${p.text}`, tone: 'plain', more: p.more }) }
     lines.push(...note(att, tpm))
     const turn = yourTurn(s, repo?.id ?? null), mine = turnOn(turn)
-    return { repo, tpm, live: up, lines, att, turn, tpmIds, empty: !s.features.length && !reply,
+    return { repo, tpm, live: up, gap, lines, att, turn, tpmIds, empty: !s.features.length && !reply,
       border: mine ? '#f59e0b' : up ? agentColor[tpm.status] ?? '#3f3f46' : '#3f3f46' }
   }
   const ticketView = (t: any, all: any[], base: string, loop: boolean): TicketView => {

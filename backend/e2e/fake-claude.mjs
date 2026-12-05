@@ -19,18 +19,35 @@ if (args.includes('-p')) {
   const said = /FAKE-CHECK: (.*)/.exec(prompt)?.[1]?.trim()
   const call = { pid: process.pid, system: flag('--system-prompt'), prompt, model: flag('--model'), tools: flag('--tools'),
     cwd: process.cwd(), mcp: flag('--mcp-config'), strictMcp: args.includes('--strict-mcp-config'),
-    addDirs: args.flatMap((a, i) => a === '--add-dir' ? [args[i + 1]] : []), claudeEnv: Object.keys(process.env).filter((k) => /^CLAUDE/.test(k)) }
+    addDirs: args.flatMap((a, i) => a === '--add-dir' ? [args[i + 1]] : []), claudeEnv: Object.keys(process.env).filter((k) => /^CLAUDE/.test(k)),
+    settings: flag('--settings') ?? null, envNames: Object.keys(process.env) }
   fs.appendFileSync(path.join(process.env.HOME, 'fake-checks.jsonl'), `${JSON.stringify(call)}\n`)
-  // The tester's call (src/tester.ts) comes with HQ's browser tools as an MCP server. The stand-in starts no server and no browser: it writes what that server
-  // would have, to the file HQ reads (HQ_TESTER_OUT). A `FAKE-TESTER: <json>` line in the prompt (a test puts it in a criterion's text) is that file's content;
-  // with none, a short try that found nothing. `FAKE-TESTER: hang` never answers, `error` is an API error, `silent` ends without the server having written.
+  // The tester's call (src/tester.ts) and the first-map session (src/firstmap.ts) come with HQ's browser tools as an MCP server. The stand-in starts no server
+  // and no browser: it prints the session's tool calls as Claude Code does with --output-format stream-json (Bug 501: HQ takes what the session reported
+  // from there, never from the server's file): an open, a click and the last call, `done` with a report or `write_map` with a map. A `FAKE-TESTER: <json>` line in
+  // the prompt (a test puts it in a criterion's text) changes that: `report` is done's input, `started: false` (with `why`) is a server whose app didn't start,
+  // whose file says so and whose tools the session can't use. With none, a short try that found nothing, or a one-screen map. `FAKE-TESTER: hang` never
+  // answers, `error` is an API error, `silent` ends without calling done.
   if (flag('--mcp-config')?.includes('"browse"')) {
-    const told = /FAKE-TESTER: (.*)/.exec(prompt)?.[1]?.trim()
+    const told = /FAKE-TESTER: (.*)/.exec(prompt)?.[1]?.trim(), map = /^You write the feature map/.test(flag('--system-prompt') ?? '')
     if (told === 'hang') { setInterval(() => {}, 1000); await new Promise(() => {}) }
     if (told === 'error') { console.log(JSON.stringify({ type: 'result', is_error: true, result: 'API Error: Overloaded' })); process.exit(1) }
-    const clean = { started: true, why: null, actions: [{ tool: 'open', path: '/', ok: true }, { tool: 'click', role: 'button', name: 'Add', ok: true }],
-      report: { tried: ['Opened the start page', 'Pressed Add'], problems: [] } }
-    if (told !== 'silent') fs.writeFileSync(process.env.HQ_TESTER_OUT, JSON.stringify(told ? { ...clean, ...JSON.parse(told) } : clean))
+    const own = told && told !== 'silent' ? JSON.parse(told) : {}, n = { i: 0 }
+    const call = (name, input, answer, isError = false) => {
+      const id = `toolu_fake${++n.i}`
+      console.log(JSON.stringify({ type: 'assistant', message: { content: [{ type: 'tool_use', id, name: `mcp__browse__${name}`, input }] } }))
+      console.log(JSON.stringify({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: id, content: [{ type: 'text', text: answer }], ...(isError ? { is_error: true } : {}) }] } }))
+    }
+    if (own.started === false) { // the server's app didn't start: its file says why, and each tool says so
+      const spec = /'(\{.*\})'\s*$/.exec(JSON.parse(flag('--mcp-config')).mcpServers.browse.args.at(-1) ?? '')?.[1]
+      const out = spec ? JSON.parse(spec.replace(/'\\''/g, "'")).out : null
+      if (out) fs.writeFileSync(out, JSON.stringify({ started: false, why: own.why ?? 'the app didn\'t start', output: null, actions: [], report: null }))
+      call('open', { path: '/' }, `${own.why ?? 'the app didn\'t start'}. There is nothing to try: call done and say so.`, true)
+    } else if (told !== 'silent') {
+      call('open', { path: '/' }, 'Page / "App"\n- button "Add"'); call('click', { role: 'button', name: 'Add' }, 'Page / "App"\n- button "Add"')
+      if (map) call('write_map', { map: own.map ?? '## Start (page)\n- "Add" button: puts an item on the list\n' }, 'Taken. Stop now.')
+      else call('done', own.report ?? { tried: ['Opened the start page', 'Pressed Add'], problems: [] }, 'Recorded. Stop now.')
+    }
     console.log(JSON.stringify({ type: 'result', is_error: false, result: 'Done.', usage: { input_tokens: 19000, output_tokens: 1200 }, duration_ms: 9 })); process.exit(0)
   }
   // The UI tester (src/uitester.ts). Its planning call answers scenarios: `FAKE-PLAN: <json>` in the prompt (a test puts it in a criterion's text), else two.
@@ -55,19 +72,30 @@ if (args.includes('-p')) {
   // finish it. As a browser would, it asks the app for the page when it opens it, and POSTs to /api/add when it clicks (at the address the host gave it).
   // `FAKE-UITEST: <json>` (by scenario id) is what it reports for each; with none, "ok". `hang` never answers; `error` is an API error. `page <name>` (Bug 460)
   // waits for $HOME/<name> before it opens the page, and reports what the app answered as a problem with A1, for a test to see whose app it was shown.
+  // Each browser step's hooks are the ones HQ gave in --settings, run as Claude Code runs a command hook: in a shell, the hook's JSON on its stdin, its answer
+  // on stdout (Bug 486: so what HQ puts in that command is what runs). A scenario that won't start ends the session, after one try at the page, as a real
+  // tester may make: Claude Code runs that step's hooks all the same.
   const uitest = JSON.parse(flag('--mcp-config') ?? '{}').mcpServers?.uitest
   if (uitest) {
-    const told = /FAKE-UITEST: (.*)/.exec(prompt)?.[1]?.trim(), ctrl = JSON.parse(uitest.args[1]).ctrl, page = /^page (\S+)$/.exec(told ?? '')?.[1]
+    const tools = JSON.parse(uitest.args[1]), told = /FAKE-UITEST: (.*)/.exec(prompt)?.[1]?.trim(), ctrl = tools.ctrl, page = /^page (\S+)$/.exec(told ?? '')?.[1]
     if (told === 'error') { console.log(JSON.stringify({ type: 'result', is_error: true, result: 'API Error: Overloaded' })); process.exit(1) }
-    const host = async (what, body) => (await fetch(`http://127.0.0.1:${ctrl}/${what}`, { method: 'POST', body: JSON.stringify(body) })).json()
+    // As the scenario tools do (Bug 516): the run's control token from the file HQ names, its one `name: value` line
+    const [name, ...value] = fs.readFileSync(tools.header, 'utf8').trim().split(':'), headers = { [name]: value.join(':').trim() }
+    const host = async (what, body) => (await fetch(`http://127.0.0.1:${ctrl}/${what}`, { method: 'POST', body: JSON.stringify(body), headers })).json()
+    const hooks = JSON.parse(flag('--settings') ?? '{}').hooks ?? {}
+    const hook = (event, h) => {
+      const c = hooks[event]?.find((m) => new RegExp(m.matcher).test(h.tool_name))?.hooks?.[0]?.command; if (!c) return {}
+      try { return JSON.parse(execFileSync('/bin/sh', ['-c', c], { input: JSON.stringify({ hook_event_name: event, ...h }), encoding: 'utf8' }) || '{}') } catch { return {} }
+    }
     let n = 0, seen = ''
     const tool = async (name, input, answer, act) => { const h = { tool_name: `mcp__browser__browser_${name}`, tool_input: input, tool_use_id: `t${++n}` }
-      const pre = await host('pre', h); if (pre.hookSpecificOutput) return pre.hookSpecificOutput.permissionDecisionReason
+      const pre = hook('PreToolUse', h); if (pre.hookSpecificOutput) return pre.hookSpecificOutput.permissionDecisionReason
       if (act) seen = await act().then((r) => r.text()).catch((e) => `no answer (${e.message})`)
-      await host('post', { ...h, tool_response: [{ type: 'text', text: answer }] }) }
+      hook('PostToolUse', { ...h, tool_response: [{ type: 'text', text: answer }] }) }
     const reports = told && told !== 'hang' && !page ? JSON.parse(told) : {}
     for (const [, id] of prompt.matchAll(/^### (s-\d+)/gm)) {
-      const s = await host('start', { id }); if (!s.ok) break
+      const s = await host('start', { id }).catch(() => ({ ok: false }))
+      if (!s.ok) { await tool('navigate', { url: 'http://localhost/' }, '### Error\nno scenario'); break }
       if (told === 'hang') { setInterval(() => {}, 1000); await new Promise(() => {}) }
       while (page && !fs.existsSync(path.join(process.env.HOME, page))) await new Promise((r) => setTimeout(r, 100))
       await tool('navigate', { url: s.url }, `### Ran Playwright code\n\`\`\`js\nawait page.goto('${s.url}');\n\`\`\`\n### Page\n- Page URL: ${s.url}`, () => fetch(s.url))
@@ -91,6 +119,18 @@ if (args.includes('-p')) {
 }
 const settings = JSON.parse(fs.readFileSync(flag('--settings'), 'utf8'))
 const worktree = flag('--worktree')
+// Workspace trust, as Claude Code 2.1.322 has it (Bug 519): a session starts in a folder it trusts for this session (CLAUDE_CODE_SANDBOXED, as HQ starts
+// its agents) or that has a trust record in ~/.claude.json. Otherwise --worktree won't start at all, and any other session waits at the trust dialog.
+let records = {}; try { records = JSON.parse(fs.readFileSync(path.join(process.env.HOME, '.claude.json'), 'utf8')).projects ?? {} } catch { /* none */ }
+if (!process.env.CLAUDE_CODE_SANDBOXED && records[fs.realpathSync(process.cwd())]?.hasTrustDialogAccepted !== true) {
+  if (worktree) {
+    console.error('Error creating worktree: Workspace trust not yet accepted. Run `claude` once in this directory and accept the trust dialog, then retry with --worktree.')
+    process.exit(1)
+  }
+  console.log(`Accessing workspace:\n${process.cwd()}\nQuick safety check: Is this a project you created or one you trust?`)
+  console.log('❯ 1. Yes, I trust this folder\n  2. No, exit')
+  setInterval(() => {}, 1000); await new Promise(() => {})
+}
 if (worktree) {
   const wt = path.join(process.cwd(), '.claude', 'worktrees', worktree)
   try { execFileSync('git', ['-C', process.cwd(), 'worktree', 'lock', '--reason', `claude session ${worktree} (pid ${process.pid} start ${new Date().toUTCString()})`, wt], { stdio: 'pipe' }) }

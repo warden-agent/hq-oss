@@ -17,8 +17,9 @@ export type Confirmed = 'passed' | 'skipped' | 'not_run' | 'unconfirmed'
 /** What git shows about a finished ticket's changes, for the user to look at: test files it deleted, existing tests it took lines out of, and files it changed
  *  that the TPM didn't expect it to touch. Listed, never refused: each can be right. */
 export type Flags = { tests_deleted: string[]; tests_cut: { file: string; removed: number }[]; outside: string[] }
-/** A finished ticket's record: the map open_pr gave, what git showed then, and (once auto mode has tested it) how each named test did in HQ's run. */
-export type Proof = { at: number; tests: (ProofEntry & { state?: Confirmed })[]; flags: Flags; confirmed_at?: number }
+/** A finished ticket's record: the map open_pr gave, what git showed then, and (once auto mode has tested it) how each named test did in HQ's run. `lines`
+ *  (Bug 495): the lines its changes add and take out, lockfiles aside; none on a record from before HQ counted them. */
+export type Proof = { at: number; tests: (ProofEntry & { state?: Confirmed })[]; flags: Flags; confirmed_at?: number; lines?: number }
 export type Changed = { path: string; status: 'A' | 'M' | 'D'; added: number; removed: number }
 
 export const MAX_CRITERIA = 12
@@ -122,6 +123,11 @@ export const isTestFile = (p: string): boolean => TEST_DIR.test(p) || TEST_NAME.
 /** A lockfile changes whenever its manifest does: not a file outside the plan when the manifest was expected. */
 const LOCK_OF: Record<string, string> = { 'package-lock.json': 'package.json', 'yarn.lock': 'package.json', 'pnpm-lock.yaml': 'package.json', 'uv.lock': 'pyproject.toml',
   'bun.lock': 'package.json', 'bun.lockb': 'package.json', 'poetry.lock': 'pyproject.toml', 'Cargo.lock': 'Cargo.toml', 'go.sum': 'go.mod' }
+/** The lockfiles HQ knows (the keys of LOCK_OF): named in a list of changes, never counted or shown line by line (diffcheck.ts). */
+export const LOCKFILES: readonly string[] = Object.keys(LOCK_OF)
+const isLockfile = (p: string): boolean => LOCKFILES.includes(p.split('/').pop()!)
+/** Bug 495: the lines a ticket's changes add and take out, lockfiles aside (one changes by thousands of lines with a single package). */
+export const changedLines = (changed: Changed[]): number => changed.filter((c) => !isLockfile(c.path)).reduce((n, c) => n + c.added + c.removed, 0)
 const glob = (pattern: string): RegExp => new RegExp(`^${pattern.split('**').map((part) => part.split('*').map((s) => s.replace(/[.+?^${}()|[\]\\]/g, '\\$&')).join('[^/]*')).join('.*')}$`)
 /** Does an entry of the TPM's expected_files cover this path? The path itself, a folder it's in, or a pattern with * (not across folders) or **. */
 export function covers(expected: string, file: string): boolean {

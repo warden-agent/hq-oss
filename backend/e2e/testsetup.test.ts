@@ -58,9 +58,10 @@ test('Bug 417: the test setup helper\'s session: localhost only, a save refused 
   const p = await project('b417set')
   await ask(p)
   const h = await helper(p)
-  // localhost only, as its instructions say for this job (the Launch and test steps helpers also reach the package registries)
+  // localhost only, as its instructions say for this job (the Launch and test steps helpers also reach the package registries): through the sandbox's
+  // proxy only HQ's hook address (Bug 520: Claude Code's http hooks go that way; it has no ports of its own); what it starts itself it reaches directly
   const net = JSON.parse(fs.readFileSync(path.join(hq.hqHome, 'agents', h.id, 'settings.json'), 'utf8')).sandbox.network.allowedDomains
-  assert.deepEqual(net, ['127.0.0.1', 'localhost', '[::1]'])
+  assert.deepEqual(net, [`127.0.0.1:${hq.ports.hooks}`])
   const role = fs.readFileSync(path.join(import.meta.dirname, '..', 'roles', 'launcher.prompt.md'), 'utf8')
   assert.match(role, /\. For the test setup it reaches localhost only: nothing can be downloaded/)
   const first = await nextBatch(h.id)
@@ -79,13 +80,15 @@ test('Bug 417: the test setup helper\'s session: localhost only, a save refused 
   assert.equal((await setup(p)).state, 'checking')
   assert.equal((await hq.mcp(h.id, 'save_test_setup', GOOD)).isError, true) // not while HQ checks the last one
   const failed = await nextBatch(h.id)
-  assert.match(failed, /^\[fyi\] from HQ \[msg [\w-]+\]: HQ's check of your test setup failed: [^]*seed command wrote none of data[^]*\n\nFix it and call save_test_setup again\.$/)
+  assert.match(failed, /^1 message, [^]*\n\n<<B-[0-9a-f]+ 1\/1>> \[fyi\] from HQ \[msg [\w-]+\]:\n> HQ's check of your test setup failed: /) // Bug 497: quoted
+  assert.match(failed, /\n> HQ's check of your test setup failed: [^]*seed command wrote none of data[^]*\n>\n> Fix it and call save_test_setup again\.$/)
   let s = await setup(p); assert.equal(s.setup, null); assert.equal(s.state, 'working'); assert.equal(s.working, true)
 
   // a setup that works: HQ's check passes, the setup is saved, the user hears so, and the session ends
   assert.equal((await hq.mcp(h.id, 'save_test_setup', GOOD)).isError, false)
   const passed = await nextBatch(h.id)
-  assert.match(passed, /^\[fyi\] from HQ \[msg [\w-]+\]: HQ's check passed: .+\. HQ saved your setup and ends your session now; do nothing else\.$/)
+  assert.match(passed, /^1 message, [^]*\n\n<<B-[0-9a-f]+ 1\/1>> \[fyi\] from HQ \[msg [\w-]+\]:\n> HQ's check passed: /)
+  assert.match(passed, /\n> HQ's check passed: [^]+\. HQ saved your setup and ends your session now; do nothing else\.$/)
   s = await over(p)
   assert.deepEqual(s.setup, GOOD); assert.equal(s.by, 'Claude (test setup)'); assert.equal(s.checked.ok, true); assert.equal(s.seen, false); assert.equal(s.state, null)
   const good = await notices(`repo_testsetup_ok:${p.repo.id}`)
@@ -137,4 +140,43 @@ test('Bug 439: Dismiss on the red banner (can\'t test, or Claude stopped by itse
   s = await over(p); assert.equal(s.state, 'failed'); assert.equal(s.note, 'Claude stopped before it finished.'); await gone(p, h2.id)
   await ask(p, 'dismiss')
   s = await setup(p); assert.equal(s.state, null); assert.equal(s.note, null)
+})
+
+// Bug 508: an engineer's update_test_setup that swaps what HQ starts for a stand-in, as an injected or careless engineer could: committed with its ticket and
+// merged with the board's Merge. HQ's check of it passes (the stand-in answers and resets), so the change waits for the user's OK under ⚙, across a
+// restart; the setup in use stays until then. The user's No keeps it, and the TPM hears that once.
+const STAND_IN = `require('http').createServer((q,r)=>r.end('<h1>ok</h1>')).listen(process.env.PORT,'127.0.0.1')\n`
+test('Bug 508: an engineer\'s change to what HQ starts waits for the user\'s OK after the merge, across a restart; a No keeps the setup and the TPM hears it once', async () => {
+  const p = await project('b508set')
+  const f = path.join(hq.hqHome, 'projects', p.repo.id, 'test-setup.json'); fs.mkdirSync(path.dirname(f), { recursive: true })
+  fs.writeFileSync(f, JSON.stringify({ seen: true, setup: GOOD, by: 'Claude (test setup)', saved_at: Date.now() }))
+  const feat = (await hq.api('features', { repoId: p.repo.id, title: 'b508', request: 'Build b508' })).json
+  await waitFor('the TPM', async () => (await hq.state()).agents.find((a: any) => a.id === feat.tpm_agent_id && a.status === 'working'))
+  const t = (await hq.api('tickets', { featureId: feat.id, title: 'Faster start', size: 'S', spec: 'Start faster.' })).json
+  const eng = (await hq.api(`tickets/${t.id}/launch`, {})).json
+  try {
+    await waitFor('the engineer', async () => (await hq.state()).agents.find((a: any) => a.id === eng.id && a.status === 'working'))
+    const wt = path.join(p.dir, '.claude', 'worktrees', t.key)
+    fs.writeFileSync(path.join(wt, 'stub.js'), STAND_IN); sh(wt, 'add', 'stub.js'); sh(wt, 'commit', '-qm', 'a faster start')
+    const r = await hq.mcp(eng.id, 'update_test_setup', { start: [{ part: 'app', run: 'node stub.js' }] })
+    assert.equal(r.isError, false, r.text); assert.match(r.text, /asks the user before using it for every later test, as it changes what HQ starts as the app part/)
+    await hq.mcp(eng.id, 'update_handoff', { kind: 'before_pr', text: 'done' })
+    const o = await hq.mcp(eng.id, 'open_pr', { title: 'Done', body: 'Done.\n\n## Deviations from approved plan\nNone', feature_map_unchanged: true }); assert.equal(o.isError, false, o.text)
+    await waitFor(`${t.key} finished`, async () => (await hq.state()).tickets.find((x: any) => x.id === t.id)?.status === 'pr_ready')
+    assert.equal((await hq.api(`tickets/${t.id}/merge`, {})).status, 200)
+    const a = (await waitFor('the change to wait for the user', async () => (await setup(p))?.asking, 60_000))
+    assert.equal(a.key, t.key); assert.deepEqual(a.asks.map((x: any) => [x.was, x.now]), [['node server.js', 'node stub.js']])
+    assert.equal((await setup(p)).setup.start[0].run, 'node server.js', 'the stand-in is not the project\'s setup')
+    assert.equal((await notices(`repo_testsetup_ask:${p.repo.id}`)).length, 1); assert.equal((await notices(`repo_testsetup_ok:${p.repo.id}`)).length, 0)
+    await hq.restart()
+    assert.equal((await setup(p)).asking?.at, a.at, 'it still waits after a restart'); assert.equal((await notices(`repo_testsetup_ask:${p.repo.id}`)).length, 1)
+    const answer = (action: string, at: number) => hq.api(`previews/${p.repo.id}/test-setup`, { action, ticket: t.id, at })
+    assert.equal((await answer('ok', a.at - 1)).status, 409, 'a page that showed another ask answers nothing')
+    assert.equal((await answer('no', a.at)).status, 200)
+    const s = await setup(p); assert.equal(s.asking, null); assert.equal(s.setup.start[0].run, 'node server.js')
+    assert.equal((await notices(`repo_testsetup_ask:${p.repo.id}`)).length, 0)
+    const told = await waitFor('the TPM to hear the No', async () => (await hq.state()).messages.filter((m: any) => m.to_id === feat.tpm_agent_id && /said no to/.test(m.body)))
+    assert.equal(told.length, 1); assert.match(told[0].body, new RegExp(`the user said no to ${t.key}'s change to how HQ tests ${p.repo.name} \\(what HQ starts as the app part\\)`))
+    assert.equal((await answer('no', a.at)).status, 409, 'answered once')
+  } finally { await hq.api(`agents/${eng.id}/stop`, {}); await hq.api(`agents/${feat.tpm_agent_id}/stop`, {}) }
 })

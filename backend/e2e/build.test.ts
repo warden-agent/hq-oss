@@ -16,9 +16,10 @@ test('Bug 48: the state names the build HQ serves; the page is checked every loa
   try {
     assert.equal((await hq.state()).build, script)
     const token = fs.readFileSync(path.join(hq.hqHome, 'ui-token'), 'utf8').trim(), base = `http://127.0.0.1:${hq.ports.ui}`
-    const page = await fetch(`${base}/?token=${token}`)
+    const link = await fetch(`${base}/?token=${token}`, { redirect: 'manual' }) // Bug 506: the link sets the cookie and goes on without the token
+    const cookie = link.headers.get('set-cookie')!.split(';')[0]!
+    const page = await fetch(`${base}${new URL(link.headers.get('location')!).pathname}`, { headers: { cookie } })
     assert.equal(page.status, 200); assert.equal(page.headers.get('cache-control'), 'no-cache')
-    const cookie = page.headers.get('set-cookie')!.split(';')[0]!
     const js = await fetch(`${base}/assets/${script}`, { headers: { cookie } })
     assert.equal(js.status, 200); assert.equal(js.headers.get('cache-control'), 'public, max-age=31536000, immutable')
     const missing = await fetch(`${base}/assets/index-gone.js`, { headers: { cookie } }) // an old tab's script after a rebuild: the page, not cached

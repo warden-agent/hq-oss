@@ -1,9 +1,10 @@
-// Deterministic repo sync. A repo whose origin is on GitHub is fetched as the HQ GitHub account (gh credential helper with
-// that account's GH_CONFIG_DIR, every other helper cleared) and its local default branch is fast-forwarded when that is safe.
+// Deterministic repo sync. A repo whose origin is on GitHub is fetched as the GitHub account the user chose for HQ (ghaccount.ts: gh's
+// credential helper with that account's GH_CONFIG_DIR, every other helper cleared) and its local default branch is fast-forwarded when
+// that is safe. With no account chosen, it isn't fetched at all, and the result says why (Bug 492).
 // Anything else is a local-only repo: no network. Never destructive: no reset, no checkout, no stash. No DB access here.
 import fs from 'node:fs'
 import path from 'node:path'
-import { execFile } from 'node:child_process'
+import { gitExec } from './gitsafe.ts'
 
 export type SyncResult = {
   kind: 'local' | 'github'; ok: boolean
@@ -11,7 +12,8 @@ export type SyncResult = {
   detail: string; path: string; slug: string | null; remote: string | null; defaultBranch: string; head: string | null
   empty: boolean // the default branch has no files (a new project, or no commits yet)
 }
-export type SyncOpts = { ghConfigDir: string; account: string; fetchUrl?: string /* tests: fetch from here instead of github.com */; timeoutMs?: number }
+/** `ghConfigDir`: the folder gh keeps the account's login in; null: gh's own folder (the user's own login). */
+export type SyncOpts = { ghConfigDir: string | null; account: string; fetchUrl?: string /* tests: fetch from here instead of github.com */; timeoutMs?: number }
 
 type GitOpts = { net?: SyncOpts; allowFail?: boolean }
 class GitError extends Error {
@@ -19,20 +21,23 @@ class GitError extends Error {
   constructor(message: string, stderr: string, timedOut: boolean) { super(message); this.stderr = stderr; this.timedOut = timedOut }
 }
 
+/** The environment that points gh at the account's folder; none for gh's own. */
+export const ghDir = (o: SyncOpts): { GH_CONFIG_DIR?: string } => o.ghConfigDir ? { GH_CONFIG_DIR: o.ghConfigDir } : {}
 export function git(cwd: string, args: string[], o: GitOpts = {}): Promise<string> {
-  const pre = ['-c', 'core.hooksPath=/dev/null']
+  const pre: string[] = [] // gitsafe.ts adds the hardening
   if (o.net) pre.push('-c', 'credential.helper=', '-c', 'credential.helper=!gh auth git-credential')
-  const env = o.net ? { ...process.env, GH_CONFIG_DIR: o.net.ghConfigDir, GIT_TERMINAL_PROMPT: '0', GCM_INTERACTIVE: 'never' } : process.env
-  return new Promise((resolve, reject) => execFile('git', [...pre, ...args], { cwd, env, timeout: o.net ? (o.net.timeoutMs ?? 60_000) : 30_000 }, (err, out, errOut) => {
+  const env = o.net ? { ...process.env, ...ghDir(o.net), GIT_TERMINAL_PROMPT: '0', GCM_INTERACTIVE: 'never' } : process.env
+  return new Promise((resolve, reject) => gitExec([...pre, ...args], { cwd, env, timeout: o.net ? (o.net.timeoutMs ?? 60_000) : 30_000 }, (err, out, errOut) => {
     if (err) reject(new GitError(String(errOut || err.message).trim(), String(errOut ?? ''), (err as { killed?: boolean }).killed === true)); else resolve(out.trim())
   }))
 }
 const tryGit = (cwd: string, args: string[]): Promise<string> => git(cwd, args).catch(() => '')
 
-/** `owner/repo` for a github.com remote URL (https, scp-style ssh, ssh://), else null. */
+/** `owner/repo` for a github.com remote URL (https, scp-style ssh, ssh://), else null. Bug 526: never `.` or `..` for either (GitHub has no such names,
+ *  and the slug goes into API paths: `repos/<slug>/pulls`). */
 export function parseGithubRemote(url: string): string | null {
   const m = /^(?:https?:\/\/(?:[^@/]+@)?github\.com\/|git@github\.com:|ssh:\/\/git@github\.com(?::\d+)?\/)([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+?)(?:\.git)?\/?$/.exec(url.trim())
-  return m ? `${m[1]}/${m[2]}` : null
+  return m && ![m[1], m[2]].some((x) => x === '.' || x === '..') ? `${m[1]}/${m[2]}` : null
 }
 
 export function explain(e: unknown, slug: string, account: string): string {
@@ -75,7 +80,8 @@ export async function findRepos(p: string): Promise<RepoCandidate[]> {
 
 /** No files at `commit` (or no commit at all). */
 const noFiles = async (root: string, commit: string | null): Promise<boolean> => !commit || (await tryGit(root, ['ls-tree', '--name-only', commit])) === ''
-export async function syncCheckout(p: string, o: SyncOpts): Promise<SyncResult> {
+/** `o`: null when no GitHub account is set for HQ: a GitHub repo then isn't fetched, and `noAccount` says why. */
+export async function syncCheckout(p: string, o: SyncOpts | null, noAccount = 'no GitHub account is set for HQ'): Promise<SyncResult> {
   const root = await repoRoot(p)
   const origin = await tryGit(root, ['remote', 'get-url', 'origin'])
   const slug = parseGithubRemote(origin)
@@ -84,6 +90,7 @@ export async function syncCheckout(p: string, o: SyncOpts): Promise<SyncResult> 
     const head = await tryGit(root, ['rev-parse', '--verify', '--quiet', 'HEAD']) || null
     return { kind: 'local', ok: true, status: 'local', detail: origin ? `Local only (origin ${origin} is not GitHub); nothing to pull` : 'Local only (no GitHub remote); nothing to pull', path: root, slug: null, remote: null, defaultBranch: branch, head, empty: await noFiles(root, head) }
   }
+  if (!o) return { kind: 'github', ok: false, status: 'error', detail: noAccount, path: root, slug, remote: `https://github.com/${slug}.git`, defaultBranch: 'main', head: null, empty: false }
   const url = o.fetchUrl ?? `https://github.com/${slug}.git`
   const base = { kind: 'github' as const, path: root, slug, remote: url }
   let branch: string

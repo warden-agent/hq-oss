@@ -26,17 +26,25 @@ export const setupShape = {
 const setupSchema = z.object(setupShape)
 export type TestSetup = z.infer<typeof setupSchema> & { limits?: { slow_factor?: number; slow_gap_ms?: number; label_ms?: Record<string, number> } }
 
+/** Bug 508: an engineer's change, as it waits for the user's OK once its ticket merged and HQ's check of it passed on the merged code: whose it is, the
+ *  setup it would replace (`was`) and the one HQ checked (`setup`), and what changes in words (`asks`). */
+export type SetupAsk = { ticket_id: string; key: string; engineer: string | null; change: Partial<TestSetup>; was: TestSetup; setup: TestSetup; asks: SetupDiff[]
+  at: number; scenario: string | null }
 /** What HQ keeps per project: the setup in use, when and by whom it was saved and checked, the helper working on it, and the changes engineers made on
  *  tickets not merged yet (applied when each one merges). `seen`: the user has seen this setup (it's shown to them once). */
 export type SetupFile = {
   setup: TestSetup | null; saved_at: number | null; by: string | null; checked: { ok: boolean; at: number; why: string | null; scenario: string | null } | null; seen: boolean
   job: { agent_id: string; worktree: string; saves: number; state: 'working' | 'checking'; started_at: number } | null
   ended: { state: 'cant_test' | 'failed'; note: string; at: number } | null
-  pending: Record<string, { key: string; setup: Partial<TestSetup>; at: number }>
-  /** Changes whose tickets merged, waiting for HQ's check (oldest first). */
-  merged: { ticket_id: string; key: string; setup: Partial<TestSetup>; at: number }[]
+  /** `by`: the engineer who proposed it (Bug 508: the user is told whose change it is). */
+  pending: Record<string, { key: string; setup: Partial<TestSetup>; at: number; by?: string | null }>
+  /** Changes whose tickets merged, waiting for HQ's check (oldest first). `ok`: the user OK'd this very change already (setupKey), on a setup that changed
+   *  before HQ could save it: checked again on the new one, it isn't asked about twice. */
+  merged: { ticket_id: string; key: string; setup: Partial<TestSetup>; at: number; by?: string | null; ok?: string }[]
+  /** Bug 508: the merged change that waits for the user's OK. The queue behind it waits too: each change is checked on top of the one before. */
+  asking: SetupAsk | null
 }
-const blank = (): SetupFile => ({ setup: null, saved_at: null, by: null, checked: null, seen: false, job: null, ended: null, pending: {}, merged: [] })
+const blank = (): SetupFile => ({ setup: null, saved_at: null, by: null, checked: null, seen: false, job: null, ended: null, pending: {}, merged: [], asking: null })
 export const setupFile = (repoId: string): string => path.join(PATHS.projects, repoId, 'test-setup.json')
 export function readSetup(repoId: string): SetupFile {
   try { return { ...blank(), ...JSON.parse(fs.readFileSync(setupFile(repoId), 'utf8')) as Partial<SetupFile> } } catch { return blank() }
@@ -72,13 +80,48 @@ export function checkSetup(input: unknown, recipe: Recipe, root: string): { setu
   const eps = new Set<string>(); for (const e of s.endpoints) { const k = `${e.method} ${e.path}`; if (eps.has(k)) return { error: `endpoints: ${k} is listed twice` }; eps.add(k) }
   return { setup: s }
 }
-/** An engineer's change on top of the setup in use: the fields they gave replace those fields. */
-export const mergeSetup = (base: TestSetup, change: Partial<TestSetup>): TestSetup => ({ ...base, ...Object.fromEntries(Object.entries(change).filter(([, v]) => v !== undefined)) })
+/** The fields of the setup an engineer may change (update_test_setup): never `notes` or HQ's own `limits`. */
+export const CHANGEABLE = ['start', 'snapshot', 'seed', 'endpoints'] as const
+/** An engineer's change on top of the setup in use: the fields they gave replace those fields. Only the ones they may change (CHANGEABLE): a change saved
+ *  before HQ kept only those can't carry others in. */
+export const mergeSetup = (base: TestSetup, change: Partial<TestSetup>): TestSetup =>
+  ({ ...base, ...Object.fromEntries(Object.entries(change).filter(([k, v]) => v !== undefined && (CHANGEABLE as readonly string[]).includes(k))) })
+/** A change as one string, for "the user OK'd this very change". */
+export const setupKey = (change: Partial<TestSetup>): string => JSON.stringify(CHANGEABLE.map((k) => change[k] ?? null))
 
-/** What the preview pane shows about testing. */
+/** Bug 508: one difference between the setup in use and a changed one that waits for the user's OK. `what`: what it is about, in words; `was`/`now`: each
+ *  side as the user reads it (null: none); `less`: HQ's checks would see less of the app with it (the dangerous direction, said in the question). */
+export type SetupDiff = { what: string; was: string | null; now: string | null; less: boolean }
+const KIND_RANK = { instant: 0, normal: 1, heavy: 2 } as const
+/** Bug 508: the differences between the setup in use (`was`) and a changed one (`now`) that HQ doesn't take without the user's OK. A change to what is
+ *  started, built or seeded always asks: HQ's check proves only that something answers on the port and resets, so a stub would pass it and blind the UI
+ *  tester and the backend checker for every later ticket. So does anything that makes them see less: a data path HQ no longer copies, an endpoint dropped
+ *  or given a looser kind (a slow call there is flagged later or never). Taken without asking (an empty list): an unchanged setup, more data paths, more
+ *  endpoint labels or stricter kinds, other notes. */
+export function setupAsks(was: TestSetup, now: TestSetup): SetupDiff[] {
+  const out: SetupDiff[] = [], parts = [...new Set([...was.start, ...now.start].map((x) => x.part))]
+  for (const part of parts) {
+    const a = was.start.find((x) => x.part === part), b = now.start.find((x) => x.part === part)
+    if ((a?.build ?? null) !== (b?.build ?? null)) out.push({ what: `how the ${part} part is built for tests`, was: a?.build ?? null, now: b?.build ?? null, less: false })
+    if ((a?.run ?? null) !== (b?.run ?? null)) out.push({ what: `what HQ starts as the ${part} part`, was: a?.run ?? null, now: b?.run ?? null, less: !b })
+  }
+  if (was.seed !== now.seed) out.push({ what: 'the seed (the test data HQ writes before each start)', was: was.seed, now: now.seed, less: false })
+  const norm = (p: string): string => p.replace(/\/+$/, ''), keep = new Set(now.snapshot.map(norm)), gone = was.snapshot.filter((p) => !keep.has(norm(p)))
+  if (gone.length) out.push({ what: 'the data HQ copies after every step and puts back for a reset', was: was.snapshot.join(', '), now: now.snapshot.join(', '), less: true })
+  const key = (e: { method: string; path: string }): string => `${e.method} ${e.path}`, eps = new Map(now.endpoints.map((e) => [key(e), e]))
+  for (const e of was.endpoints) {
+    const n = eps.get(key(e))
+    if (!n) out.push({ what: `the endpoint ${key(e)}`, was: e.kind, now: null, less: true })
+    else if (KIND_RANK[n.kind] > KIND_RANK[e.kind]) out.push({ what: `the kind of work ${key(e)} does (a slow call is flagged later)`, was: e.kind, now: n.kind, less: true })
+  }
+  return out
+}
+
+/** What the preview pane shows about testing. `asking` (Bug 508): the merged change that waits for the user's OK. */
 export function setupView(repoId: string): { setup: TestSetup | null; saved_at: number | null; by: string | null; checked: SetupFile['checked']; seen: boolean
-  working: boolean; state: string | null; note: string | null; helper_agent_id: string | null; pending: string[]; checking: string[] } {
+  working: boolean; state: string | null; note: string | null; helper_agent_id: string | null; pending: string[]; checking: string[]; asking: SetupAsk | null } {
   const f = readSetup(repoId)
   return { setup: f.setup, saved_at: f.saved_at, by: f.by, checked: f.checked, seen: f.seen, working: !!f.job, state: f.job?.state ?? f.ended?.state ?? null,
-    note: f.ended?.note ?? null, helper_agent_id: f.job?.agent_id ?? null, pending: Object.values(f.pending).map((p) => p.key), checking: f.merged.map((m) => m.key) }
+    note: f.ended?.note ?? null, helper_agent_id: f.job?.agent_id ?? null, pending: Object.values(f.pending).map((p) => p.key), checking: f.merged.map((m) => m.key),
+    asking: f.asking }
 }

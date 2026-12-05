@@ -4,7 +4,7 @@
 // hooks off.
 import fs from 'node:fs'
 import path from 'node:path'
-import { execFile } from 'node:child_process'
+import { gitExec } from './gitsafe.ts'
 import { git } from './reposync.ts'
 
 export type MergeResult = { ok: true; sha: string; already: boolean } | { ok: false; why: string; conflicts?: string[] }
@@ -73,7 +73,7 @@ export async function combinedCommit(repoPath: string, base: string, branch: str
 /** `git merge-tree --write-tree`: the merged tree (exit 0), or the conflicted files (exit 1, after the tree's id; a bad ref also
  *  exits 1, with no tree). Touches no checkout. */
 export function mergeTree(repoPath: string, a: string, b: string): Promise<{ tree: string } | { conflicts: string[] } | { error: string }> {
-  return new Promise((resolve) => execFile('git', ['-c', 'core.hooksPath=/dev/null', 'merge-tree', '--write-tree', '--name-only', '--no-messages', a, b], { cwd: repoPath }, (err, out, errOut) => {
+  return new Promise((resolve) => gitExec(['merge-tree', '--write-tree', '--name-only', '--no-messages', a, b], { cwd: repoPath }, (err, out, errOut) => {
     const lines = String(out).split('\n'); const code = err ? (err as { code?: number }).code : 0
     if (code === 0) resolve({ tree: lines[0]!.trim() })
     else if (code === 1 && /^[0-9a-f]{40,64}$/.test(lines[0]!.trim())) resolve({ conflicts: [...new Set(lines.slice(1).map((l) => l.trim()).filter(Boolean))] })

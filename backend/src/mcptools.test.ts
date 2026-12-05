@@ -25,7 +25,7 @@ after(() => { srv.close(); srv.closeAllConnections(); fs.rmSync(root, { recursiv
 let n = 0
 /** An agent's row with the hash of a token of its own, as a launch leaves it (agents.ts). Returns the token. */
 function agent(role: Role): string {
-  const id = `${role}-${++n}`, token = `token-of-${id}`
+  const id = `${role}-${++n}`, token = `token-of-${id}`.padEnd(32, '_') // a token's shape (newToken's): HQ looks up no other (Bug 513)
   run(`INSERT INTO agents(id, role, model_alias, tmux_session, cwd, token_hash, status, in_plan_mode, started_at, last_event_at)
     VALUES (?, ?, 'sonnet', ?, '/tmp', ?, 'working', 0, 1, 1)`, id, role, `hq-${id}`, sha(token))
   return token

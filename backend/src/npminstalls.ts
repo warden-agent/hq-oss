@@ -16,7 +16,8 @@ const VALUED = new Set(['--prefix', '-C', '--loglevel', '--cache', '--registry',
 /** Words in front of a command that still run it: `env`, `command`, `exec`, `time`, `nohup`, shell keywords. */
 const WRAPPERS = new Set(['env', 'command', 'exec', 'time', 'nohup', 'then', 'do', 'else', '!', '{'])
 
-type Word = { text: string; plain: boolean } // plain: no unquoted $, `, ~ or glob in it (its text is what the shell passes)
+// plain: no unquoted $, `, ~, glob, brace or redirection (< >) in it: its text is what the shell passes, as one word (Bug 499: `>` and `{` too)
+export type Word = { text: string; plain: boolean }
 type Token = Word | { op: string }
 
 /** Words and operators (&& || ; | & newline ( )), with quotes and backslashes taken off the words. */
@@ -38,9 +39,18 @@ function tokens(cmd: string): Token[] {
     if (two === '&>' || (c === '&' && /[<>]$/.test((w as Word | null)?.text ?? ''))) { add(c); continue } // a redirect (2>&1, &>log), not an operator
     if (two === '&&' || two === '||') { end(); out.push({ op: two }); i++; continue }
     if (';|&\n()'.includes(c)) { end(); out.push({ op: c }); continue }
-    add(c, !/[$`*?[]/.test(c) && !(c === '~' && !w))
+    add(c, !/[$`*?[<>{}]/.test(c) && !(c === '~' && !w))
   }
   end(); return out
+}
+/** Bug 499: a shell line as its simple commands, each word by word as typed (VAR=value words, `cd`, `env` and the like still in it), and every operator
+ *  between them (&& || ; | & newline ( )). For a check that lets through only lines it can read whole: one with an operator it doesn't allow, or a word
+ *  that isn't plain, it refuses. */
+export function shellLine(cmd: string): { cmds: Word[][]; ops: string[] } {
+  const cmds: Word[][] = [], ops: string[] = []; let cur: Word[] = []
+  for (const t of tokens(cmd)) { if ('text' in t) { cur.push(t); continue } ops.push(t.op); if (cur.length) cmds.push(cur); cur = [] }
+  if (cur.length) cmds.push(cur)
+  return { cmds, ops }
 }
 
 /** One simple command of a shell line: what runs (`head`, `args`), the VAR=value words in front of it, and the folder it runs in

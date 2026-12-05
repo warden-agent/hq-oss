@@ -5,6 +5,7 @@ import { getAgent } from './agents.ts'
 import { getFeature, getRepo, getTicket } from './records.ts'
 import { behindWords } from './heavy.ts'
 import { changedWords, unseenWords } from './hqcheckrules.ts'
+import { PROTECTED } from './protectedrules.ts'
 
 export type EventLine = { id: number; at: number; agentId: string | null; text: string }
 
@@ -22,6 +23,13 @@ const BG_WHY: Record<string, string> = { done: 'it finished', gone: 'its process
 /** Bug 289: what an agent still waits on once its turn ended (hooks.ts stillOn: "Subagent: …" or bgruns.ts "Waiting on: …"), after its turn's line. */
 const still = (on: unknown): string => { const s = one(on, 120); if (!s) return ''
   return s.startsWith('Waiting on: ') ? ` · still waiting on ${s.slice(12)}` : s.startsWith('Subagent: ') ? ` · its helper still runs: ${s.slice(10)}` : ` · still: ${s}` }
+/** Bug 494: the names of the user's shell environment an agent started without (agents.ts), so a tool that fails for want of one has its reason here.
+ *  Names only, never values; all of them (the agent has the same list in HQ_ENV_HELD). */
+export function heldWords(held: unknown): string {
+  const names = Array.isArray(held) ? held.filter((n): n is string => typeof n === 'string') : []
+  if (!names.length) return ''
+  return ` · without ${names.length > 1 ? 'these settings' : 'this setting'} from your shell: ${names.join(', ')}. To pass one on, start HQ with HQ_AGENT_ENV=<name> (see the README)`
+}
 const VERDICT: Record<string, string> = { approve: 'approved', revise: 'sent back to revise', reject: 'rejected' }
 const one = (v: unknown, n = 140): string => { const s = String(v ?? '').replace(/\s+/g, ' ').trim(); return s.length > n ? s.slice(0, n) + '…' : s }
 /** A field of a tool's input. hooks.ts keeps the input as JSON cut at 300 characters, so it often won't parse: then the field is read up to the cut. */
@@ -57,9 +65,14 @@ function toolLine(tool: string, input: unknown): string {
 /** A prompt: HQ's message batches read as messages, without their ids. */
 function prompt(t: string): string {
   const m = /^HQ message batch [\w-]+:\s*([\s\S]*)/.exec(t)
-  return m ? `Messages: ${one(m[1]!.replace(/ ?\[msg [\w-]+\]/g, ''), 300)}` : `Got a prompt: ${one(t, 300)}`
+  if (!m) return `Got a prompt: ${one(t, 300)}`
+  // Bug 497: without the batch's count line, its headers' marks and the "> " before each line of a message (older batches have none of these)
+  const mark = /<<([\w-]+) 1\/\d+>>/.exec(m[1]!)?.[1], body = mark ? m[1]!.slice(m[1]!.indexOf(`<<${mark} 1/`)) : m[1]!
+  const plain = mark ? body.replace(new RegExp(`<<${mark} \\d+/\\d+>> ?`, 'g'), '').replace(/^> ?/gm, '').replace(/\]: > /g, ']: ') : body
+  return `Messages: ${one(plain.replace(/ ?\[msg [\w-]+\]/g, ''), 300)}`
 }
 const keyOf = (id: unknown, key?: unknown): string => String(key ?? '') || (getTicket(String(id ?? ''))?.key ?? 'its ticket')
+const kindName = (k: unknown): string => PROTECTED.find((x) => x.allowAs === k)?.name ?? String(k ?? 'protected files')
 /** The default branch of the ticket's project (Bug 210: not always main); "main" once the ticket is gone. */
 const baseOf = (id: unknown): string => getRepo(getFeature(getTicket(String(id ?? ''))?.feature_id ?? '')?.repo_id ?? '')?.default_branch ?? 'main'
 const nameOf = (id: unknown): string => { const a = getAgent(String(id ?? '')); return a?.display_name ?? (id === 'user' ? 'you' : String(id ?? 'someone')) }
@@ -135,7 +148,7 @@ export function eventLine(kind: string, payload: Record<string, unknown>): strin
     case 'launch.run_answered': return `HQ's run of its steps answered${p.url ? ` at ${one(p.url)}` : ''}` // Bug 360: what launch_ok may confirm, kept
     case 'launch.run_restarted': return 'The app was started again during the first run of the steps you OK\'d: HQ tells it how the new run goes' // Bug 361
     case 'launch.run_resumed': return `HQ restarted during the first run of the steps you OK'd: ${p.again ? 'it runs them again' : 'it picks that run up again'}` // Bug 351
-    case 'agent.launched': return `Started${p.model ? ` (${p.model})` : ''}`
+    case 'agent.launched': return `Started${p.model ? ` (${p.model})` : ''}${heldWords(p.held)}`
     case 'agent.stopped': return p.reason === 'user' ? 'You stopped it' : `Stopped${p.reason ? `: ${one(p.reason, 100)}` : ''}` // Bug 417: the Agent tab's Stop
     case 'agent.lost': return 'Its terminal is gone'
     case 'agent.interrupted': return p.why === 'not_acked' ? "Interrupted: it didn't take HQ's messages" : 'Interrupted (Escape)'
@@ -174,7 +187,7 @@ export function eventLine(kind: string, payload: Record<string, unknown>): strin
     case 'gate.review_superseded': return `Its plan${p.round ? ` (round ${p.round})` : ''} was replaced by a newer one${p.by ? ` (round ${p.by})` : ''}`
     case 'gate.plan_before_change': return `Its plan${p.round ? ` (round ${p.round})` : ''} was written before it read the change to its spec: approving it still leaves a new plan to come` // Bug 371
     case 'gate.user_override': return 'Its plan was approved in its terminal\'s menu, not through HQ'
-    case 'gate.plan_file_write_failed': return `HQ couldn't write the approved plan into its plan file: ${one(p.error)}`
+    case 'gate.plan_file_write_failed': return `HQ couldn't write the approved plan into its plan file: ${one(p.error)}` // events from before Bug 514
     case 'testcmd.refused': return `Claude Code refused the project's test command for it${p.cmd ? `: ${one(p.cmd, 100)}` : ''}`
     case 'testcmd.runs_again': return 'Ran the project\'s test command: Claude Code lets engineers run it again'
     case 'auto.test_changed': return `HQ made its test command the project's: ${one(p.now, 100)}${p.left_out ? ` (it leaves out: ${one(p.left_out, 100)})` : ''}`
@@ -186,13 +199,22 @@ export function eventLine(kind: string, payload: Record<string, unknown>): strin
     // Bug 411: the test steps helper
     case 'teststeps.helper_started': return `Started working out how HQ tests the project${p.install ? `: HQ's own install step (${one(p.install, 80)}) failed` // Bug 416
       : p.why === 'gap' ? ': its test steps left some tests out' : p.why === 'again' ? ' again' : ''}`
-    case 'teststeps.saved': return `Saved test steps${Number(p.saves) > 1 ? ` (save ${p.saves})` : ''}: HQ is running them in its sandbox`
+    case 'teststeps.saved': return `Saved test steps${Number(p.saves) > 1 ? ` (save ${p.saves})` : ''}: ${Array.isArray(p.asks) && p.asks.length // Bug 499
+      ? `HQ runs them only once you OK ${list((p.asks as { cmd?: unknown }[]).map((a) => one(a.cmd, 60)))}` : 'HQ is running them in its sandbox'}`
+    case 'teststeps.approved': return `You OK'd ${list(Array.isArray(p.cmds) ? p.cmds.map((c) => one(c, 60)) : p.cmds)}: HQ runs ${p.saved ? 'the saved' : 'Claude\'s'} test steps with it`
+    case 'teststeps.refused': return `You said no to ${list(Array.isArray(p.cmds) ? p.cmds.map((c) => one(c, 60)) : p.cmds)}: Claude tries other test steps`
     case 'teststeps.checked': return `HQ's check of the test steps passed: ${one(p.cmd, 160)}`
     case 'teststeps.helper_done': return p.state === 'cant' ? `Done with the test steps: it says HQ can't run this project's tests${p.note ? `: ${one(p.note, 100)}` : ''}`
       : p.by === 'user' ? `Done with the test steps: ${YOU_STOPPED}` // Bug 417
         : p.state === 'failed' ? `Done with the test steps, with none that pass in HQ's sandbox${p.note ? `: ${one(p.note, 100)}` : ''}` : 'Done with the test steps'
     case 'teststeps.not_started': return `HQ couldn't start Claude on the test steps${p.error ? `: ${one(p.error, 120)}` : ''}`
     case 'testsetup.change_proposed': return `Proposed a change to how HQ tests the app${p.ticket ? `, with ${p.ticket}` : ''}`
+    // Bug 508: a merged change that asks the user, on its ticket's engineer's tab
+    case 'testsetup.change_asks': return `HQ checked ${keyOf(p.ticket, p.key)}'s change to how HQ tests the app on the merged code; it waits for your OK`
+      + `${Array.isArray(p.asks) && p.asks.length ? ` (it changes ${list(p.asks.map((x) => one(x, 80)))})` : ''}`
+    case 'testsetup.change_approved': return `You OK'd ${keyOf(p.ticket, p.key)}'s change to how HQ tests the app: HQ uses it from now on`
+    case 'testsetup.change_refused': return `You said no to ${keyOf(p.ticket, p.key)}'s change to how HQ tests the app: HQ keeps the setup it had`
+    case 'testsetup.change_ended': return `${keyOf(p.ticket, p.key)}'s change to how HQ tests the app ended unused: ${one(p.why, 100)}`
     // Bug 398 (and 389): `adopted`, a session the last backend started and went down before recording: HQ took it over after its restart
     case 'ticket.launched': return `${p.fix ? 'Back on' : 'Started on'} ${keyOf(p.ticket, p.key)}${p.adopted ? ' (HQ restarted as it started; it took this session over)' : ''}`
     case 'ticket.resumed': return `Picked up ${keyOf(p.ticket, p.key)} again`
@@ -205,6 +227,11 @@ export function eventLine(kind: string, payload: Record<string, unknown>): strin
     case 'ticket.merged': return `${keyOf(p.ticket, p.key)} is in ${baseOf(p.ticket)}`
     case 'ticket.merge_refused': return `HQ didn't merge ${keyOf(p.ticket, p.key)}${p.why ? `: ${one(p.why, 100)}` : ''}`
     case 'ticket.fix_tests': return cameBack(p)
+    // Bug 487: protected files (protectedpaths.ts), and the user's Allow of a kind of them for one ticket
+    case 'ticket.protected_refused': return `HQ didn't ${p.doing === 'merge' ? 'merge' : p.doing === 'pr' ? 'open a PR for' : 'push or merge'} ${keyOf(p.ticket, p.key)}: its branch `
+      + `changes files HQ protects (${Array.isArray(p.files) ? one((p.files as unknown[]).map(String).join(', '), 200) : 'files'})`
+    case 'ticket.protected_allowed': return `You allowed ${keyOf(p.ticket, p.key)} to change ${kindName(p.kind)}`
+    case 'ticket.protected_taken_back': return `You took back ${keyOf(p.ticket, p.key)}'s leave to change ${kindName(p.kind)}`
     // "Have HQ test this" (hqcheck.ts): the user's check of a ticket, with auto mode off
     case 'check.started': return `You had HQ test ${keyOf(p.ticket, p.key)}`
     case 'check.ended': return p.state === 'pass' ? `HQ's test of ${keyOf(p.ticket, p.key)}: everything passed`

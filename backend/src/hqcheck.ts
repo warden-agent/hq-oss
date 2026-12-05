@@ -246,14 +246,15 @@ async function runCheck(t0: Ticket, repo: Repo, c: HqCheck, own: { stop: AbortCo
           output: ranTests?.output ?? '', signal }).finally(() => page.over())
         if (got === 'stopped' || signal.aborted) return stopped()
         d = { ...got, sha: c.sha }; setTicket(t0.id, { diff_check: JSON.stringify(d) })
-        if (got.state !== 'unchecked') c.read_tokens = got.tokens
+        if (got.state === 'ok' || got.state === 'sent_back') c.read_tokens = got.tokens
       }
-      if (d.state === 'sent_back') {
+      if (d.state === 'sent_back' || d.state === 'parked') { // parked (Bug 495): auto mode's read of this very commit, after its send-back, found these
         step({ kind: 'read', state: 'fail', words: `It found ${d.findings.length === 1 ? 'a problem' : `${d.findings.length} problems`}.`,
           lines: d.findings.map((f) => ({ text: `${f.about}: ${f.problem}`, tone: 'bad' as const })) })
         return end('fail', undefined, fix({ test: ranTests?.test ?? '', review: true, earlier: '', output: readReport(d.findings) }))
       }
-      step(d.state === 'ok' ? { kind: 'read', state: 'pass', words: 'It found nothing wrong.' } : { kind: 'read', state: 'skipped', words: `Not read: ${d.error}.`, trouble: true })
+      step(d.state === 'ok' ? { kind: 'read', state: 'pass', words: 'It found nothing wrong.' }
+        : { kind: 'read', state: 'skipped', words: `Not read: ${d.state === 'unchecked' ? d.error : d.why.join('; ')}.`, trouble: true })
     }
     // 5. The UI tester on this ticket's screens, in a checkout of it merged into main
     if (signal.aborted) return stopped()

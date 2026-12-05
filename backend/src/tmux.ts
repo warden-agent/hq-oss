@@ -31,10 +31,41 @@ export function tmux(...args: string[]): Promise<string> {
   })
 }
 export async function hasSession(name: string): Promise<boolean> { try { await tmux('has-session', '-t', name); return true } catch { return false } }
+/** Bug 538: `command` is a POSIX shell line, run by /bin/sh. Given as one word, tmux hands it to the server's `default-shell` (the user's tmux.conf may
+ *  name csh, fish or nushell: csh refuses `2>&1`, a shell that isn't POSIX at all runs none of it), so it goes as /bin/sh's own words, which tmux
+ *  runs as they are. Hooks (setHook's run-shell) ran in /bin/sh whatever default-shell said (tmux 3.8), and hold plain words only (Bug 526). */
+export const SH = (command: string): string[] => ['/bin/sh', '-c', command]
 export async function newSession(name: string, command: string, opts: { cwd: string; cols?: number; rows?: number }): Promise<void> {
   // remain-on-exit in the same call: set a moment later, a command that dies at once takes its output with it
-  await tmux('new-session', '-d', '-s', name, '-x', String(opts.cols ?? 220), '-y', String(opts.rows ?? 50), '-c', opts.cwd, command, ';', 'set-option', '-t', name, 'remain-on-exit', 'on')
+  await tmux('new-session', '-d', '-s', name, '-x', String(opts.cols ?? 220), '-y', String(opts.rows ?? 50), '-c', opts.cwd, ...SH(command), ';', 'set-option', '-t', name,
+    'remain-on-exit', 'on')
   await tmux('set-option', '-t', name, 'window-size', 'latest').catch(() => {})
+}
+/** Bug 494: the names of the environment a new pane in session `name` starts with, as tmux gives it: the server's own (`-g`, the environment it was
+ *  started in), with the session's over it (what tmux copied from the client that made it, `update-environment`; `unset` takes one out). Names only:
+ *  no value leaves here. Empty when tmux can't say. */
+export async function paneEnvNames(name: string): Promise<string[]> {
+  const names = new Set<string>()
+  for (const out of [await tmux('show-environment', '-s', '-g').catch(() => ''), await tmux('show-environment', '-s', '-t', name).catch(() => '')]) {
+    for (const [n, set] of shellEnvNames(out)) { if (set) names.add(n); else names.delete(n) }
+  }
+  return [...names]
+}
+/** `show-environment -s` output (`NAME="value"; export NAME;` with `"`, `\\`, `$` and backquotes escaped, a value may span lines; `unset NAME;`) as
+ *  [name, set] pairs, read quote by quote: a line inside a value that looks like a setting is part of the value. */
+export function shellEnvNames(text: string): [string, boolean][] {
+  const out: [string, boolean][] = []
+  for (let i = 0; i < text.length;) {
+    const rest = text.slice(i), unset = /^unset ([A-Za-z_]\w*);\n?/.exec(rest), set = /^([A-Za-z_]\w*)="/.exec(rest)
+    if (unset) { out.push([unset[1]!, false]); i += unset[0].length; continue }
+    if (!set) { const nl = text.indexOf('\n', i); i = nl < 0 ? text.length : nl + 1; continue } // not a shape tmux writes: skipped
+    let j = i + set[0].length
+    while (j < text.length && text[j] !== '"') j += text[j] === '\\' ? 2 : 1
+    const tail = new RegExp(`^"; export ${set[1]};\\n?`).exec(text.slice(j))
+    if (tail) out.push([set[1]!, true])
+    i = tail ? j + tail[0].length : (text.indexOf('\n', j) < 0 ? text.length : text.indexOf('\n', j) + 1)
+  }
+  return out
 }
 export async function killSession(name: string): Promise<void> { await tmux('kill-session', '-t', name).catch(() => {}) }
 /** `styled`: with its styles (`-e`), as visiblePaneStyled below. */
@@ -58,8 +89,15 @@ export async function visiblePane(name: string): Promise<string> { return tmux('
 export async function visiblePaneStyled(name: string): Promise<string> { return tmux('capture-pane', '-e', '-p', '-t', name).catch(() => '') }
 export async function paneHash(name: string): Promise<string> { return createHash('sha1').update(await capturePane(name, 80)).digest('hex') }
 export async function clientPids(name: string): Promise<number[]> { const out = await tmux('list-clients', '-t', name, '-F', '#{client_pid}').catch(() => ''); return out.split('\n').map(Number).filter((n) => n > 0) }
+/** Bug 488: control characters (C0, DEL, C1). Typed with `send-keys -l` they act as keys, not text: seen on 2.1.322, a piece that ends in a CR
+ *  (or Ctrl-C) is Enter (or clears the box), a lone Ctrl-U clears the line, two Ctrl-C end the session. So a CR placed at a piece's end sent
+ *  the line so far and let the next piece start a fresh one, `!` included. Tabs and line breaks are among them. */
+export const CONTROL_CHARS = /[\x00-\x1f\x7f-\x9f]/g
+/** Text to type as keystrokes: every control character a space. Everything else (accents, emoji, CJK) is left as it is. */
+export const typeable = (text: string): string => text.replace(CONTROL_CHARS, ' ')
+/** Types `text` as the user's own line (ui.ts). Its control characters become spaces, as in typeLine. */
 export async function sendKeys(name: string, text: string, enter = true): Promise<void> {
-  await tmux('send-keys', '-t', name, '-l', text)
+  await tmux('send-keys', '-t', name, '-l', '--', typeable(text))
   if (enter) await tmux('send-keys', '-t', name, 'Enter')
 }
 export async function sendEscape(name: string): Promise<void> { await tmux('send-keys', '-t', name, 'Escape') }
@@ -77,14 +115,21 @@ export function pieces(text: string, max: number): string[] {
 export const PIECE = 250
 /** Types one line into the session's prompt and sends it with Enter. In small pieces: Claude Code takes more than 800 characters that arrive at once
  *  for a paste (the box shows "[Pasted text #1]" and the prompt is wrapped as pasted content), and three pieces read together still stay under that.
- *  `--`: a piece may start with a dash. Checked on 2.1.322 with 8,000 characters. */
+ *  `--`: a piece may start with a dash. Checked on 2.1.322 with 8,000 characters. Control characters go in as spaces (typeable, Bug 488): every
+ *  caller's text, whoever wrote it, and lines saved before the check. */
 export async function typeLine(name: string, text: string): Promise<void> {
-  for (const p of pieces(text, PIECE)) await tmux('send-keys', '-t', name, '-l', '--', p)
+  for (const p of pieces(typeable(text), PIECE)) await tmux('send-keys', '-t', name, '-l', '--', p)
   await tmux('send-keys', '-t', name, 'Enter')
 }
 /** Enter alone: for a line HQ typed that Claude Code left unsent in its box (delivery.ts confirmSent). */
 export async function sendEnter(name: string): Promise<void> { await tmux('send-keys', '-t', name, 'Enter') }
-export async function setHook(name: string, hook: string, shell: string): Promise<void> { await tmux('set-hook', '-t', name, hook, `run-shell ${JSON.stringify(shell)}`).catch(() => {}) }
+/** Bug 526: `shell` goes inside tmux's own quotes, which tmux reads again (`$NAME`, `~`, `\\`) before the shell does, so only plain characters are taken
+ *  (HQ's curl lines: an address, an agent id, a token of newToken's shape); anything else is refused before a hook is set. */
+const HOOK_SHELL = /^[\w .:/=@%-]+$/
+export async function setHook(name: string, hook: string, shell: string): Promise<void> {
+  if (!HOOK_SHELL.test(shell)) throw new Error(`tmux hook ${hook}: HQ sets only a command of plain characters`)
+  await tmux('set-hook', '-t', name, hook, `run-shell ${JSON.stringify(shell)}`).catch(() => {})
+}
 export async function paneDead(name: string): Promise<boolean> { const out = await tmux('display-message', '-p', '-t', name, '#{pane_dead}').catch(() => '1'); return out.trim() === '1' }
 /** Exit code of a dead pane's command (null while it runs or when the session is gone). One a signal ended has no code of its own: 128 plus the signal,
  *  as a shell gives it. Read as "still running", a killed app looked fine for good (Bug 77). */

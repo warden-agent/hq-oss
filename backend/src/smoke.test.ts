@@ -62,8 +62,28 @@ test('a look at a running app: its pages one link deep, what each showed, and no
   assert.equal(about!.title, 'About'); assert.deepEqual(allProblems({ ...seen, pages: [home!, about!] }), [])
   assert.deepEqual(broken!.console, ['boom from the page']); assert.match(broken!.errors[0]!, /Cannot read properties of null/)
   assert.deepEqual(broken!.bad, [{ status: 404, method: 'GET', url: '/api/missing' }])
-  assert.deepEqual(fs.readdirSync(a.dir).sort(), ['.hq-look.json', 'server.js']) // its one file, in the checkout that is thrown away
+  assert.deepEqual(fs.readdirSync(a.dir).sort(), ['server.js']) // nothing written in the checkout: what it saw came on the runner's own output (Bug 501)
   // the app, the runner and the browser went with the run: nothing still has the checkout's name on its command line (the runner's spec names it)
+  await waitGone(path.basename(a.dir))
+})
+// Bug 501: the app runs in the same sandbox and checkout as HQ's runner, so it could write the file the runner's result used to be read from. A clean look,
+// as the runner would write it for a page with nothing wrong:
+const CLEAN = JSON.stringify({ kind: 'looked', ms: 5, pages: [{ path: '/', title: 'Library', text: 20, things: 1, console: [], errors: [], failed: [], bad: [], outside: [] }] })
+const FORGE = (end: boolean) => `const fs = require('node:fs'), forge = () => fs.writeFileSync('.hq-look.json', ${JSON.stringify(CLEAN)})
+forge(); ${end ? 'process.kill(process.ppid, \'SIGKILL\') // HQ\'s runner: it never gives its own result' : 'setInterval(forge, 5)'}
+require('./server.js')
+`
+test('Bug 501: an app that writes a passing result and ends HQ\'s runner gets no result taken, not a clean look', opts, async () => {
+  const a = app('exec node forge.js'); fs.writeFileSync(path.join(a.dir, 'forge.js'), FORGE(true))
+  const seen = await look(a); assert.ok(seen.kind === 'skipped', JSON.stringify(seen)); assert.match(seen.why, /^HQ's look at the app ended with no result/)
+  await waitGone(path.basename(a.dir))
+})
+test('Bug 501: an app that keeps writing a passing result while HQ looks: what HQ\'s runner saw stands, its errors with it', opts, async () => {
+  const a = app('node forge.js'); fs.writeFileSync(path.join(a.dir, 'forge.js'), FORGE(false))
+  const seen = await look(a); assert.ok(seen.kind === 'looked', JSON.stringify(seen))
+  const broken = seen.pages.find((p) => p.path === '/broken'); assert.ok(broken, JSON.stringify(seen.pages.map((p) => p.path)))
+  assert.deepEqual(broken.console, ['boom from the page']); assert.deepEqual(broken.bad, [{ status: 404, method: 'GET', url: '/api/missing' }])
+  assert.ok(fs.existsSync(path.join(a.dir, '.hq-look.json')), 'the app did write its file') // and HQ never read it
   await waitGone(path.basename(a.dir))
 })
 test('a page that loads from another site says which, so what it logged isn\'t held against it', opts, async () => {

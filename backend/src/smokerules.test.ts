@@ -116,3 +116,20 @@ test('Bug 374: a moved copy that didn\'t start is about the port, not the code: 
     + "port 3001, which its jobs part always uses, is in use by node in ~/x (pid 7). HQ ran its own copy on ports 50123 and 50124 instead, and the app didn't start there (x). "
     + 'Stop the app in the preview, then test again. Stop it, then test again')
 })
+
+// Bug 501: what the look runner says comes as a line on its own output now; HQ still checks it as it puts it into words
+test('Bug 501: a look\'s result as HQ takes it: words cut, numbers whole, lists capped, and anything that isn\'t a look is none', async () => {
+  const { seenOf } = await import('./smokerules.ts')
+  const page = { path: '/', title: 'App', text: 20, things: 1, console: ['boom'], errors: [], failed: [{ url: 'GET /api', why: 'ERR' }], bad: [{ status: 404, method: 'GET', url: '/x' }],
+    outside: ['cdn.example'] }
+  assert.deepEqual(seenOf({ kind: 'looked', ms: 5, pages: [page], extra: 1 }), { kind: 'looked', ms: 5, pages: [page] })
+  assert.deepEqual(seenOf({ kind: 'looked', ms: 5, pages: [{ ...page, load: 'timeout' }] })?.kind, 'looked')
+  const long = seenOf({ kind: 'looked', ms: 5, pages: [{ ...page, title: 't'.repeat(500), console: Array(20).fill('c'.repeat(900)) }] })
+  assert.ok(long?.kind === 'looked'); assert.equal(long.pages[0]!.title.length, 100); assert.equal(long.pages[0]!.console.length, 10); assert.equal(long.pages[0]!.console[0]!.length, 300)
+  assert.deepEqual(seenOf({ kind: 'skipped', why: 'port 3000 is taken' }), { kind: 'skipped', why: 'port 3000 is taken' })
+  assert.deepEqual(seenOf({ kind: 'no_start', why: 'it stopped', output: null }), { kind: 'no_start', why: 'it stopped', output: '' })
+  const with_ = (o: object) => ({ kind: 'looked', ms: 5, pages: [{ ...page, ...o }] })
+  for (const bad of [null, 'looked', [], { kind: 'passed' }, { kind: 'skipped' }, { kind: 'looked', ms: 5 }, { kind: 'looked', ms: -1, pages: [] }, with_({ text: '20' }),
+    with_({ bad: [{ status: 'x', method: 'GET', url: '/' }] }), with_({ bad: [{ status: 404, method: 'GET /', url: '/' }] }),
+    { kind: 'looked', ms: 5, pages: [{ ...page, console: [1] }] }, { kind: 'no_start', why: 'x', output: 3 }]) assert.equal(seenOf(bad), null, JSON.stringify(bad))
+})

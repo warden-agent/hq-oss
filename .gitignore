@@ -2,3 +2,6 @@ node_modules/
 dist/
 .DS_Store
 .test-home-*/
+# Bug 496: the local-only rules file (npm reads this, not .git/info/exclude), and the shrinkwrap a pack writes and removes
+/CLAUDE.md
+/npm-shrinkwrap.json

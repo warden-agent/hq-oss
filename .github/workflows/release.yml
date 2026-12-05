@@ -1,0 +1,103 @@
+# Bug 524: publishes HQ to npm, from a published GitHub Release or a manual run, through npm's trusted publishing (GitHub's short-lived
+# sign-in: no npm token is stored anywhere) and with provenance (npm shows which commit and workflow built the package).
+# It can't publish by accident:
+#   - `gate` (scripts/release-gate.mjs) stops while package.json says "private": true (green, nothing else runs), and fails a run whose tag
+#     isn't v<package.json's version>, a manual run whose typed confirmation isn't that version, and a run in a private repository (npm makes
+#     provenance only for a public one);
+#   - then every CI job (ci.yml) runs on the release's commit;
+#   - `pack` installs, checks and packs the tarball, with no way to publish (no id-token);
+#   - only `publish` may sign in to npm: it installs nothing and runs no package scripts, it publishes the tarball `pack` made, and it waits on
+#     the `npm` environment, where a required reviewer can be added on GitHub; npm itself also refuses a private package.
+# Before the first release (README, "Publishing to npm"): HQ's own npm name in package.json, "private": false, and the trusted publisher set
+# up on npmjs.com for this repository and this file (release.yml).
+name: Release
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      confirm:
+        description: Type the version in package.json (for example 0.1.0) to publish it. Run this from the tag v<version>.
+        required: true
+        type: string
+permissions:
+  contents: read
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  gate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      publish: ${{ steps.gate.outputs.publish }}
+      dist_tag: ${{ steps.gate.outputs.dist_tag }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: May this run publish
+        id: gate
+        env: # passed as values, never written into the script
+          EVENT: ${{ github.event_name }}
+          REF: ${{ github.ref }}
+          CONFIRM: ${{ inputs.confirm }}
+          REPO_PRIVATE: ${{ github.event.repository.private }}
+        run: node scripts/release-gate.mjs
+  ci:
+    needs: gate
+    if: needs.gate.outputs.publish == 'true'
+    uses: ./.github/workflows/ci.yml
+  pack:
+    needs: [gate, ci]
+    if: needs.gate.outputs.publish == 'true' # and ci passed: an if without always() also needs every job before it to have passed
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 25 # no cache: a release installs from the registry, never from what an earlier run saved
+      - run: npm ci
+      - name: The npm package holds what HQ runs and nothing private
+        run: node scripts/pack-check.mjs
+      - name: Pack # the prepack builds the page, the backend and npm-shrinkwrap.json (Bug 496)
+        run: mkdir release-package && npm pack --pack-destination release-package # npm doesn't make the folder
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: package
+          path: release-package/*.tgz
+          if-no-files-found: error
+          retention-days: 7
+  publish:
+    needs: [gate, pack]
+    if: needs.gate.outputs.publish == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: npm
+    permissions:
+      contents: read
+      id-token: write # trusted publishing and provenance: GitHub's sign-in for this run, which npm checks against the package's settings
+    steps:
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 25
+          registry-url: https://registry.npmjs.org
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: package
+          path: release-package
+      - name: npm can publish with GitHub's sign-in
+        run: |
+          v="$(npm --version)"; echo "npm $v"
+          node -e 'const [a, b, c] = process.argv[1].split(".").map(Number); process.exit(a > 11 || (a === 11 && (b > 5 || (b === 5 && c >= 1))) ? 0 : 1)' "$v" \
+            || { echo "::error::npm $v can't use trusted publishing: it needs npm 11.5.1 or later"; exit 1; }
+      - name: Publish
+        env:
+          DIST_TAG: ${{ needs.gate.outputs.dist_tag }}
+        run: |
+          set -- release-package/*.tgz
+          [ "$#" = 1 ] && [ -f "$1" ] || { echo "::error::expected one tarball from pack, found: $*"; exit 1; }
+          npm publish "$1" --provenance --access public --tag "$DIST_TAG"

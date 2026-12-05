@@ -7,7 +7,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { spawnSync } from 'node:child_process'
 import { startHq, waitFor, type Hq } from './harness.ts'
-import { CHECKED_VERSION } from '../src/claudeversion.ts'
+import { CHECKED_VERSION, FAR_RELEASES } from '../src/claudeversion.ts'
 
 const FAKE = path.join(import.meta.dirname, 'fake-claude.mjs'), BACKEND = path.resolve(import.meta.dirname, '..')
 const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'hq-cv-')))
@@ -29,7 +29,8 @@ async function launch(hq: Hq): Promise<any> {
 }
 const open = async (hq: Hq, kind: string): Promise<any[]> => (await hq.state()).attention.filter((x: any) => x.kind === kind)
 const events = async (hq: Hq, kind: string): Promise<any[]> => (await hq.api('events?limit=500')).json.filter((e: any) => e.kind === kind).map((e: any) => ({ ...e, payload: JSON.parse(e.payload) }))
-const NEWER = '9.9.9', NEWEST = '9.9.10'
+const [MAJOR, MINOR, PATCH] = CHECKED_VERSION.split('.').map(Number) // Bug 523: a few releases on, not far ahead (that is claude_behind's)
+const NEWER = `${MAJOR}.${MINOR}.${PATCH! + 1}`, NEWEST = `${MAJOR}.${MINOR}.${PATCH! + 2}`
 
 test('Bug 97: on the version HQ was checked on there is nothing to tell, and the page, the start and each launch say which one runs', async () => {
   const hq = await start()
@@ -79,6 +80,35 @@ test("Bug 97: a newer Claude Code installed on this computer is told without any
   await waitFor('the notice to go', async () => !(await open(hq, 'claude_newer')).length)
 })
 
+test("Bug 523: a Claude Code installed far ahead of HQ's is said more strongly, in the plain notice's place, and goes like it", async () => {
+  const far = `${MAJOR}.${MINOR}.${PATCH! + FAR_RELEASES}`
+  const mine = point(path.join(dir, 'claude-far'), claude(far))
+  const hq = await start({ HQ_INSTALLED_CLAUDE: mine, HQ_CLAUDE_CHECK_S: '1' })
+  const [told] = await waitFor('the notice', async () => { const o = await open(hq, 'claude_behind'); return o.length ? o : null })
+  assert.match(told.detail, new RegExp(`^Claude Code ${far.replaceAll('.', '\\.')} is installed on this computer, ${FAR_RELEASES} releases after `
+    + `${CHECKED_VERSION.replaceAll('.', '\\.')}, the version HQ's agents still run\\. Fixes made in Claude Code since then, security fixes among them, `))
+  assert.match(told.detail, new RegExp(`HQ_CLAUDE_VERSION=${far.replaceAll('.', '\\.')}: its agents then run your version`))
+  assert.deepEqual(await open(hq, 'claude_newer'), []); assert.deepEqual(await open(hq, 'claude_unchecked'), []) // one notice, and nothing wrong with the agents
+  const ag = await launch(hq) // it stops nothing: an agent starts, on the checked version
+  assert.equal((await events(hq, 'agent.launched')).find((e) => e.agent_id === ag.id).payload.claude, CHECKED_VERSION)
+  point(mine, claude(NEWER)) // the user went back to one just past HQ's: the plain notice takes its place
+  await waitFor('the plain notice', async () => (await open(hq, 'claude_newer')).length === 1 && !(await open(hq, 'claude_behind')).length)
+  point(mine, claude(CHECKED_VERSION))
+  await waitFor('both to go', async () => !(await open(hq, 'claude_newer')).length && !(await open(hq, 'claude_behind')).length)
+})
+
+test("Bug 523: HQ sets none of Claude Code's switches for sending less, and hands every agent the ones HQ was started with", async () => {
+  const plain = await start({ HQ_CLAUDE_CHECK_S: '3600' }), quiet = await start({ HQ_CLAUDE_CHECK_S: '3600', DISABLE_TELEMETRY: '1', CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1' })
+  const script = async (hq: Hq) => { const x = await launch(hq); return fs.readFileSync(path.join(hq.hqHome, 'agents', x.id, 'launch.sh'), 'utf8') }
+  const p = await script(plain)
+  assert.doesNotMatch(p, /^export (DISABLE_TELEMETRY|CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC|DO_NOT_TRACK|DISABLE_ERROR_REPORTING)=/m)
+  assert.match(p, /^export DISABLE_AUTOUPDATER='?1'?$/m)
+  // HQ's own settings in launch.sh, so they reach the agent whatever tmux server it runs on (the live HQ's is the user's own, started before HQ)
+  const q = await script(quiet)
+  assert.match(q, /^export DISABLE_TELEMETRY='?1'?$/m); assert.match(q, /^export CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC='?1'?$/m)
+  assert.doesNotMatch(q, /^export (DO_NOT_TRACK|DISABLE_ERROR_REPORTING)=/m) // only what the user set
+})
+
 test("Bug 97: HQ takes its own copy of the checked version from this computer's Claude Code, and its agents run the copy", async () => {
   const mine = point(path.join(dir, 'claude-first'), claude(CHECKED_VERSION))
   const hq = await start({ HQ_CLAUDE_BIN: '', HQ_INSTALLED_CLAUDE: mine })
@@ -86,7 +116,8 @@ test("Bug 97: HQ takes its own copy of the checked version from this computer's 
   assert.equal(fs.lstatSync(own).isFile(), true)
   assert.deepEqual((await events(hq, 'claude.copied')).map((e) => e.payload), [{ version: CHECKED_VERSION, from: mine, to: own }])
   fs.rmSync(mine) // the user's Claude Code moves on: HQ's copy is its own
-  const a = await launch(hq); assert.match(fs.readFileSync(path.join(hq.hqHome, 'agents', a.id, 'launch.sh'), 'utf8'), new RegExp(`exec '?${own.replaceAll('.', '\\.')}`))
+  const a = await launch(hq) // Bug 494: through a clean start
+  assert.match(fs.readFileSync(path.join(hq.hqHome, 'agents', a.id, 'launch.sh'), 'utf8'), new RegExp(`^exec /usr/bin/env -i .* '?${own.replaceAll('.', '\\.')}'? `, 'm'))
   await hq.restart(); assert.equal((await events(hq, 'claude.copied')).length, 1) // there already: not copied again
   assert.deepEqual(await open(hq, 'claude_unchecked'), [])
 })

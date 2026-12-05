@@ -37,6 +37,11 @@ test('Bug 52: the TPM box starts the project\'s TPM; it makes features itself, s
   const tpm = first.json.agent.id
   assert.equal(await tpmOf(repo.id), tpm); await waitFor('the TPM', async () => (await status(tpm)) === 'working')
   assert.match(prompt(tpm), /^You are the TPM of project "box"/)
+  // Bug 511: none of the user's settings files and no slash commands; the project by --add-dir, its secret files shut by its path, nothing read outside
+  const launch = fs.readFileSync(path.join(hq.hqHome, 'agents', tpm, 'launch.sh'), 'utf8')
+  assert.ok(launch.includes(`'--setting-sources' '' '--disable-slash-commands'`) && launch.includes(` '--add-dir' '${repo.path}'`), launch)
+  const perms = JSON.parse(fs.readFileSync(path.join(hq.hqHome, 'agents', tpm, 'settings.json'), 'utf8')).permissions
+  assert.equal(perms.blockReadsOutsideWorkingDirectories, true); assert.ok(perms.deny.includes(`Read(//${repo.path}/**/.env)`), perms.deny.join(' '))
   assert.match(prompt(tpm), /The user's new message, verbatim:\n"""\nI want a page that says hello\n"""\n\nAct on it\. New work: start_feature/)
   assert.ok((await state()).messages.some((m: any) => m.id === first.json.message.id && m.delivered_at && m.repo_id === repo.id)) // shown in the chat
 
@@ -46,7 +51,15 @@ test('Bug 52: the TPM box starts the project\'s TPM; it makes features itself, s
   const C = { criteria: [{ kind: 'ui', text: 'The page says hello.' }] }
   assert.equal((await hq.mcp(tpm, 'create_ticket', { title: 'Say hello', size: 'S', spec: 'hello', ...C })).text, 'Created T-01 in F-1: Say hello (criteria A1)') // the only open feature
   assert.match((await hq.mcp(tpm, 'create_ticket', { feature: 'F-9', title: 'x', size: 'S', spec: 'x', ...C })).text, /There's no feature F-9/)
-  const t1 = (await state()).tickets.find((t: any) => t.key === 'T-01')
+  // Bug 515: a key that could be a path or an option is refused in words the TPM can act on, and so is one only the capitals tell apart; nothing is made
+  for (const key of ['T-01/../T-02', '--help', '..']) {
+    const r = await hq.mcp(tpm, 'create_ticket', { key, title: 'x', size: 'S', spec: 'x', ...C })
+    assert.ok(r.isError && /can't be a ticket key: keys look like T-12: .* Leave the key out and HQ names it\. Nothing was created\.$/.test(r.text), r.text)
+  }
+  assert.match((await hq.mcp(tpm, 'create_ticket', { key: 't-01', title: 'x', size: 'S', spec: 'x', ...C })).text, /t-01 differs from it only in capitals/)
+  const now1 = await state(), f1 = now1.features.find((f: any) => f.repo_id === repo.id && f.handle === 'F-1')
+  assert.deepEqual(now1.tickets.filter((t: any) => t.feature_id === f1.id).map((t: any) => t.key), ['T-01'])
+  const t1 =(await state()).tickets.find((t: any) => t.key === 'T-01')
   await merged(dir, t1)
   await hq.hook(tpm, { hook_event_name: 'Stop', last_assistant_message: 'All set.' })
   await new Promise((r) => setTimeout(r, 4000)) // limit: twice the old done-TPM idle stop (HQ_DONE_TPM_IDLE_S is 2 here), which must not come back

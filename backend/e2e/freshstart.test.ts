@@ -241,8 +241,9 @@ test('Bug 476: a fresh start that continues marks the old agent from before its 
   await hq.api('settings', { key: 'after_fresh_start', value: 'continue' })
   const { f, repo, tpm } = await setup('b476gap'), page = await tab()
   try {
-    const marks = (id: string) => page.msgs.flatMap((m, i) => m.type === 'patch' && m.entity === 'agent' && m.id === id && m.patch && 'fresh_next_at' in m.patch
-      ? [[i, m.patch.fresh_next_at]] : [])
+    // Bug 481: a column now, so a new agent's first row carries it empty: the marks are counted from the first one set
+    const marks = (id: string) => { const all = page.msgs.flatMap((m, i) => m.type === 'patch' && m.entity === 'agent' && m.id === id && m.patch
+      && 'fresh_next_at' in m.patch ? [[i, m.patch.fresh_next_at]] : []); const k = all.findIndex(([, v]) => v !== null); return k < 0 ? [] : all.slice(k) }
     const at = (id: string, ok: (p: any) => boolean) => page.msgs.findIndex((m) => m.type === 'patch' && m.entity === 'agent' && m.id === id && m.patch && ok(m.patch))
     const t = await ticket(f, 'Gap'); const eng = await building(t)
     assert.equal((await hq.api(`agents/${eng.id}/fresh-start`, {})).status, 200)

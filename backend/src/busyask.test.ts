@@ -79,7 +79,9 @@ test('Bugs 315, 341: no busy job opens a dialog: it goes in the ask step, so the
 test('Bug 341: Merge into main, Try it, ✕, ⟳, OK Claude\'s new steps and Undo this run ask first', () => {
   const nodes = src('Nodes.tsx'), preview = src('Preview.tsx'), auto = src('Auto.tsx')
   assert.match(nodes, /label=\{`Merge into \$\{a\.into\}`\} busyLabel="Merging…" run=\{\(\) => api\(`tickets\/\$\{t\.id\}\/merge`, \{\}\)\}\s+ask=\{\(\) => mergeConfirm\(/)
-  assert.match(nodes, /label="Try it" busyLabel="Starting…" run=\{go\} ask=\{\(\) => stopOthers\(/)
+  // Bug 495: Try it always asks (tryConfirm says whose code runs where), through stopOthers as before
+  assert.match(nodes, /label="Try it" busyLabel="Starting…" run=\{go\} ask=\{\(\) => tryConfirm\(/)
+  assert.match(src('board.ts'), /export const tryConfirm = [^\n]*=> stopOthers\(/)
   assert.match(nodes, /run\(\(\) => api\(path, \{\}\), \(\) => cancelConfirm\(/)
   assert.match(nodes, /run\(\(\) => api\(`agents\/\$\{a\.id\}\/fresh-start`, \{\}\), \(\) => freshConfirm\(/)
   assert.match(preview, /ask=\{\(\) => launchOnly\(all, repo\)\} run=\{\(\) => api\(`previews\/\$\{p\.id\}\/approve`/)

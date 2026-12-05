@@ -17,7 +17,7 @@ import { sendMessage } from './delivery.ts'
 import { heavyKind } from './heavy.ts'
 import { heldByPause } from './pause.ts'
 import { savedCmd, stepsOf } from './teststepsstore.ts'
-import { lstartMs, psEnv } from './procs.ts'
+import { lstartMs, psEnv, sameGroup } from './procs.ts'
 import { getRepo, repoOfAgent, type Ticket } from './records.ts'
 import * as tmux from './tmux.ts'
 import { sleep } from './util.ts'
@@ -166,7 +166,7 @@ export async function stopFrozen(agentId: string, by: 'user' | 'auto'): Promise<
   if (!hit.length) throw new Error('Nothing frozen to stop: the run has ended or is moving again.')
   const kill = (sig: NodeJS.Signals) => { for (const x of hit) try { process.kill(-x.g, sig) } catch { /* gone */ } }
   kill('SIGTERM'); await sleep(2000)
-  const left = new Set((await ps()).map((r) => r.pgid)); for (const x of hit) if (left.has(x.g)) try { process.kill(-x.g, 'SIGKILL') } catch { /* gone */ }
+  const now2 = await ps(); for (const x of hit) if (sameGroup(x.g, rows, now2)) try { process.kill(-x.g, 'SIGKILL') } catch { /* gone */ } // Bug 537: still the group it looked at
   const minutes = Math.max(1, Math.round((t - Math.min(...hit.map((x) => x.r.quietSince))) / 60_000)), cmds = hit.map((x) => `\`${cut(x.r.command, 120)}\``).join(', ')
   // Bug 181: read the agent again after the waits; one stopped, replaced or begun anew meanwhile isn't told about a run of a session that's over
   const still = getAgent(a.id), same = !!still && still.status !== 'exited' && !beingStopped(a.id) && still.claude_session_id === a.claude_session_id

@@ -1,13 +1,16 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { agentPill, agentPlanWait, answerAsk, api, clearErrors, connectWs, endedLine, jsonList, menuActivity, nextHoldEnd, noteLine, onDialog, outdatedBar, pausedBy, roleWord,
-  busyWords, showError, shownStatus, waitLine,
+  busyWords, helloKeyNow, setLink, showError, shownStatus, waitLine,
   type Agent, type State, type WsMsg } from './api'
+import { whoIsThere } from './hello'
 import { AgentTerminal } from './Terminal'
 import { Graph, type Focus } from './Graph'
-import { AttentionList, CheckLine, CheckResults, FreshBtn, MergeAct, ResumeRoleAct, ReviewPanel } from './Nodes'
+import { AttentionList, CheckLine, CheckResults, FreshBtn, MergeAct, ProtectedAllow, ResumeRoleAct, ReviewPanel } from './Nodes'
+import { allowedKinds, PROTECTED } from '../../backend/src/protectedrules.ts'
 import { BoardCtx, buildBoard, clearConfirm, ctxLimit, ctxShare, forRepo, freshBlocker, freshConfirm, kTok, liveEngineer, localOnly, mergeActs, OPEN_PREVIEW, stopOthers, ticketLabel, ticketTone,
   freshGap, noteTakers, parkWords, removeConfirm, openAuto, openSummary, boardKeeper, turnOn, useBoard, type Board, type Pop, type PopKind } from './board'
-import { ActBtn, DownloadsDialog, Elapsed, ErrorBar, LiveDot, Md, Menu, NewProjectDialog, Pill, StopDialog } from './ui'
+import { ActBtn, DownloadsDialog, Elapsed, ErrorBar, GithubAccountDialog, LiveDot, Md, Menu, NewProjectDialog, Pill, StopDialog } from './ui'
+import { ghAccount } from './ghaccount.ts'
 import { useEscape } from './layers.ts'
 import { mergeTestOf, mergeTestWords, runWords } from './testruns.ts'
 import { byKind, criteriaOf, flagLines, KIND_HEADING, proofOf, proofWords } from '../../backend/src/criteria.ts'
@@ -80,7 +83,7 @@ export default function App() {
   useEscape(() => setPop(null), !!pop) // a box's popover is a layer: Escape over a confirm it opened closes only the confirm (Bug 407)
   const [now, setNow] = useState(() => Date.now()) // the board's clock: "held · until 14:12" expires without a state change
   useEffect(() => { const t = setInterval(() => setNow(Date.now()), 15_000); return () => clearInterval(t) }, [])
-  const [conn, setConn] = useState<'connecting' | 'open' | 'token' | 'down'>('connecting')
+  const [conn, setConn] = useState<'connecting' | 'open' | 'token' | 'down' | 'other'>('connecting')
   const [updated, setUpdated] = useState(false) // HQ now serves a newer UI, but reloading would lose an open dialog or a draft
   const feeds = useRef(new Map<string, (d: string) => void>())
   useEffect(() => {
@@ -94,23 +97,34 @@ export default function App() {
       if (patches.length) setState((s) => s ? patches.reduce(applyPatch, s) : s)
       if (evs.length) events.add(evs)
     }
+    // Bug 491: once HQ gave this page its key, HQ proves itself before the socket or /api/state (both send the cookie by themselves) go out again: while
+    // HQ is down another program may be on its port. One that can't prove it gets nothing, and the page says so and keeps asking HQ.
+    const later = () => { retry = window.setTimeout(() => void reconnect(), delay); delay = Math.min(delay * 2, 10_000) }
+    const reconnect = async () => {
+      const key = helloKeyNow()
+      if (key) { const who = await whoIsThere(key); if (stopped) return; if (who !== 'hq') { setConn(who === 'other' ? 'other' : 'down'); return later() } }
+      open()
+    }
     const open = () => {
       let opened = false
       sock = connectWs((m: WsMsg) => {
         if (m.type === 'snapshot') {
-          queue.length = 0; clearTimeout(flushAt); flushAt = 0; setState(m.data)
+          setLink(true, m.data.hello); queue.length = 0; clearTimeout(flushAt); flushAt = 0; setState(m.data)
           if (outdated(m.data.build)) { if (busy() || !reloadOnce(m.data.build!)) setUpdated(true); else location.reload() }
         }
         else if (m.type === 'patch' || m.type === 'event') { queue.push(m); flushAt ||= window.setTimeout(flush, 100) }
         else if (m.type === 'term') feeds.current.get(m.agentId)?.(m.data)
-      }, (w) => { opened = true; delay = 1500; setConn('open'); setWs(w); clearErrors((m) => !!m.away) }) // Bug 278: HQ is back, so "Can't reach HQ" is out of date
+      }, (w) => { opened = true; delay = 1500; setLink(true); setConn('open'); setWs(w); clearErrors((m) => !!m.away) }) // Bug 278: HQ is back, so "Can't reach HQ" is out of date
       sock.onclose = () => {
         if (stopped) return
+        setLink(false)
         // Bug 106: HQ's own test runs end with the backend, so with no word from it none is shown as going (their clocks would tick on). The next snapshot says what runs.
         setState((s) => s?.testRuns?.length ? { ...s, testRuns: [] } : s)
         // Why: a page whose token HQ doesn't accept gets 401 from the API; otherwise the backend is away (or restarting).
-        fetch('/api/state').then((r) => setConn(r.status === 401 ? 'token' : opened ? 'connecting' : 'down'), () => setConn('down'))
-        retry = window.setTimeout(open, delay); delay = Math.min(delay * 2, 10_000)
+        const why = () => fetch('/api/state').then((r) => setConn(r.status === 401 ? 'token' : opened ? 'connecting' : 'down'), () => setConn('down'))
+        const key = helloKeyNow()
+        if (!key) void why(); else void whoIsThere(key).then((who) => { if (stopped) return; if (who === 'hq') void why(); else setConn(who === 'other' ? 'other' : 'down') })
+        later()
       }
     }
     open(); return () => { stopped = true; clearTimeout(retry); clearTimeout(flushAt); sock?.close() }
@@ -134,8 +148,10 @@ export default function App() {
       const r = 'review' in n.ref ? all.reviews.find((x) => x.id === (n.ref as { review: string }).review) : null
       const a = 'attention' in n.ref ? all.attention.find((x) => x.id === (n.ref as { attention: string }).attention) : null
       if (a?.kind === `auto_finished:${repoNow?.id}`) return openSummary(repoNow!.id) // it has no box: what it's about is the summary
-      if (a?.kind === `test_cmd_refused:${repoNow?.id}`) return openAuto(repoNow!.id) // nor has this: it's about the test command (Bug 107)
-      if (a && /^repo_teststeps(_ok)?:/.test(a.kind) && a.kind.endsWith(`:${repoNow?.id}`)) return openAuto(repoNow!.id) // nor these: the test steps are in that box (Bug 411)
+      // nor these: they're about the test command (Bugs 107, 500)
+      if (a?.kind === `test_cmd_refused:${repoNow?.id}` || a?.kind === `test_cmd_unasked:${repoNow?.id}`) return openAuto(repoNow!.id)
+      if (a && /^repo_teststeps(_ok|_ask)?:/.test(a.kind) && a.kind.endsWith(`:${repoNow?.id}`)) return openAuto(repoNow!.id) // nor these: the test steps are in that box (Bug 411)
+      if (a?.kind === `repo_testsetup_ask:${repoNow?.id}`) return void window.dispatchEvent(new Event(OPEN_PREVIEW)) // Bug 508: its question is in the preview pane
       const node = r ? `t:${r.ticket_id}` : 'ticket' in n.ref ? `t:${n.ref.ticket}` : 'tpm' in n.ref ? 'tpm' : a ? board.attNode(a) : null
       if (!node || !board.has(node)) return
       const kind = r ? 'review' : a ? 'attention' : null
@@ -150,8 +166,12 @@ export default function App() {
   useEffect(() => { if (pvMissing && ws?.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: 'snapshot' })) }, [pvMissing, ws])
   const focus = useCallback((node: string, kind?: PopKind) => { setFocusReq({ node, n: Date.now() }); setPop(kind ? { node, kind } : null) }, [])
   const ctx = useMemo(() => state && { state, repo: repoNow, pop, setPop, focus, selected: sel.node }, [state, repoNow, pop, focus, sel.node])
-  const connText = conn === 'token' ? "HQ didn't accept this page's token. Open the URL the backend printed (it carries the token)." : conn === 'down' ? "Can't reach the HQ backend. Retrying…" : conn === 'connecting' && state ? 'Reconnecting to HQ…' : ''
-  if (!state || !board || !ctx) return <div className={`p-8 ${conn === 'token' || conn === 'down' ? 'text-rose-300' : 'text-zinc-400'}`}>{connText || 'Connecting to HQ…'}</div>
+  // Bug 512: the backend no longer prints its link; HQ's start command shows it, and it is in HQ's home (the page can't know an HQ_HOME)
+  const connText = conn === 'token'
+    ? "HQ didn't accept this page's sign-in (its link may have been changed). Open HQ's link again: HQ's start command prints it, and it is in the file ui-link in HQ's folder (~/.hq/ui-link)."
+    : conn === 'down' ? "Can't reach the HQ backend. Retrying…"
+    : conn === 'other' ? "Another program is answering on HQ's port, not HQ. This page won't send it your login; it waits for HQ." : conn === 'connecting' && state ? 'Reconnecting to HQ…' : ''
+  if (!state || !board || !ctx) return <div className={`p-8 ${conn === 'token' || conn === 'down' || conn === 'other' ? 'text-rose-300' : 'text-zinc-400'}`}>{connText || 'Connecting to HQ…'}</div>
   const repo = repoNow, { here, elsewhere } = splitNeeds(needs, repo?.id ?? null)
   /** Picking another repo stops the other repos' apps (after HQ's stop dialog, which can stop the old repo's agents too) and is
    *  remembered across reloads. */
@@ -285,7 +305,8 @@ function RepoBar({ state, all, repo, onRepo, onRemoved, now }: { state: State; a
   const [busy, setBusy] = useState<null | 'pick' | 'add' | 'sync' | 'clear' | 'remove'>(null), [making, setMaking] = useState(false)
   const [hostsFor, setHostsFor] = useState<string | null>(null) // Bug 425: + Project → Downloads, for this project
   const [choices, setChoices] = useState<{ in: string; repos: { path: string; name: string; github: string | null }[] } | null>(null) // a picked folder held several repos
-  const account = state.defaults.github_account ?? 'warden-agent'
+  const [ghOpen, setGhOpen] = useState(false) // Bug 492: + Project → GitHub account…
+  const gh = ghAccount(all), account = gh?.account ?? "HQ's GitHub account"
   const addRepo = () => { if (busy) return; setBusy('pick'); setChoices(null); api('repos/pick', {}).then((r) => { if (r.choose) setChoices({ in: r.in, repos: r.choose }); else if (!r.cancelled) onRepo(r.id) }).catch((e) => showError(e)).finally(() => setBusy(null)) }
   const choose = (p: string) => { if (busy) return; setBusy('add'); setChoices(null); api('repos', { path: p }).then((r) => onRepo(r.id)).catch((e) => showError(e)).finally(() => setBusy(null)) }
   const sync = () => { if (!repo || busy) return; setBusy('sync'); api(`repos/${repo.id}/sync`, {}).catch((e) => showError(e)).finally(() => setBusy(null)) }
@@ -301,11 +322,12 @@ function RepoBar({ state, all, repo, onRepo, onRemoved, now }: { state: State; a
   const noting = repo?.clearing_at ? noteTakers(all, repo).length : 0 // Bug 313: everyone HQ asks, from the start, not each as it's reached
   const ago = (t: number) => { const m = Math.round((now - t) / 60_000); return m < 1 ? 'just now' : m < 60 ? `${m}m ago` : `${Math.round(m / 60)}h ago` }
   const failed = repo?.kind === 'github' && !repo.sync_ok
-  const status = !repo ? '' : busy === 'sync' ? 'Syncing…' : !repo.kind ? 'Not synced yet' : repo.kind === 'local' ? 'Local only · nothing to pull' : failed ? 'GitHub · sync failed' : localOnly(repo) ? `GitHub (read only) · ${repo.sync_detail.replace(/local (\S+) has commits not on GitHub, not pulled$/, 'local $1 has your merges')}` : `GitHub · ${account} · ${repo.sync_detail}`
+  const status = !repo ? '' : busy === 'sync' ? 'Syncing…' : !repo.kind ? 'Not synced yet' : repo.kind === 'local' ? 'Local only · nothing to pull' : failed ? 'GitHub · sync failed' : localOnly(repo) ? `GitHub (read only) · ${repo.sync_detail.replace(/local (\S+) has commits not on GitHub, not pulled$/, 'local $1 has your merges')}` : `GitHub · ${gh?.account ?? 'no account set'} · ${repo.sync_detail}`
   const when = repo?.synced_at && busy !== 'sync' ? ` · ${ago(repo.synced_at)}` : ''
   return <div className="flex min-w-0 items-center gap-1.5">
     {state.repos.length > 0 && <select className="input w-auto! max-w-48 py-0.5! text-xs!" value={repo?.id} title={repo?.path} onChange={(e) => onRepo(e.target.value)}>{state.repos.map((r) => <option key={r.id} value={r.id} title={r.path}>{r.name}</option>)}</select>}
-    {repo && (failed && busy !== 'sync' ? <Menu label={`${status}${when}`} align="left" className="btn border-rose-500/50! text-rose-300!">{() => <div className="w-80 text-xs text-rose-200">{repo.sync_detail}</div>}</Menu>
+    {repo && (failed && busy !== 'sync' ? <Menu label={`${status}${when}`} align="left" className="btn border-rose-500/50! text-rose-300!">{(close) => <div className="flex w-80 max-w-[90vw] flex-col gap-2 text-xs text-rose-200"><div className="break-words">{repo.sync_detail}</div>
+        {!gh && <button className="btn self-start" onClick={() => { close(); setGhOpen(true) }}>GitHub account…</button>}</div>}</Menu>
       : <span className="max-w-52 truncate text-zinc-500" title={`${status}${when}`}>{status}{when}</span>)}
     {localOnly(repo) && <Menu label="Local edits only" align="left" className="btn border-indigo-500/50! text-indigo-300!">{() => <div className="w-80 text-xs text-indigo-200">
       {account} can't push to {repo.name}, so HQ works on it locally: finished tickets get Merge into {repo.default_branch}, which merges them into your local checkout. Nothing is pushed and no PRs are opened.</div>}</Menu>}
@@ -316,6 +338,7 @@ function RepoBar({ state, all, repo, onRepo, onRemoved, now }: { state: State; a
       : <button className="btn" onClick={() => void clear()} disabled={!!busy} title={`Clear ${repo.name}: archive and delete its board, and start fresh`}>Clear…</button>)}
     {making && <NewProjectDialog onClose={() => setMaking(false)} onMade={(id) => { setMaking(false); onRepo(id) }} />}
     {repo && hostsFor === repo.id && <DownloadsDialog repo={repo} onClose={() => setHostsFor(null)} />}
+    {ghOpen && <GithubAccountDialog state={all} onClose={() => setGhOpen(false)} />}
     <div className="relative">{busy === 'pick' || busy === 'add' || busy === 'remove'
       ? <button className="btn" disabled>{busy === 'pick' ? 'Choose a folder…' : busy === 'add' ? 'Adding…' : 'Removing…'}</button>
       : <Menu label="+ Project" align="left" title="Start a new project, add a repo you already have, or take this one off HQ's list">{(close) => <div className="flex w-64 flex-col gap-1 text-xs">
@@ -323,6 +346,8 @@ function RepoBar({ state, all, repo, onRepo, onRemoved, now }: { state: State; a
           New project…<div className="text-zinc-500">A new folder and repo, on this Mac or on GitHub too</div></button>
         <button className="btn text-left" disabled={!!busy} onClick={() => { close(); addRepo() }}>
           Add repo…<div className="text-zinc-500">A folder that's already a git repo</div></button>
+        <button className="btn break-words text-left" onClick={() => { close(); setGhOpen(true) }}>
+          GitHub account…<div className="text-zinc-500">{gh ? `HQ works on GitHub as ${gh.account}` : 'None set: HQ does nothing on GitHub until you choose one'}</div></button>
         {repo && <button className="btn break-words text-left" onClick={() => { close(); setHostsFor(repo.id) }}>
           Downloads for {repo.name}…<div className="text-zinc-500">Hosts its agents may download from, besides the usual package sites</div></button>}
         {repo && <button className="btn break-words text-left text-rose-300!" disabled={!!busy || !!repo.clearing_at} onClick={() => { close(); void remove() }}>
@@ -418,7 +443,10 @@ function Bell({ state, board, count: alerts }: { state: State; board: Board; cou
   /** Where a notice's Show goes: this project's finished run has its summary, a test command engineers can't run the box it's written in (Bug 107), anything else its box. */
   const showAtt = (a: any, close: () => void) => {
     if (repo && a.kind === `auto_finished:${repo.id}`) return () => { openSummary(repo.id); close() }
-    if (repo && (a.kind === `test_cmd_refused:${repo.id}` || a.kind === `repo_teststeps:${repo.id}` || a.kind === `repo_teststeps_ok:${repo.id}`)) return () => { openAuto(repo.id); close() }
+    if (repo && (a.kind === `test_cmd_refused:${repo.id}` || a.kind === `test_cmd_unasked:${repo.id}` || a.kind === `repo_teststeps:${repo.id}`
+      || a.kind === `repo_teststeps_ok:${repo.id}`
+      || a.kind === `repo_teststeps_ask:${repo.id}`)) return () => { openAuto(repo.id); close() }
+    if (repo && a.kind === `repo_testsetup_ask:${repo.id}`) return () => { window.dispatchEvent(new Event(OPEN_PREVIEW)); close() } // Bug 508: in the preview pane
     const node = board.attNode(a); return node ? () => { b.focus(node, 'attention'); close() } : null
   }
   const tone = good ? 'border-emerald-500/50! text-emerald-300!' : count ? 'border-rose-500/50! text-rose-300!' : ''
@@ -480,6 +508,7 @@ function TicketInfo({ t, state }: { t: any | null; state: State }) {
       <dt>Depends on</dt><dd className="text-zinc-300">{deps.join(', ') || '—'}</dd>
       <dt>Expected files</dt><dd className="break-all font-mono text-zinc-300">{files.join(', ') || '—'}</dd>
       <dt>Branch</dt><dd className="select-all break-all font-mono text-zinc-300">{t.branch ?? '—'}</dd>
+      <dt>Protected files</dt><dd><ProtectedRow t={t} /></dd>
       {t.pr_url && <><dt>PR</dt><dd><a className="text-indigo-300 underline" href={t.pr_url} target="_blank" rel="noreferrer">{t.pr_number ? `#${t.pr_number}` : 'open'} ↗</a></dd></>}
     </dl>
     {t.status === 'merged' && <MergeTests key={`${t.id}:${t.merge_test}`} t={t} />}
@@ -489,6 +518,20 @@ function TicketInfo({ t, state }: { t: any | null; state: State }) {
     <div className="mt-3 font-semibold text-zinc-400">Spec</div>
     <div className="mt-1 text-[11px] text-zinc-300"><Md text={t.spec || '—'} /></div>{/* Bug 304: specs are markdown (HQ's own too) */}
     <HandoffNote scope={`resume:ticket:${t.id}`} stamp={`${t.parked_at}:${t.assignee_agent_id}`} />
+  </div>
+}
+/** Bug 487: the kinds of protected file the user allowed this ticket to change (HQ refuses to push or merge any other), each with Take back, and Allow for
+ *  the rest, folded away: a ticket whose job is a CI workflow or a CLAUDE.md gets its leave here before its engineer starts. */
+function ProtectedRow({ t }: { t: any }) {
+  const ok = allowedKinds(t.edit_overrides), open = t.status !== 'merged' && t.status !== 'cancelled', rest = PROTECTED.filter((k) => !ok.has(k.allowAs))
+  return <div className="flex flex-col items-start gap-1">
+    {PROTECTED.filter((k) => ok.has(k.allowAs)).map((k) => <div key={k.allowAs} className="flex flex-wrap items-center gap-1.5">
+      <span className="min-w-0 break-words text-amber-200">{k.name}: allowed</span>
+      {open && <ActBtn label="Take back" busyLabel="Taking back…" run={() => api(`tickets/${t.id}/protected`, { kind: k.allowAs, allow: false })}
+        title={`HQ refuses to push or merge ${t.key} again while its branch changes them; engineers started from now on can't write them`} />}</div>)}
+    {!ok.size && <span className="text-zinc-300">none allowed</span>}
+    {open && rest.length > 0 && <details><summary className="cursor-pointer text-zinc-500">Allow some for {t.key}…</summary>
+      <div className="mt-1 flex flex-col items-start gap-1">{rest.map((k) => <ProtectedAllow key={k.allowAs} t={t} k={k} label={`Allow ${k.name}`} />)}</div></details>}
   </div>
 }
 const TONE = { ok: 'text-emerald-300', look: 'text-amber-300', none: 'text-zinc-500' } as const

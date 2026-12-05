@@ -34,9 +34,18 @@ export const allowPorts = (ports) => {
 }
 
 /** Starts the parts and waits for the page's port to answer and every other part to listen on its own. `{ port, kids, ports }` when it's up. `o.ports`:
- *  the port of each part, as a start before this one picked them (a restart). `o.onLine(part, line, at)`: every line the parts print, as it arrives.
+ *  the port of each part, as a start before this one picked them (a restart). `o.onLine(part, line, at, stream)`: every line the parts print, as it arrives, with the stream it came on.
  *  `o.group`: each part in a process group of its own, for stopApp to end whole. Otherwise `{ kind: 'skipped', why }` (a port the project
  *  hard-wires is taken: nothing about the code) or `{ kind: 'no_start', why, output }` (a part stopped, or one didn't answer in time), with `kids` to end. */
+/** One stream's lines from its chunks: a line split across two reads is passed on whole, each stream keeps its own unfinished line (stdout's half line is never
+ *  joined to stderr's next chunk: Bug 505), and the last line is passed on when the stream ends, newline or not. Blank lines are left out. */
+export function lineSplitter(onLine) {
+  let part = ''
+  return {
+    take(s) { const lines = (part + s).split('\n'); part = lines.pop() ?? ''; const at = Date.now(); for (const l of lines) if (l.trim()) onLine(l.trimEnd(), at) },
+    end() { if (part.trim()) onLine(part.trimEnd(), Date.now()); part = '' },
+  }
+}
 export async function startApp(spec, o = {}) {
   const kids = [], tails = new Map()
   const tail = (p) => { const t = (tails.get(p.name) ?? '').trim(); return t ? `${spec.parts.length > 1 ? `[${p.name}]\n` : ''}${t}` : '' }
@@ -56,14 +65,11 @@ export async function startApp(spec, o = {}) {
     const k = o.group ? spawn('/bin/bash', ['-c', OWN_GROUP, 'hq-part', p.run], { cwd: p.cwd, env, detached: true, stdio: ['pipe', 'pipe', 'pipe'] })
       : spawn(p.run, { cwd: p.cwd, shell: '/bin/bash', env, stdio: ['ignore', 'pipe', 'pipe'] })
     if (o.group) { grouped.add(k); k.stdin.on('error', () => {}) } // the watcher's pipe: nothing is written to it, it only closes
-    let part = '' // a line split across two reads is passed on whole
-    const keep = (buf) => {
-      const s = buf.toString().replace(ANSI, ''); tails.set(p.name, ((tails.get(p.name) ?? '') + s).slice(-3000))
-      if (!o.onLine) return
-      const lines = (part + s).split('\n'); part = lines.pop() ?? ''; const at = Date.now()
-      for (const l of lines) if (l.trim()) o.onLine(p.name, l.trimEnd(), at)
+    for (const stream of ['stdout', 'stderr']) {
+      const lines = lineSplitter((l, at) => o.onLine?.(p.name, l, at, stream))
+      k[stream].on('data', (buf) => { const s = buf.toString().replace(ANSI, ''); tails.set(p.name, ((tails.get(p.name) ?? '') + s).slice(-3000)); lines.take(s) })
+      k[stream].on('end', () => lines.end())
     }
-    k.stdout.on('data', keep); k.stderr.on('data', keep)
     k.on('exit', (code, sig) => { exited ??= { part: p.name, code: code ?? sig } }); k.on('error', (e) => { exited ??= { part: p.name, code: e.message } })
     kids.push(k)
   }

@@ -1,14 +1,18 @@
 // Hook + mod + tmux ingress server (127.0.0.1:PORTS.hooks). Every record is logged to `events`, then applied.
 import http from 'node:http'
+import { answerHello } from './hello.ts'
+import { agentRefusal } from './uiguard.ts'
 import { BIND, PORTS, DEFAULTS } from './config.ts'
 import { checkContext } from './freshstart.ts'
-import { run, now, getSetting, one, q } from './db.ts'
+import { run, now, getSetting, setSetting, one, q } from './db.ts'
 import { emit, patch } from './events.ts'
-import { agentByToken, beingStopped, getAgent, liveAgents, update, tmuxToken, revokeToken, type Agent } from './agents.ts'
+import { scrub, scrubDeep } from './secrets.ts'
+import { agentByToken, agentDir, beingStopped, getAgent, liveAgents, update, tmuxToken, revokeToken, type Agent } from './agents.ts'
 import { presenceOf } from './presence.ts'
 import { paneShowsDialog } from './screen.ts'
 import { onExitPlanMode, onPostExitPlanMode, openReviews } from './gate.ts'
-import { ackBatchFromPrompt, deliveredByStopHook, recordReply, nextBatchFor, markSubmitted, markReceived, requeue, unreadCount, pendingFor, tellIfHqWasAway, modLook } from './delivery.ts'
+import { ackBatchFromPrompt, withoutIntro,
+  deliveredByStopHook, recordReply, nextBatchFor, markSubmitted, markReceived, requeue, unreadCount, pendingFor, tellIfHqWasAway, modLook } from './delivery.ts'
 import { stepNotes } from './delivery.ts'
 import { turnEnded, typeWaitsOver } from './delivery.ts'
 import { lateReportFits, submittedWhileAway } from './delivery.ts'
@@ -21,15 +25,17 @@ import { gateBash, laneMoved } from './heavy.ts'
 import { addRun, endRuns, turnHadEnded, waitingText, watchedTask } from './bgruns.ts'
 import { isBridgePid } from './terminal.ts'
 import * as tmux from './tmux.ts'
-import { readJson, asObject, TooLarge } from './util.ts'
-import { TOKEN_HEADER, REGISTRY_WORDS, systemCerts } from './roles.ts'
-import { gitOwnHosts, hookText, stoppedDownloads, stoppedWords } from './downloads.ts'
+import { asObject } from './util.ts'
+import { clampInt, closing, guardedServer, readJson, requestUrl, trust } from './reqguard.ts'
+import { TOKEN_HEADER, agentHosts, systemCerts } from './roles.ts'
+import { gitOwnHosts, offered, registryWords, stoppedDownloads, stoppedWords } from './downloads.ts'
 import { projectHosts } from './allowhosts.ts'
 import { sawTestCmd } from './auto.ts'
 import { overPause, pauseLevels } from './scheduler.ts'
 import { keepBefore, keepState, suiteRan } from './suiteran.ts'
 import { gateCmds, stepsOf } from './teststepsstore.ts'
 import { dialogMayBeOver } from './dialogclear.ts'
+import { sameSecret } from './secretfile.ts'
 
 const TAKEOVER_ATTACHED_MS = 365 * 86_400_000 // "until they detach"
 /** Bug 99: the longest a waiting `next` goes without looking, for a change that woke nothing (a write that wake.ts doesn't hear of). */
@@ -47,7 +53,13 @@ const API_ENDED = new Set(['error', 'refusal'])
 const json = (res: http.ServerResponse, code: number, obj: unknown) => { res.writeHead(code, { 'content-type': 'application/json' }); res.end(JSON.stringify(obj)) }
 const deny = (message: string) => ({ hookSpecificOutput: { hookEventName: 'PermissionRequest', decision: { behavior: 'deny', message } } })
 const allow = () => ({ hookSpecificOutput: { hookEventName: 'PermissionRequest', decision: { behavior: 'allow' } } })
-const trim = (v: unknown, n = 400): string => { const s = typeof v === 'string' ? v : JSON.stringify(v ?? ''); return s.length > n ? s.slice(0, n) + '…' : s }
+/** Bug 505: a hook's text as HQ keeps it (an event's field, the box's activity line): its secrets hidden (secrets.ts) before the cut, so none is kept in part,
+ *  and only what the cut can keep is read (a Write's content may be megabytes). */
+const trim = (v: unknown, n = 400): string => {
+  const room = n + 512, cut = (x: unknown): unknown => typeof x === 'string' && x.length > room ? x.slice(0, room) : x
+  const s = typeof v === 'string' ? scrub(v.slice(0, room)) : JSON.stringify(scrubDeep(JSON.parse(JSON.stringify(v ?? '', (_k, x: unknown) => cut(x)) ?? '""')))
+  return s.length > n ? s.slice(0, n) + '…' : s
+}
 /** Bug 83: a Bash command Claude Code let a repair engineer run, kept whole on its event. HQ takes a new test command only when the engineer
  *  ran it this way first (auto.ts ranByEngineer): its own sandbox runs commands that Claude Code refuses in an engineer's session. A refused
  *  command fires PostToolUseFailure with Claude Code's reason; one that ran and failed says "Exit code N" (both seen on 2.1.300). */
@@ -287,7 +299,7 @@ function handleHook(agent: Agent, body: Record<string, unknown>, res: http.Serve
       const sid = String(body.session_id ?? '') || null, transcript = typeof body.transcript_path === 'string' ? body.transcript_path : null
       Object.assign(fields, { claude_session_id: sid, transcript_path: transcript, status: 'working' })
       run('UPDATE sessions SET claude_session_id = ?, transcript_path = ? WHERE agent_id = ? AND ended_at IS NULL', sid, transcript, agent.id); break }
-    case 'UserPromptSubmit': { turn.prompt = ++turnSeq; payload.prompt = trim(body.prompt, 200); fields.status = 'working'; live.activity = 'Thinking'
+    case 'UserPromptSubmit': { turn.prompt = ++turnSeq; payload.prompt = trim(withoutIntro(String(body.prompt ?? '')), 200); fields.status = 'working'; live.activity = 'Thinking'
       const done = [...String(body.prompt ?? '').matchAll(/<task-id>([\w-]+)<\/task-id>/g)].map((m) => m[1]!) // a helper's or a background run's "done" notice
       const ended = done.filter((task) => bg.delete(task)); if (ended.length) payload.helpersDone = ended // Bug 232: logged, for rebuildHelpers
       typeWaitsOver(agent.id) // Bug 436: a prompt got in, so what held a typed message back (a draft, a menu) is gone
@@ -345,6 +357,9 @@ function handleHook(agent: Agent, body: Record<string, unknown>, res: http.Serve
 
   // ---- decisions ----
   if (ev === 'PermissionRequest') {
+    // Bug 497 follow-up: only the agent's own session submits its ticket's plan. Real 2.1.322 (2026-12-03): a main session's ExitPlanMode hooks carry no
+    // agent_id, and a general-purpose helper has no ExitPlanMode at all; one that does (a newer helper type) is answered here, with no review opened
+    if (tool === 'ExitPlanMode' && sub) return json(res, 200, deny('HQ: a helper can\'t ask for plan approval. Put the plan in your final message instead.'))
     if (tool === 'ExitPlanMode') return onExitPlanMode(agent, body, res)
     const inPlan = mode === 'plan'
     if (tool.startsWith('mcp__hq__')) return json(res, 200, allow())
@@ -372,7 +387,8 @@ function handleHook(agent: Agent, body: Record<string, unknown>, res: http.Serve
   if (ev === 'PostModelSwitch') { onPostModelSwitch(agent, body); return json(res, 200, {}) }
   if (ev === 'ConfigChange') return json(res, 200, agent.role === 'engineer' || agent.role === 'launcher' ? { decision: 'block', reason: 'HQ: configuration changes are not allowed' } : {})
   if (ev === 'PreCompact' && agent.role === 'tpm' && body.trigger === 'auto') { attention('tpm_rotate', `TPM ${agent.id}: Claude Code wanted to compact its memory; HQ blocked it. Fresh start the TPM`, { agentId: agent.id }); return json(res, 200, { decision: 'block', reason: 'HQ fresh-starts the TPM instead of compacting' }) }
-  if (ev === 'PostToolUse' && tool === 'ExitPlanMode') { onPostExitPlanMode(agent, body); return json(res, 200, atStep(agent, ev, sub, body)) } // its plan's OK: it builds next
+  // its plan's OK: it builds next. Bug 497: the agent's own, not a helper's: a helper's ExitPlanMode is no plan of the ticket's and leaves the review as it is
+  if (ev === 'PostToolUse' && tool === 'ExitPlanMode' && !sub) { onPostExitPlanMode(agent, body); return json(res, 200, atStep(agent, ev, sub, body)) }
   if (ev === 'PostToolUse' && (tool === 'TaskCreate' || tool === 'TaskUpdate')) { recordTask(agent, tool, input, body.tool_response as Record<string, unknown> | undefined) }
   if (ev === 'UserPromptSubmit' || ev === 'Stop') {
     if (ev === 'Stop' && !sub) wake(agent.id) // Bug 370: what waited for its next step goes to the mod now, though a helper may keep it 'working'
@@ -422,13 +438,16 @@ function atStep(agent: Agent, ev: string, sub: boolean, body: Record<string, unk
  *  which host, in one notice per agent that newer words replace. Only the agent sees the command's output, and it may just give up on the download. */
 function sawDownloads(agent: Agent, body: Record<string, unknown>, command: string): string | null {
   if (agent.role !== 'engineer' && agent.role !== 'launcher') return null // the only ones with a sandbox
-  const s0 = stoppedDownloads(hookText(body), process.platform === 'darwin' && !systemCerts()); if (!s0) return null
-  const repo = getRepo(repoOfAgent(agent) ?? ''), own = projectHosts(repo)
+  const s0 = stoppedDownloads(body, process.platform === 'darwin' && !systemCerts()); if (!s0) return null
+  const repo = getRepo(repoOfAgent(agent) ?? ''), own = projectHosts(repo), sandbox = agentHosts(agentDir(agent.id))
   // Bug 463: git reaching the project's own remote (git fetch origin main) is kept off on purpose, not a download to allow: the agent hears why
-  const git = repo ? gitOwnHosts(command, s0.hosts, remoteUrls(repo)) : [], s = { ...s0, hosts: s0.hosts.filter((h) => !git.includes(h)) }
+  const git = repo ? gitOwnHosts(command, s0.hosts, remoteUrls(repo)) : []
+  // Bug 504: only hosts HQ would allow that its sandbox really lacked, a few at most
+  const s = offered({ ...s0, hosts: s0.hosts.filter((h) => !git.includes(h)) }, sandbox)
   // Bug 463: its ticket is handed in (the notice would go with it, records.ts sweepNotices): nothing is left that needs the download
   const done = HANDED_IN.includes(getTicket(agent.ticket_id ?? '')?.status ?? '')
-  if ((s.hosts.length || s.cert) && !done) attention('download_refused', stoppedWords(agent.display_name ?? agent.id, s, REGISTRY_WORDS, own), { agentId: agent.id, ticketId: agent.ticket_id })
+  const had = registryWords(sandbox) // Bug 494: the registries its sandbox had
+  if ((s.hosts.length || s.cert) && !done) attention('download_refused', stoppedWords(agent.display_name ?? agent.id, s, had, own), { agentId: agent.id, ticketId: agent.ticket_id })
   return git.length && repo ? gitWords(git, repo) : null
 }
 /** Bug 463: what an agent hears when git couldn't reach the project's own remote: nothing to fix, and where HQ keeps what it wanted. */
@@ -453,7 +472,7 @@ function recordTask(agent: Agent, tool: string, input: Record<string, unknown>, 
 function handleMod(agent: Agent, action: string, url: URL, body: Record<string, unknown>, res: http.ServerResponse): void {
   const t = now()
   if (action === 'next') {
-    const end = t + Math.min(Number(url.searchParams.get('wait') ?? 15000), 25000)
+    const end = t + clampInt(url.searchParams.get('wait'), 15000, 0, 25000) // Bug 507: `abc` was a NaN timer, looking every millisecond
     // Bug 99: it looks once now, then again when something that could give it a batch changes (wake.ts), when a hold ends or a batch
     // falls due (nextDeadline), or every NEXT_BACKSTOP_MS at most. A wake looks on the next turn of the event loop, after the code that
     // woke it has finished: an urgent message is marked delivered right after it is stored, and must not be handed out as well.
@@ -486,16 +505,16 @@ function handleMod(agent: Agent, action: string, url: URL, body: Record<string, 
       const s = turns.get(agent.id) ?? { prompt: 0, stop: 0 }; s.start = { id: String(body.turnId ?? ''), at: ++turnSeq }; turns.set(agent.id, s) }
     const bid = String(body.id ?? ''), late = body.late === true, fits = !late || lateReportFits(agent, bid, body.handed) // Bug 140: a resend counts for its own hand-out only
     if (kind === 'turn.start' && !body.agentId && late && body.over !== true) startedWhileAway(agent)
-    if (kind === 'batch_received' && fits) markReceived(bid)
+    if (kind === 'batch_received' && fits) markReceived(agent.id, bid) // Bug 497: its own batch only
     if (kind === 'batch_submitted' && fits) {
-      if (late) submittedWhileAway(agent, bid, body.interrupted === true); else markSubmitted(bid)
+      if (late) submittedWhileAway(agent, bid, body.interrupted === true); else markSubmitted(agent.id, bid)
       if (agent.interrupted_at) wake(agent.id) // Bug 110: submitted after an interrupt is dropped; look now
     }
     if (kind === 'turn.complete' && !body.agentId) turnEnded(agent, body.isAborted === true) // the agent's own turn, not a helper's
     if (kind === 'turn.complete' && !body.agentId && late && stopLost(agent.id, body)) stoppedWhileAway(agent, String(body.answer ?? ''))
     else if (kind === 'turn.complete' && !body.agentId && late && failureLost(agent.id, body)) failedWhileAway(agent, String(body.reason))
-    if (kind === 'batch_submit_failed' && fits) requeue(bid, 'submit_failed')
-    if (kind === 'plugin.register' && body.name && body.name !== 'hq') attention('foreign_mod', `${agent.id}: another mod tried to load: ${body.name}`, { agentId: agent.id })
+    if (kind === 'batch_submit_failed' && fits) requeue(agent.id, bid, 'submit_failed')
+    if (kind === 'plugin.register' && body.name !== 'hq') attention('foreign_mod', `${agent.id}: another mod tried to load: ${body.name || '(no name)'}`, { agentId: agent.id }) // Bug 526
     if (kind === 'session.measure') {
       const u = (body.usage ?? {}) as { context?: { tokens?: number; percent?: number }; rateLimits?: { kind: string; percentUsed: number }[]; cost?: { usd?: number } }
       const fh = u.rateLimits?.find((r) => r.kind === 'five_hour')?.percentUsed ?? null; const sd = u.rateLimits?.find((r) => r.kind === 'seven_day')?.percentUsed ?? null
@@ -522,28 +541,51 @@ function handleMod(agent: Agent, action: string, url: URL, body: Record<string, 
 }
 
 export function startHooksServer(): http.Server {
-  const srv = http.createServer(async (req, res) => {
-    try { await route(req, res) } catch (e) {
-      emit({ agentId: null, source: 'system', kind: 'backend.error', payload: { server: 'hooks', url: req.url?.replace(/\/(hooks|mod)\/[^/]+/, '/$1/…'), error: String(e) } })
-      if (!res.headersSent) json(res, e instanceof TooLarge ? 413 : 500, { error: e instanceof TooLarge ? e.message : 'HQ error' }); else res.end()
-    }
+  // Bug 507: guarded (reqguard.ts): a throw is answered; only one on a request whose token was checked is reported
+  const srv = guardedServer('hooks', route, (e, req) => {
+    const url = req.url?.replace(/\/(hooks|mod)\/[^/]+/, '/$1/…').replace(/^\/tmux\/([^/]+)\/[^/]+/, '/tmux/$1/…') // no token in the log (Bug 505: a tmux one too)
+    emit({ agentId: null, source: 'system', kind: 'backend.error', payload: { server: 'hooks', url, error: String(e) } })
   })
   upFrom = one<{ id: number | null }>('SELECT MAX(id) AS id FROM events')?.id ?? 0 // Bug 346
+  markUrlTokens()
   srv.listen(PORTS.hooks, BIND); return srv
 }
+/** Bug 510: an agent's token comes in the X-HQ-Token header (Bug 87 for the hooks; the mod since this bug), never in a URL: Claude Code and the
+ *  mod print a request's URL in their errors, and the mod reported those to `events`. In the path (`/hooks/<token>`, `/mod/<token>/<action>`) it is
+ *  taken only from an agent started before the first backend with this rule ran (`url_tokens_until`, kept in settings): one started earlier may
+ *  still send it that way until it restarts. Once none of those is left, the path refuses everyone. */
+const URL_TOKENS_UNTIL = 'url_tokens_until'
+let urlTokensUntil = 0
+/** Reads `url_tokens_until`, or sets it to now on the first start with this rule: at start-up before anything can launch an agent (index.ts). */
+export function markUrlTokens(): void { urlTokensUntil ||= getSetting<number | null>(URL_TOKENS_UNTIL, null) ?? (setSetting(URL_TOKENS_UNTIL, now()), now()) }
+/** The agent this token is for; `inPath`: it came in the URL, so only an agent started before `url_tokens_until`. */
+function tokenAgent(token: string, inPath: boolean): Agent | undefined {
+  const a = agentByToken(token); return a && (!inPath || a.started_at < urlTokensUntil) ? a : undefined
+}
 async function route(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
-  const url = new URL(req.url ?? '/', 'http://x'); const parts = url.pathname.split('/').filter(Boolean)
-  const body = req.method === 'POST' ? asObject(await readJson(req, 8 * 1024 * 1024)) : {} // hooks carry whole tool outputs
-  // Bug 87: the token comes in a header. `/hooks/<token>` is still taken from agents started before that change, until they restart.
-  const hookToken = parts[0] === 'hooks' ? (parts.length === 1 ? req.headers[TOKEN_HEADER.toLowerCase()] : parts.length === 2 ? parts[1] : undefined) : undefined
-  if (typeof hookToken === 'string' && hookToken) {
-    const a = agentByToken(hookToken); if (!a) return json(res, 403, { error: 'bad token' })
-    if (!body.hook_event_name) return json(res, 200, {})
+  // Bug 522: another host's name or a web page's request is refused, /hello too. The port is the one it came in on (a test's server listens on one the OS picks)
+  const no = agentRefusal(req, req.socket.localPort ?? PORTS.hooks); if (no) return json(res, 403, { error: no })
+  const url = requestUrl(req.url, 'http://x'); if (!url) { res.writeHead(400, closing(req)); res.end(); return } // Bug 507: not a path
+  const parts = url.pathname.split('/').filter(Boolean)
+  if (answerHello(req, url, res, 'hooks')) return // Bug 491: agents' scripts ask HQ to prove it is HQ before they send a token
+  // Bug 507: the body is read only once the token is checked (each route below), so someone without one gets nothing read. Hooks carry whole tool outputs: 8 MB
+  const trustedBody = async (): Promise<Record<string, unknown>> => { trust(req); return req.method === 'POST' ? asObject(await readJson(req, 8 * 1024 * 1024)) : {} }
+  // Bugs 87, 510: the token comes in a header: `/hooks` and `/mod/<action>`. In the path only from an agent started before that (tokenAgent).
+  const header = req.headers[TOKEN_HEADER.toLowerCase()], inPath = parts.length === (parts[0] === 'hooks' ? 2 : 3)
+  const token = (parts[0] === 'hooks' && parts.length <= 2) || (parts[0] === 'mod' && (parts.length === 2 || parts.length === 3))
+    ? (inPath ? parts[1] : typeof header === 'string' ? header : '') : ''
+  if (token && parts[0] === 'hooks') {
+    const a = tokenAgent(token, inPath); if (!a) return json(res, 403, { error: 'bad token' })
+    const body = await trustedBody(); if (!body.hook_event_name) return json(res, 200, {})
     try { return handleHook(a, body, res) } catch (e) { emit({ agentId: a.id, source: 'system', kind: 'hook.error', payload: { error: String(e) } }); return json(res, 200, {}) }
   }
-  if (parts[0] === 'mod' && parts[1] && parts[2]) { const a = agentByToken(parts[1]); if (!a) return json(res, 403, { error: 'bad token' }); return handleMod(a, parts[2], url, body, res) }
+  if (token && parts[0] === 'mod') {
+    const a = tokenAgent(token, inPath); if (!a) return json(res, 403, { error: 'bad token' })
+    return handleMod(a, parts.at(-1)!, url, await trustedBody(), res)
+  }
   if (parts[0] === 'tmux' && parts[1] && parts[2] && parts[3]) {
-    const a = getAgent(parts[1]); if (!a || tmuxToken(parts[1]) !== parts[2]) return json(res, 403, {})
+    const a = getAgent(parts[1]); if (!a || !sameSecret(parts[2], tmuxToken(parts[1]))) return json(res, 403, {}) // Bug 513
+    trust(req)
     // Someone attached from a real terminal holds delivery until they detach (+ the usual grace). HQ's own terminal view doesn't.
     const lock = getSetting('takeover_lock_s', DEFAULTS.takeover_lock_s) * 1000
     const external = (await tmux.clientPids(a.tmux_session)).filter((pid) => !isBridgePid(pid)).length

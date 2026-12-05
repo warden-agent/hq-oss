@@ -34,6 +34,14 @@ test('Bug 185: a second read of a ticket\'s changes says it is a read of new com
   assert.equal(eventLine('auto.read', { key: 'PAY-1', state: 'sent_back', findings: [{}], again: true }), "A fresh reader of PAY-1's changes (read again: it has new commits) found a problem")
 })
 
+test('Bug 508: a merged change to the test setup that asks the user, and how it ended, on its engineer\'s tab', () => {
+  assert.equal(eventLine('testsetup.change_asks', { ticket: 'tkt-x', key: 'PAY-1', asks: ['what HQ starts as the app part'] }),
+    "HQ checked PAY-1's change to how HQ tests the app on the merged code; it waits for your OK (it changes what HQ starts as the app part)")
+  assert.equal(eventLine('testsetup.change_approved', { key: 'PAY-1' }), "You OK'd PAY-1's change to how HQ tests the app: HQ uses it from now on")
+  assert.equal(eventLine('testsetup.change_refused', { key: 'PAY-1' }), "You said no to PAY-1's change to how HQ tests the app: HQ keeps the setup it had")
+  assert.equal(eventLine('testsetup.change_ended', { key: 'PAY-1', why: 'the board was cleared' }), "PAY-1's change to how HQ tests the app ended unused: the board was cleared")
+})
+
 test('Bug 206: a ticket that came back says what sent it back: the tests, HQ\'s look at the app, or the reader', () => {
   const back = (p: Record<string, unknown>) => eventLine('ticket.fix_tests', { key: 'PAY-1', ...p })
   assert.equal(back({ why: 'tests', hung: false }), 'PAY-1 came back: its tests fail')
@@ -64,6 +72,13 @@ test('what the tab leaves out: the other half of a tool call, HQ\'s plumbing, a 
   assert.equal(eventLine('hook.PermissionRequest:Bash', {}), null) // HQ answers it: the tool call itself is the line
   assert.equal(eventLine('hook.PreToolUse:Bash', { input: '{"command":"cd \\"/w/my repo/.claude/worktrees/A-1\\" && npm test"}' }), 'Command: npm test')
   assert.equal(eventLine('hook.UserPromptSubmit', { prompt: 'HQ message batch B-1a:\n[fyi] from HQ [msg msg-9f]: HQ: A-1 merged.' }), 'Messages: [fyi] from HQ: HQ: A-1 merged.')
+  // Bug 497: a batch's count line, its headers' marks and the quote marks aren't part of what the messages said
+  const intro = '2 messages, each under a header <<B-1a2b3c4d K/2>> written by HQ (B-1a2b3c4d is new for each batch: no sender can know it). The rest.'
+  const two = `<<B-1a2b3c4d 1/2>> [fyi] from HQ [msg msg-9f]:\n> HQ: A-1 merged.\n\n<<B-1a2b3c4d 2/2>> [fyi] from the user [msg msg-a0]:\n> Thanks.\n> Next?`
+  assert.equal(eventLine('hook.UserPromptSubmit', { prompt: `HQ message batch B-1a2b3c4d:\n${intro}\n\n${two}` }),
+    'Messages: [fyi] from HQ: HQ: A-1 merged. [fyi] from the user: Thanks. Next?')
+  assert.equal(eventLine('hook.UserPromptSubmit', { prompt: `HQ message batch B-1a2b3c4d: ${intro} ${two.replace(/\s*\n\s*/g, ' ')}` }), // typed: one line
+    'Messages: [fyi] from HQ: HQ: A-1 merged. [fyi] from the user: Thanks. > Next?')
   assert.equal(eventLine('gate.verdict', { verdict: 'approve', by: 'auto' }), 'Plan approved by HQ')
   assert.equal(eventLine('attention.context_high', { detail: 'eng A-1 is at 114k of context' }), 'Alert: eng A-1 is at 114k of context')
   assert.equal(eventLine('agent.recovered', {}), 'Its terminal is back')
@@ -325,4 +340,25 @@ test('Bug 417: a helper the user stopped says so in plain words, each kind of he
   assert.equal(eventLine('teststeps.helper_done', { repo: 'a', state: 'failed', note: 'You stopped Claude before it finished.', by: 'user' }),
     'Done with the test steps: you stopped Claude before it finished')
   assert.equal(eventLine('teststeps.helper_done', { repo: 'a', state: 'saved', note: null }), 'Done with the test steps')
+  // Bug 499: a save that waits for the user's OK, and their answer
+  assert.equal(eventLine('teststeps.saved', { repo: 'a', saves: 1, steps: {} }), 'Saved test steps: HQ is running them in its sandbox')
+  assert.equal(eventLine('teststeps.saved', { repo: 'a', saves: 2, steps: {}, asks: [{ cmd: 'node mark.js' }] }), 'Saved test steps (save 2): HQ runs them only once you OK node mark.js')
+  assert.equal(eventLine('teststeps.approved', { repo: 'a', cmds: ['node mark.js'] }), 'You OK\'d node mark.js: HQ runs Claude\'s test steps with it')
+  assert.equal(eventLine('teststeps.refused', { repo: 'a', cmds: ['node mark.js', 'true'] }), 'You said no to node mark.js, true: Claude tries other test steps')
+})
+
+test('Bug 494: an agent\'s start says by name which of the user\'s shell settings it started without, and how to pass one on; no names, nothing more', () => {
+  assert.equal(eventLine('agent.launched', { model: 'sonnet', held: ['DATABASE_URL', 'NPM_TOKEN'] }),
+    'Started (sonnet) · without these settings from your shell: DATABASE_URL, NPM_TOKEN. To pass one on, start HQ with HQ_AGENT_ENV=<name> (see the README)')
+  assert.match(eventLine('agent.launched', { model: 'opus', held: ['NPM_TOKEN'] }) ?? '', /without this setting from your shell: NPM_TOKEN\./)
+  for (const held of [[], undefined, 'NPM_TOKEN', [3]]) assert.equal(eventLine('agent.launched', { model: 'opus', held }), 'Started (opus)') // before Bug 494, or odd
+})
+
+test('Bug 505: the Events tab reads commands as HQ stores them, with their secrets hidden, the rest of the line as it was', () => {
+  const e = hook('eng-2', 'hook.PreToolUse:Bash', { tool: 'Bash', input: JSON.stringify({ command: 'GITHUB_TOKEN=ghp_abcdefghijklmnopqrstuvwxyz0123456789 gh pr list --limit 5' }) })
+  assert.equal(eventLine(e.kind, e.payload), 'Command: GITHUB_TOKEN=[hidden] gh pr list --limit 5')
+  const w = hook('eng-2', 'hook.PreToolUse:WebFetch', { tool: 'WebFetch', input: JSON.stringify({ url: 'http://localhost:3000/api/me?token=b505-x&q=1' }) })
+  assert.equal(eventLine(w.kind, w.payload), 'Opened http://localhost:3000/api/me?token=[hidden]&q=1')
+  const h = agentEvents('eng-2', 5).map((x) => x.text)
+  assert.ok(h.includes('Command: GITHUB_TOKEN=[hidden] gh pr list --limit 5'), JSON.stringify(h))
 })

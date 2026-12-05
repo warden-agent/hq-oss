@@ -249,7 +249,7 @@ test('a request runs to the end with nobody pressing anything: starts after the 
   await until(t2, 'merged')
   await turnEnds(p)
   const r = await waitFor('the run to finish', async () => (await runs(p)).find((x: any) => x.status === 'finished'))
-  assert.match(r.summary, new RegExp(`${t1.key}: Orders \\(tests passed: 1 passed, (\\d+|under 1) s\\)`))
+  assert.match(r.summary, new RegExp(`${t1.key}: Orders \\(tests passed: 1 passed, (\\d+|under 1) s; changes not read: a size S ticket, nothing flagged\\)`)) // Bug 495
   assert.match(r.summary, new RegExp(`${t2.key}: Invoices`)); assert.ok(r.start_sha && r.end_sha && r.start_sha !== r.end_sha)
   assert.doesNotMatch(r.summary, /Worth a look|app/) // nothing to open here, and that isn't news for every ticket
   assert.equal(fs.existsSync(path.join(hq.home, 'fake-checks.jsonl')), false, 'tickets with no criteria: no reader was asked anything')
@@ -529,8 +529,10 @@ test('Bug 70: no tests stays quiet at the start of a run: the first ticket often
 
 test('Bug 70: one flaky failure opens no repair: the check runs twice before it does', async () => {
   const p = await project('flaky', { auto: false })
-  // Fails once, then passes. The marker sits in the package cache: the one folder two sandboxed runs share, on a Mac and on Linux (whose runs get a /tmp of their own).
-  fs.writeFileSync(path.join(p.dir, 'test', 'flaky.test.js'), `const fs = require('node:fs'), f = process.env.npm_config_cache + '-flaky-' + ${JSON.stringify(path.basename(hq.root))}
+  // Fails once, then passes. The marker sits in the project's folder for its runs with the network off (Bug 517: where Go's build cache goes): the one folder
+  // two of its test runs share, on a Mac and on Linux (whose runs get a /tmp of their own)
+  fs.writeFileSync(path.join(p.dir, 'test', 'flaky.test.js'), `const fs = require('node:fs')
+const f = require('node:path').dirname(process.env.GOCACHE) + '/flaky-' + ${JSON.stringify(path.basename(hq.root))}
 require('node:test').test('sometimes', () => { if (fs.existsSync(f)) fs.unlinkSync(f); else { fs.writeFileSync(f, 'x'); throw new Error('flaked') } })\n`)
   sh(p.dir, 'add', '.'); sh(p.dir, 'commit', '-qm', 'a flaky test')
   assert.equal((await hq.api(`repos/${p.repo.id}/auto`, { on: true })).status, 200); const t1 = await ticket(p, 'One'); await turnEnds(p)
@@ -738,6 +740,43 @@ function sql(query: string, ...args: (string | number)[]): any[] {
   try { const s = db.prepare(query); return /^select/i.test(query) ? s.all(...args) : (s.run(...args), []) } finally { db.close() }
 }
 const changes = (): any[] => sql("SELECT payload FROM events WHERE kind = 'auto.test_changed' ORDER BY id").map((e) => JSON.parse(e.payload))
+
+test('Bug 500: on auto, a repair\'s command that may run no tests goes to the user, one that ran none is refused, and the user\'s OK takes it as HQ would', async () => {
+  const p = await project('b500ask')
+  const t0 = await ticket(p, 'Zero'), t1 = await ticket(p, 'One'); await turnEnds(p)
+  // Zero merges first: what `npm test` counted then (3 tests) is what a repair's command is measured against
+  const e0 = await engineer(t0), e1 = await engineer(t1); await work(p, t0, e0, { 'test/a.test.js': PASS, 'test/b.test.js': PASS }); await until(t0, 'merged')
+  breakMain(p); await work(p, t1, e1, { 'one.txt': '1\n' })
+  const r = await repair(p), er = await engineer(r), told = (re: RegExp) => waitFor(`HQ to tell the repair ${re}`, async () =>
+    (await hq.state()).messages.find((m: any) => m.from_id === 'hq' && m.to_id === er.id && re.test(m.body)))
+  // A command that passes whatever happens: HQ's run passes, and it isn't saved; the user is asked, and auto says it waits for them
+  assert.equal((await propose(er, 'true', 'everything')).isError, false)
+  const asked = JSON.parse(await waitFor('the question', async () => (await repoNow(p)).test_cmd_proposed))
+  assert.equal(asked.now, 'true'); assert.match(asked.why, /isn't a plain run of the tests: `true` runs no tests/); assert.equal((await repoNow(p)).test_cmd, null)
+  const att = (await hq.state()).attention.find((a: any) => a.kind === `test_cmd_proposed:${p.repo.id}` && !a.resolved_at)
+  assert.match(att.detail, /wants to change the test command to: true\. It leaves out: everything\. HQ didn't take it by itself: /)
+  assert.match(await waitFor('auto to say who it waits for', async () => (await repoNow(p)).auto_waiting?.startsWith('A repair') && (await repoNow(p)).auto_waiting),
+    /waits for your OK: Use it, or Keep the old one, below/)
+  assert.match((await told(/so the user decides/)).body, /HQ doesn't take it by itself \(it isn't a plain run/)
+  assert.equal((await hq.api(`repos/${p.repo.id}/test-cmd-answer`, { use: false })).status, 200)
+  assert.equal((await repoNow(p)).test_cmd, null); assert.equal((await repoNow(p)).test_cmd_proposed, null); await told(/the user said no/)
+  // One that ran no tests (HQ counted 0): refused in every mode, nobody asked
+  fs.writeFileSync(path.join(wt(p, r), 'test', 'later.test.js'), "require('node:test').test.todo('later')\n"); sh(wt(p, r), 'add', '.'); sh(wt(p, r), 'commit', '-qm', 'later')
+  assert.equal((await propose(er, 'node --test test/later.test.js', 'the rest')).isError, false)
+  assert.match((await told(/ran no tests/)).body, /^HQ: your test command passed, but it ran no tests \(HQ counted 0 in its output\), so nothing changed\./)
+  assert.equal((await repoNow(p)).test_cmd_proposed, null)
+  // Fewer tests than before though it says it leaves nothing out: asked. The user's OK takes it as auto would: saved, the run's change, the TPM told
+  assert.equal((await propose(er, 'node --test test/ok.test.js test/a.test.js', 'nothing')).isError, false)
+  const fewer = JSON.parse(await waitFor('the second question', async () => (await repoNow(p)).test_cmd_proposed))
+  assert.match(fewer.why, /fewer tests than the command it replaces \(3 before, 2 now\), though it says it leaves nothing out/)
+  assert.equal((await hq.api(`repos/${p.repo.id}/test-cmd-answer`, { use: true })).status, 200)
+  assert.equal((await repoNow(p)).test_cmd, 'node --test test/ok.test.js test/a.test.js'); assert.equal((await repoNow(p)).test_cmd_proposed, null)
+  assert.equal(JSON.parse((await runs(p))[0].test_change).now, 'node --test test/ok.test.js test/a.test.js')
+  assert.deepEqual(changes().filter((c) => c.repo === p.repo.id).map((c) => [c.now, c.by]), [['node --test test/ok.test.js test/a.test.js', 'user']])
+  await told(/has the user's OK and is saved\. Commit anything left, then call open_pr/) // its branch has a commit: it goes on to open_pr
+  await waitFor('the TPM to hear', async () => (await hq.state()).messages.find((m: any) => m.to_id === p.tpm.id && /and the user OK'd it/.test(m.body)))
+  await openPr(er); await until(r, 'merged'); await until(t1, 'merged')
+})
 
 test('Bug 109: proposing the command that is already saved changes nothing: the repair lands as code, and no change is recorded', async () => {
   const p = await project('samecmd'), cmd = 'node --test'
@@ -1560,7 +1599,8 @@ test('HQ opens the app before it merges: a clean look is on the merged ticket an
   assert.deepEqual(await lookOf(t), { ran: 'pass', pages: 1, ms: 5, known: 0, offline: [] }); assert.deepEqual(looks(), [`${t.key} pass`]) // a clean app is opened once
   await turnEnds(p)
   const r = await waitFor('the run to finish', async () => (await runs(p)).find((x: any) => x.status === 'finished'))
-  assert.match(r.summary, new RegExp(`- ${t.key}: Thing \\(tests passed: 1 passed, (\\d+|under 1) s; app opened, 1 page\\)`)); assert.doesNotMatch(r.summary, /Worth a look/)
+  assert.match(r.summary, new RegExp(`- ${t.key}: Thing \\(tests passed: 1 passed, (\\d+|under 1) s; app opened, 1 page; changes not read: a size S ticket, nothing flagged\\)`))
+  assert.doesNotMatch(r.summary, /Worth a look/)
   assert.equal(await shown(p), '') // the tester, if it ran, was over before the run ended
   assert.equal(sh(p.dir, 'status', '--porcelain'), ''); assert.equal(sh(p.dir, 'worktree', 'list').split('\n').filter((l) => l.includes('hq-test')).length, 0)
 })
@@ -1726,7 +1766,7 @@ const reads = () => readerCalls().filter((c) => /finished software ticket/.test(
 const SUB_TEST = "const t=require('node:test'),a=require('node:assert');t.test('subtracts',()=>{a.equal(require('../sub').sub(5,3),2)})\n", SUB = 'exports.sub=(a,b)=>a-b\n'
 const S1 = { criterion: 'A1', file: 'test/sub.test.js', name: 'subtracts' }
 
-test('a ticket worth a second look is read before it merges: findings send it back once in the reader\'s words; fixed, it merges without another read', async () => {
+test('a ticket worth a second look is read before it merges: findings send it back once in the reader\'s words; its fix is read too (Bug 495) and merges', async () => {
   const p = await project('diffcheck'), t = await withCriteria(p, 'Adding', CRIT, { size: 'M' }); await turnEnds(p)
   const e = await engineer(t); assert.equal(verdict(await plan(e, 'PLAN-TEXT-THE-READER-NEVER-SEES')), 'allow')
   const found = says('send_back', ['A1', 'add() subtracts: it should add.'], ['bug', 'add.js: add("2", 3) gives "23", not 5.'], ['style', 'Use a named function, it reads better.'])
@@ -1743,11 +1783,44 @@ test('a ticket worth a second look is read before it merges: findings send it ba
   assert.doesNotMatch(told.body, /named function/) // not about a criterion, not a bug: never reaches the engineer
   assert.deepEqual(await cameBack(e.id), [`${t.key} came back: a fresh reader of its changes found something to fix`]) // Bug 206: not "tests fail"
   const d = await diffCheck(t); assert.equal(d.state, 'sent_back'); assert.deepEqual(d.why, ['it is a size M ticket', 'one of its criteria has no test'])
-  const w = wt(p, t); fs.writeFileSync(path.join(w, 'add.js'), `${ADD}// fixed\n`); sh(w, 'add', '.'); sh(w, 'commit', '-qm', 'fixed'); assert.equal((await finish(e)).isError, false)
-  await until(t, 'merged'); assert.equal(reads().length, 1, 'one read, one send-back'); assert.equal((await tk(t)).auto_tries, 1); assert.equal((await tk(t)).fixing, null)
+  const w = wt(p, t); fs.writeFileSync(path.join(w, 'add.js'), `${ADD}// fixed\n`); fs.writeFileSync(path.join(w, 'notes.txt'), 'fixed\n')
+  sh(w, 'add', '.'); sh(w, 'commit', '-qm', 'fixed'); assert.equal((await finish(e)).isError, false)
+  await until(t, 'merged'); assert.equal(reads().length, 2, 'Bug 495: one send-back, and its fix read once more'); assert.match(reads()[1].prompt, /\+fixed\n/)
+  assert.equal((await tk(t)).auto_tries, 1); assert.equal((await tk(t)).fixing, null)
+  const d2 = await diffCheck(t); assert.equal(d2.state, 'ok'); assert.deepEqual(d2.why[0], 'its changes were sent back once, and this is its fix'); assert.equal(d2.back.length, 2)
   await turnEnds(p)
   const r = await waitFor('the run to finish', async () => (await runs(p)).find((x: any) => x.status === 'finished'))
-  assert.match(r.summary, new RegExp(`- ${t.key}: HQ's read of its changes sent it back once \\(A1: add\\(\\) subtracts: it should add\\. bug: add\\.js: [^\\n]+\\)\\n`))
+  assert.match(r.summary, new RegExp(`- ${t.key}: HQ's read of its changes sent it back once \\(A1: add\\(\\) subtracts: it should add\\. bug: add\\.js: [^\\n]+\\); its fix was read and `
+    + 'nothing was found\\n'))
+})
+
+// Bug 495: the commit that came back after a send-back merged with nobody reading it, and a hand-back of the same commit merged on its tests too
+test('Bug 495: a fix the reader still finds wanting, or the same commit handed back, waits for the user; Try again at that commit merges it unread', async () => {
+  const p = await project('b495fix'), t1 = await withCriteria(p, 'Still', [CRIT[0]], { size: 'M' }), t2 = await withCriteria(p, 'Same', [CRIT[0]], { size: 'M' }); await turnEnds(p)
+  const e1 = await engineer(t1), e2 = await engineer(t2), n0 = reads().length
+  const bug = says('send_back', ['bug', 'add.js: add("2", 3) gives "23", not 5.'])
+  assert.equal(verdict(await plan(e1, 'Plan.')), 'allow'); assert.equal(verdict(await plan(e2, 'Plan.')), 'allow')
+  await build(p, t1, e1, { 'add.js': ADD, 'test/add.test.js': ADD_TEST, 'notes.txt': `${bug}\n` }, { plan: false }); assert.equal((await finish(e1, [A1])).isError, false)
+  await until(t1, 'resolving')
+  // its fix keeps the problem the reader named: read once more, found wanting, and parked instead of a second send-back
+  const w1 = wt(p, t1); fs.writeFileSync(path.join(w1, 'add.js'), `${ADD}// tried\n`); sh(w1, 'add', '.'); sh(w1, 'commit', '-qm', 'tried'); assert.equal((await finish(e1)).isError, false)
+  const parked = await waitFor('it to wait for the user', async () => { const x = await tk(t1); return x.auto_parked_why ? x : null })
+  assert.match(parked.auto_parked_why, /^A fresh reader of its changes sent it back once, and still found problems in its fix\. bug: add\.js: add\("2", 3\)/)
+  assert.equal(parked.status, 'pr_ready'); assert.equal(reads().length, n0 + 2); assert.equal(fs.existsSync(path.join(p.dir, 'add.js')), false, 'not merged')
+  const d = await diffCheck(t1); assert.equal(d.state, 'parked'); assert.equal(d.sha, parked.finished_sha); assert.equal(d.back[0].about, 'bug')
+  // the user's Try again at that commit is their say: it merges with no third read, and the summary says it waited for them
+  assert.equal((await hq.api(`tickets/${t1.id}/auto-retry`, {})).status, 200); await until(t1, 'merged'); assert.equal(reads().length, n0 + 2)
+  // the same commit handed back after its send-back: nothing new to read, so no read, and it waits for the user too
+  await build(p, t2, e2, { 'sub.js': SUB, 'test/sub.test.js': SUB_TEST, 'notes2.txt': `${bug}\n` }, { plan: false }); assert.equal((await finish(e2, [S1])).isError, false)
+  await until(t2, 'resolving'); const n1 = reads().length; assert.equal((await finish(e2)).isError, false) // no new commit: the finding is "wrong", it says
+  const same = await waitFor('it to wait for the user', async () => { const x = await tk(t2); return x.auto_parked_why ? x : null })
+  assert.match(same.auto_parked_why, /found problems and it went back once, but its engineer handed back the same commit\. bug: /)
+  assert.equal(reads().length, n1, 'no read of a commit already read'); assert.equal((await diffCheck(t2)).unchanged, true)
+  await turnEnds(p)
+  const r = await waitFor('the run to finish', async () => (await runs(p)).find((x: any) => x.status === 'finished'))
+  assert.match(r.summary, new RegExp(`- ${t1.key}: HQ's read of its changes sent it back once \\(bug: [^\\n]+\\), and the reader still found problems in its fix `
+    + '\\(bug: [^\\n]+\\): it waited for you before it merged'))
+  assert.match(r.summary, new RegExp(`## Parked, needs you\\n- ${t2.key}: A fresh reader`))
 })
 
 // Bug 185: the reader read a ticket once, so a commit a second open_pr named merged unread
@@ -1795,7 +1868,8 @@ test('a small ticket with nothing flagged merges unread; one that deletes a test
   const e1 = await engineer(t1), e2 = await engineer(t2)
   assert.equal(verdict(await plan(e1, 'Plan.')), 'allow'); await build(p, t1, e1, { 'add.js': ADD, 'test/add.test.js': ADD_TEST }, { plan: false })
   assert.equal((await finish(e1, [A1])).isError, false); await until(t1, 'merged')
-  assert.equal(await diffCheck(t1), null); assert.equal(reads().length, 0) // size S, a test for its criterion, nothing flagged: no tokens spent
+  assert.equal(reads().length, 0) // size S, a test for its criterion, nothing flagged: no tokens spent, and no stop on the way (Bug 495)
+  assert.deepEqual({ ...await diffCheck(t1), at: 0 }, { state: 'skipped', at: 0, why: ['a size S ticket, nothing flagged'], sha: (await tk(t1)).finished_sha }) // and it says so
   assert.equal(verdict(await plan(e2, 'Plan.')), 'allow'); fs.rmSync(path.join(wt(p, t2), 'test', 'old.test.js'))
   await build(p, t2, e2, { 'sub.js': SUB, 'test/sub.test.js': SUB_TEST }, { plan: false }); assert.equal((await finish(e2, [S1])).isError, false); await until(t2, 'merged')
   const d = await diffCheck(t2); assert.equal(d.state, 'ok'); assert.deepEqual(d.why, ['it deleted tests']); assert.equal(reads().length, 1)
@@ -1803,6 +1877,8 @@ test('a small ticket with nothing flagged merges unread; one that deletes a test
   await turnEnds(p)
   const r = await waitFor('the run to finish', async () => (await runs(p)).find((x: any) => x.status === 'finished'))
   assert.match(r.summary, new RegExp(`- ${t2.key}: deleted tests: test/old\\.test\\.js`)); assert.doesNotMatch(r.summary, /read of its changes|weren't read/)
+  assert.match(r.summary, new RegExp(`- ${t1.key}: Small \\([^\\n]*; changes not read: a size S ticket, nothing flagged\\)\\n`))
+  assert.match(r.summary, new RegExp(`- ${t2.key}: Deletes \\([^\\n]*; changes read by HQ's reader\\)\\n`))
 })
 
 test('a read that can\'t be had never holds a merge, and the summary says nobody read it; turned off in settings, nothing is read', async () => {
@@ -1812,10 +1888,12 @@ test('a read that can\'t be had never holds a merge, and the summary says nobody
   assert.equal((await finish(e1, [A1])).isError, false); await until(t1, 'merged')
   assert.deepEqual({ ...await diffCheck(t1), at: 0 }, { state: 'unchecked', at: 0, why: ['it is a size L ticket'], error: "the reader couldn't be asked (API Error: Overloaded)",
     sha: (await tk(t1)).finished_sha })
+  assert.equal(reads().length, 2, 'Bug 495: asked once more at once before it merged unread')
   assert.equal((await hq.api('settings', { key: 'diff_check', value: 'off' })).status, 200)
   assert.equal(verdict(await plan(e2, 'Plan.')), 'allow')
   await build(p, t2, e2, { 'sub.js': SUB, 'test/sub.test.js': SUB_TEST, 'notes2.txt': `${says('send_back', ['bug', 'It would have gone back with the check on.'])}\n` }, { plan: false })
-  assert.equal((await finish(e2, [S1])).isError, false); await until(t2, 'merged'); assert.equal(await diffCheck(t2), null); assert.equal(reads().length, 1)
+  assert.equal((await finish(e2, [S1])).isError, false); await until(t2, 'merged'); assert.equal(reads().length, 2)
+  assert.deepEqual((await diffCheck(t2)).why, ["HQ's diff check is off in its settings"]) // Bug 495: and it says nobody read it
   await turnEnds(p)
   const r = await waitFor('the run to finish', async () => (await runs(p)).find((x: any) => x.status === 'finished'))
   assert.match(r.summary, new RegExp(`- ${t1.key}: its changes weren't read before it merged: the reader couldn't be asked \\(API Error: Overloaded\\)`))

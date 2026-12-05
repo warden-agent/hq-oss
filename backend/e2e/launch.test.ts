@@ -33,8 +33,12 @@ function holder(cwd: string, port: number): ChildProcess {
 async function nextBatch(agentId: string): Promise<string> {
   const b = await waitFor('a batch for the helper', async () => (await hq.modNext(agentId)).batch)
   await hq.modEvent(agentId, { kind: 'batch_received', id: b.id }); await hq.hook(agentId, { hook_event_name: 'UserPromptSubmit', prompt: b.text })
-  return b.text
+  return said(b.text)
 }
+/** Bug 497: what the messages in a batch say, without its count line, headers and quote marks (delivery.test.ts checks those); a launch prompt as it is.
+ *  A body's blank line is quoted too (">"), so a blank line before "<<" is always a header's. */
+const said = (text: string): string => !/^\d+ messages?, /.test(text) ? text
+  : text.split('\n\n<<').slice(1).map((m) => m.slice(m.indexOf('\n') + 1).replace(/^> ?/gm, '')).join('\n\n')
 
 test('Bug 37: Launch asks Claude, the user OKs its steps once, and HQ runs a two-part app from then on', async () => {
   const api = await freePort()
@@ -143,6 +147,10 @@ test('Bug 226: the helper tries the app on ports HQ gives it from its preview ra
   assert.doesNotMatch(brief, /3180/)
   const script = fs.readFileSync(path.join(hq.hqHome, 'agents', h, 'launch.sh'), 'utf8')
   assert.match(script, new RegExp(`export PORT='?${given[0]}'?\n`)); assert.match(script, new RegExp(`export HQ_TRY_PORTS='${given.join(' ')}'`))
+  // Bug 520: its sandbox reaches this machine through the proxy on those ports and HQ's hook address only, never every port
+  const local = JSON.parse(fs.readFileSync(path.join(hq.hqHome, 'agents', h, 'settings.json'), 'utf8')).sandbox.network.allowedDomains
+    .filter((d: string) => /^(127\.0\.0\.1|localhost|\[::1\])(:|$)/.test(d))
+  assert.deepEqual(local, [`127.0.0.1:${hq.ports.hooks}`, ...given.flatMap((p: number) => [`127.0.0.1:${p}`, `localhost:${p}`, `[::1]:${p}`])])
 
   // Another project's helper at the same time gets other ports
   const dir2 = hq.repo('porty2'); fs.rmSync(path.join(dir2, 'package.json')); sh(dir2, 'commit', '-qam', 'nothing to guess from')
@@ -865,7 +873,7 @@ test('Bug 361: Restart, Launch or a new ⚙ command during HQ\'s first run of th
   const run1 = await okd(h1, 'sleep 3 && node up.js')
   assert.equal((await hq.api(`previews/${repo.id}/start`, {})).status, 200) // the pane's Restart (and the top bar's Launch) post this
   const told = await nextBatch(h1)
-  assert.match(told, /: The app was started again during HQ's run of your steps \(the user's Restart or Launch, or a merge\), with the same steps\. /, told)
+  assert.match(told, /^The app was started again during HQ's run of your steps \(the user's Restart or Launch, or a merge\), with the same steps\. /, told)
   assert.match(told, /Real run on the user's checkout: the page answered at http:\/\/localhost:\d+\/\. Last output:[^]*B361 listening[^]*call launch_ok/, told)
   let p = await preview(repo.id); assert.notEqual(p.started_at, run1.started_at); assert.equal(p.status, 'running'); assert.equal(p.helper_state, 'working')
   assert.equal(await page(p.url), 'b361 up')
@@ -881,7 +889,7 @@ test('Bug 361: Restart, Launch or a new ⚙ command during HQ\'s first run of th
   assert.equal((await hq.api(`previews/${repo.id}/start`, {})).status, 200)
   await status('starting', mid.started_at)
   const told2 = await nextBatch(h2)
-  assert.match(told2, /: The app was started again[^]*Real run on the user's checkout: it stopped with code 3\. Last output:\n[^]*B361 boom[^]*Fix the steps/, told2)
+  assert.match(told2, /^The app was started again[^]*Real run on the user's checkout: it stopped with code 3\. Last output:\n[^]*B361 boom[^]*Fix the steps/, told2)
   assert.equal(sentTo(h2), sent2 + 1); assert.equal((await preview(repo.id)).helper_state, 'working')
 
   // A Stop of the run that replaced it: the helper goes as after any Stop (Bug 332), and the steps stay
@@ -910,7 +918,7 @@ test('Bug 361: Restart, Launch or a new ⚙ command during HQ\'s first run of th
   await waitFor('the restart after the merge', async () => (await preview(repo.id)).started_at !== run5.started_at, 20_000)
   await waitFor('HQ to tell the helper', () => sentTo(h4) > sent5, 30_000) // the restarted run sleeps 8 s before it answers
   const told4 = await nextBatch(h4)
-  assert.match(told4, /: The app was started again[^]*Real run on the user's checkout: the page answered at http:\/\/localhost:\d+\//, told4)
+  assert.match(told4, /^The app was started again[^]*Real run on the user's checkout: the page answered at http:\/\/localhost:\d+\//, told4)
   p = await preview(repo.id); assert.notEqual(p.started_at, run5.started_at); assert.ok(m.json.sha.startsWith(p.head), `${p.head} vs ${m.json.sha}`)
   assert.equal((await hq.mcp(h4, 'launch_ok')).isError, false); await gone(h4)
   await hq.api(`previews/${repo.id}/stop`, {})

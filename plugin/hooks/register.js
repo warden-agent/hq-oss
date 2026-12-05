@@ -1,17 +1,52 @@
 // HQ mod. Identity: HQ_AGENT_ID (non-secret, env) + its token file (HQ_TOKEN_FILE, else ~/.hq/agents/<id>/token) read in-process.
 // Delivers queued message batches with $.prompt.submit (waits for idle), reports telemetry, guards the model.
+// Bug 510: the token goes in the X-HQ-Token header, never in the URL ($.http.fetch names the URL in its errors, and the mod reports its errors to
+// HQ). And before each request the mod asks the server to prove it is HQ (Bug 491's hello, the proof hqhello.mjs checks), so a program that
+// took HQ's port while the backend was down for a restart gets no token: the mod counts it as HQ being away.
 let backend = ''
 let agentId = ''
 let token = ''
+let key = null // HQ's hello key (agents/hello-key, beside this agent's folder). null, no file: a backend from before Bug 491, asked as before
+let keyFile = ''
+const KEY_SHAPE = /^[0-9a-f]{64}$/ // hello.ts's
+let other = false // something other than HQ answered the last hello: said once on the agent's screen, until HQ answers again
 let pending = null
 let polling = false
 let followUp = false // Bug 135: an empty answer may be followed by one ask at once; each tick of the clock allows one more
 let atTool = false // Bug 297: the agent's own last model request asked for a tool (a turn that ends there ended on a refusal or an Escape, not an answer)
 let reports = [] // Bug 140: batch reports HQ hasn't answered yet: on their way, or `late` (HQ was away, most likely a restart)
 
+const hex = (b) => Array.from(b, (x) => x.toString(16).padStart(2, '0')).join('')
+const sha256 = async (b) => new Uint8Array(await crypto.subtle.digest('SHA-256', b))
+/** HMAC-SHA256 (RFC 2104) as hex, from SHA-256 alone: a mod has crypto.subtle.digest but no importKey or sign (Claude Code 2.1.322). */
+async function hmac(k, msg) {
+  let kb = new TextEncoder().encode(k); if (kb.length > 64) kb = await sha256(kb)
+  const m = new TextEncoder().encode(msg), inner = new Uint8Array(64 + m.length), outer = new Uint8Array(96)
+  for (let i = 0; i < 64; i++) { inner[i] = (kb[i] || 0) ^ 0x36; outer[i] = (kb[i] || 0) ^ 0x5c }
+  inner.set(m, 64); outer.set(await sha256(inner), 64)
+  return hex(await sha256(outer))
+}
+/** Whether HQ answers at `backend`: its answer to a fresh nonce is the proof only HQ's key gives (hello.ts `proof`, role 'hooks'). */
+async function isHq($) {
+  if (key === null) return true
+  // Bug 513: a file that holds no key (empty, a few characters) proves nothing: HQ makes a new one before it listens, so it is read again, and
+  // until it is a key HQ counts as away
+  if (!KEY_SHAPE.test(key)) { try { key = (await $.fs.read(keyFile)).trim() } catch (err) { /* still none */ } if (!KEY_SHAPE.test(key)) return false }
+  const n = new Uint8Array(16); crypto.getRandomValues(n)
+  const nonce = hex(n), r = await $.http.fetch(backend + '/hello?n=' + nonce, { method: 'GET' }).catch(() => null)
+  if (!r) return false // nothing listening: HQ is away
+  let got = ''; try { got = String(JSON.parse(r.text).proof || '') } catch (err) { /* not HQ's answer */ }
+  if (r.status === 200 && got === await hmac(key, 'hq-hello:hooks:' + nonce)) { other = false; return true }
+  if (!other) { other = true; $.ui.log('HQ: something other than HQ answers on its port; the mod waits for HQ') }
+  return false
+}
+/** One request to HQ's mod routes, with the token in its header, once the server has shown it is HQ; null when it hasn't (away, or not HQ). */
+async function send($, path, init) {
+  if (!backend || !token || !(await isHq($))) return null
+  return $.http.fetch(backend + '/mod/' + path, { ...init, headers: { ...init.headers, 'x-hq-token': token } })
+}
 function post($, path, obj) {
-  if (!backend || !token) return Promise.resolve(null)
-  return $.http.fetch(backend + '/mod/' + token + '/' + path, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(obj) }).catch(() => null)
+  return send($, path, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(obj) }).catch(() => null)
 }
 
 // Bug 140: a report on a batch (got it, it's in, it failed). One that gets no answer is kept and sent again, in order, before the
@@ -46,7 +81,7 @@ async function poll($) {
   let again = false
   try {
     if (!(await sendLate($))) return // HQ is still away: the next tick tries again
-    const r = await $.http.fetch(backend + '/mod/' + token + '/next?wait=15000', { method: 'GET' })
+    const r = await send($, 'next?wait=15000', { method: 'GET', headers: {} })
     if (r && r.ok && r.text) {
       const data = JSON.parse(r.text)
       if (data && data.batch) {
@@ -72,16 +107,18 @@ export function register(on) {
     const home = (await $.env.get('HOME')) || ''
     const tokenFile = (await $.env.get('HQ_TOKEN_FILE')) || home + '/.hq/agents/' + agentId + '/token' // HQ_HOME may not be ~/.hq
     try { token = (await $.fs.read(tokenFile)).trim() } catch (err) { token = '' }
+    keyFile = tokenFile.replace(/[/][^/]+[/][^/]+$/, '/hello-key') // hqhello.mjs keyFileFor
+    try { key = (await $.fs.read(keyFile)).trim() } catch (err) { key = null }
     let usage = null
     try { usage = await $.session.usage() } catch (err) { usage = { error: String(err) } }
-    await post($, 'event', { kind: 'session.start', sessionId: await $.session.id(), model: await $.session.model(), cwd: await $.session.cwd(), usage, hasToken: !!token })
+    await post($, 'event', { kind: 'session.start', sessionId: await $.session.id(), model: await $.session.model(), cwd: await $.session.cwd(), usage, hasToken: !!token, checksHq: key !== null })
     $.clock.every(1500, () => { followUp = true; poll($) })
     return next(e)
   })
   on('plugin.register', async ($, e, next) => {
     const name = e.plugin || e.name || null
     post($, 'event', { kind: 'plugin.register', name })
-    if (name && name !== 'hq') return { refuse: 'HQ: only the hq mod may load in an HQ agent' }
+    if (name !== 'hq') return { refuse: 'HQ: only the hq mod may load in an HQ agent' } // Bug 526: one with no name too
     return next(e)
   })
   on('turn.start', async ($, e, next) => {

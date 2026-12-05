@@ -18,7 +18,7 @@
   - DM rate limits.
   - Event retention.
   - Stale worktree locks cleared.
-  - Trust pre-accepted under Claude Code's own `~/.claude.json` lock.
+  - Agents trust their folder for their own session only; HQ never writes `~/.claude.json`, so your own `claude` still asks about your projects.
 - **Tests.** Unit tests, a zero-token e2e suite against a fake Claude Code (`backend/e2e/`), and GitHub Actions CI.
 
 ## Not built yet

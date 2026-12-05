@@ -1,8 +1,9 @@
 // Repos: adding one (path or the folder dialog) and keeping its checkout in step with GitHub (see reposync.ts).
 import fs from 'node:fs'
 import path from 'node:path'
-import { execFile } from 'node:child_process'
-import { DEFAULTS, GH_CONFIG_DIR, GITHUB_ACCOUNT, modeOr } from './config.ts'
+import { gitExec } from './gitsafe.ts'
+import { DEFAULTS, modeOr } from './config.ts'
+import { ghOptsOrNull, noAccount } from './ghaccount.ts'
 import { attention, resolveKind } from './attention.ts'
 import { findRepos, repoAround, repoRoot, syncCheckout, type RepoCandidate } from './reposync.ts'
 import { canPush } from './github.ts'
@@ -12,10 +13,10 @@ import { bus, emit, patch } from './events.ts'
 import { id } from './util.ts'
 import { getRepo, localOnly, repos, syncBlocks, type Repo } from './records.ts'
 
-export const ghOpts = () => ({ ghConfigDir: GH_CONFIG_DIR, account: GITHUB_ACCOUNT })
+export { ghOpts } from './ghaccount.ts'
 
 export const git = (cwd: string, ...args: string[]): Promise<string> => new Promise((resolve, reject) =>
-  execFile('git', ['-c', 'core.hooksPath=/dev/null', ...args], { cwd }, (err, out, errOut) => err ? reject(new Error(errOut || err.message)) : resolve(out.trim())))
+  gitExec(args, { cwd }, (err, out, errOut) => err ? reject(new Error(errOut || err.message)) : resolve(out.trim())))
 
 const syncing = new Map<string, Promise<Repo>>() // one sync per repo at a time (git index/ref locks)
 /** The first ticket number free of what's in the folder: `refs` are hq/ branches (hq/<feature>/T-03-add-it), `dirs` worktree folders (T-03). Clear and Remove from HQ leave those
@@ -86,11 +87,12 @@ export function syncRepo(repoId: string): Promise<Repo> {
   const job = (async () => {
     const repo = getRepo(repoId); if (!repo) throw new Error('unknown repo')
     emit({ agentId: null, source: 'system', kind: 'repo.sync.start', payload: { repo: repo.name } })
-    const r = await syncCheckout(repo.path, ghOpts())
+    const o = ghOptsOrNull() // Bug 492: none set → not fetched, and the notice says what to do
+    const r = await syncCheckout(repo.path, o, noAccount(`reach ${repo.name} on GitHub`))
     const fields: Record<string, string | number | null> = { kind: r.kind, sync_ok: r.ok ? 1 : 0, sync_status: r.status, sync_detail: r.detail, synced_at: now() }
     if (r.ok) Object.assign(fields, { remote: r.remote, default_branch: r.defaultBranch, head: r.head, empty: r.empty ? 1 : 0 })
-    if (r.ok && r.kind === 'github' && r.slug) { // decides local-only (records.ts usesGithub); GitHub couldn't be asked → keep what was known
-      const cp = await canPush(r.slug, ghOpts()); if (cp !== null) fields.can_push = cp ? 1 : 0
+    if (r.ok && r.kind === 'github' && r.slug && o) { // decides local-only (records.ts usesGithub); GitHub couldn't be asked → keep what was known
+      const cp = await canPush(r.slug, o); if (cp !== null) fields.can_push = cp ? 1 : 0
     }
     if (!getRepo(repoId)) return repo // removed from HQ during the fetch
     const keys = Object.keys(fields); run(`UPDATE repos SET ${keys.map((k) => `${k} = ?`).join(', ')} WHERE id = ?`, ...keys.map((k) => fields[k]!), repoId)
@@ -103,6 +105,8 @@ export function syncRepo(repoId: string): Promise<Repo> {
   })().finally(() => syncing.delete(repoId))
   syncing.set(repoId, job); return job
 }
+/** Bug 492: the account HQ acts as changed, so each GitHub repo is fetched again as it (or shows why it can't be). */
+export function syncGithubRepos(): void { for (const r of repos()) if (r.kind === 'github') void syncRepo(r.id).catch(() => {}) }
 /** Resolves once a sync under way is over. */
 export const syncDone = (repoId: string): Promise<unknown> => (syncing.get(repoId) ?? Promise.resolve()).catch(() => {})
 /** Tells the user when a repo's work turns local-only (HQ can't push to it) or goes back to PRs. */

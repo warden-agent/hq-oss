@@ -6,10 +6,12 @@
 import { test, before, after } from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
+import http from 'node:http'
 import path from 'node:path'
 import type { Browser, Page } from 'playwright-core'
 import { headlessShell } from '../src/smoke.ts'
 import { startHq, waitFor, exitPlanMode, sh, type Hq } from './harness.ts'
+import { watchPolicy } from './pagecsp.ts'
 
 const WIDTHS = [1440, 1100, 820], HEIGHT = 900
 const EXE = headlessShell()
@@ -104,9 +106,11 @@ const SHOTS = process.env.HQ_UISWEEP_SHOTS
 let shot = 0
 /** The page at one width with the side panel and the app pane as asked (the page remembers both in the browser's storage), `then` done, and
  *  the layout settled. The caller closes it. */
+const refusedOn = new WeakMap<Page, () => string[]>() // Bug 506: what the page's content policy refused on each page opened
 async function opened(width: number, look: Look): Promise<Page> {
   const page = await browser.newPage({ viewport: { width, height: look.height ?? HEIGHT } })
   try {
+    refusedOn.set(page, await watchPolicy(page))
     await page.addInitScript((kv) => { for (const [k, v] of Object.entries(kv)) localStorage.setItem(k, v) },
       { 'hq.panelOpen': look.panel ? '1' : '0', [`hq.preview.${repoId}`]: JSON.stringify({ open: look.app }) })
     await page.goto(url); await page.waitForSelector('.react-flow__node'); await still(page)
@@ -122,6 +126,7 @@ async function sweep(look: Look): Promise<string[]> {
     try {
       if (SHOTS) { fs.mkdirSync(SHOTS, { recursive: true }); await page.screenshot({ path: path.join(SHOTS, `${String(shot).padStart(2, '0')}-${width}.png`) }) }
       for (const p of await (look.check ?? problems)(page)) found.push(`${width} px: ${p}`)
+      for (const p of refusedOn.get(page)!()) found.push(`${width} px: the page's content policy refused ${p}`)
     } finally { await page.close() }
   }
   return found
@@ -152,8 +157,51 @@ test('each check sees a fault planted on the page, and the page as it is has non
       const zoom = document.querySelector<HTMLElement>('.react-flow__controls')!, r = document.querySelector('.react-flow__node')!.getBoundingClientRect()
       Object.assign(zoom.style, { position: 'fixed', left: `${r.left + 5}px`, top: `${r.top + 5}px`, bottom: 'auto', margin: '0' })
     }, covered)
+    // Bug 506: something the content policy refuses (an inline script) is seen
+    await page.evaluate(() => document.head.appendChild(Object.assign(document.createElement('script'), { textContent: 'window.b506 = 1' })))
+    await waitFor('the refusal to be seen', async () => refusedOn.get(page)!().some((r) => /^script-src(-elem)? refused inline/.test(r)))
   } finally { await page.close() }
 })
+
+// Bug 506: a page on another port of the host (which gets HQ's cookie with it) showed HQ inside a frame of its own, where a click landed; and the
+// ?token= link stayed in the address bar and the history. HQ's own frame (the app pane) must still show the app.
+test('Bug 506: no other page can frame HQ; the link ends without its token, typed or clicked on another site; the app pane still shows the app',
+  { skip: SKIP }, async () => {
+    const base = `http://127.0.0.1:${hq.ports.ui}`, token = new URL(url).searchParams.get('token')!
+    const serve = (host: string, html: string) => new Promise<http.Server>((ok) => {
+      const s = http.createServer((_q, r) => { r.writeHead(200, { 'content-type': 'text/html' }); r.end(html) }); s.listen(0, host, () => ok(s))
+    })
+    const at = (s: http.Server, host: string) => `http://${host}:${(s.address() as { port: number }).port}/`
+    const framer = await serve('127.0.0.1', `<!doctype html><iframe src="${base}/" width="900" height="600"></iframe>`)
+    const linker = await serve('localhost', `<!doctype html><a id="go" href="${url}&keep=1">open HQ</a>`)
+    const history = async (page: Page) => (await (await page.context().newCDPSession(page)).send('Page.getNavigationHistory')).entries.map((e) => e.url)
+    const ctx = await browser.newContext(), other = await browser.newContext()
+    try {
+      // typed (or opened from a terminal): a redirect, the cookie set, the board loads, and neither the address nor the history holds the token
+      const page = await ctx.newPage(), refused = await watchPolicy(page)
+      await page.addInitScript((id) => localStorage.setItem(`hq.preview.${id}`, JSON.stringify({ open: true })), repoId)
+      await page.goto(`${url}&keep=1`); await page.waitForSelector('.react-flow__node')
+      assert.equal(page.url(), `${base}/?keep=1`); assert.ok(!(await history(page)).some((u) => u.includes(token)))
+      // the app pane: HQ's own frame of the user's app on localhost still shows it
+      await waitFor('the app in the app pane', async () => { const f = page.frames().find((x) => /^http:\/\/localhost:\d+\/$/.test(x.url()))
+        return !!f && (await f.textContent('body').catch(() => ''))?.trim() === 'v1' })
+      assert.deepEqual(refused(), [])
+      // a page of another port frames HQ, the cookie in the browser: the browser refuses to show it
+      const evil = await ctx.newPage(), said = evil.waitForEvent('console', { predicate: (m) => /frame-ancestors 'none'/.test(m.text()), timeout: 15_000 })
+      await evil.goto(at(framer, '127.0.0.1')); await said
+      const frame = evil.frames().find((f) => f !== evil.mainFrame())!
+      assert.equal(await frame.locator('.react-flow__node').count(), 0); assert.doesNotMatch(frame.url(), /^http:\/\/127\.0\.0\.1/)
+      // clicked on a page of another site: the SameSite=Strict cookie isn't sent after a redirect there, so HQ's own page moves on; the board loads
+      const page2 = await other.newPage(); await page2.goto(at(linker, 'localhost'))
+      await Promise.all([page2.waitForURL((u) => u.href === `${base}/?keep=1`), page2.click('#go')]); await page2.waitForSelector('.react-flow__node')
+      assert.ok(!(await history(page2)).some((u) => u.includes(token)))
+      // a tab still on an address with a token (opened before this, or put back by the browser) drops it itself. The page is handed over by the
+      // test here, so Chromium counts it as from outside the Mac and won't let it open HQ's socket: only the address is looked at
+      const index = fs.readFileSync(path.resolve(import.meta.dirname, '../../frontend/dist/index.html'), 'utf8')
+      await page.route((u) => u.searchParams.get('token') === 'left', (r) => r.fulfill({ status: 200, contentType: 'text/html', body: index }))
+      await page.goto(`${base}/?token=left&keep=2`); await page.waitForURL((u) => u.href === `${base}/?keep=2`)
+    } finally { await ctx.close(); await other.close(); framer.close(); linker.close() }
+  })
 
 test('the board by itself: nothing cut off, no boxes overlapping, no sideways scroll', { skip: SKIP }, async () => {
   assert.deepEqual(await sweep({ panel: false, app: false }), [])

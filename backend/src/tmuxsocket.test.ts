@@ -65,7 +65,7 @@ test('the check: a bare call fails it, so does a count that is not the baseline\
   assert.match(verdict([call(true)], readBaseline('nonsense')).fails.join('\n'), /^The baseline can't be read/)
   // it reads the real code, this file's sources among it, and passes on the tree as it is
   const files: string[] = codeFiles()
-  for (const f of ['backend/src/tmux.ts', 'backend/src/terminal.ts', 'backend/e2e/harness.ts', 'scripts/own-tmp.mjs']) assert.ok(files.includes(f), f)
+  for (const f of ['backend/src/tmux.ts', 'backend/src/terminal.ts', 'backend/e2e/harness.ts', 'scripts/own-tmp.mjs', 'bin/start.mjs']) assert.ok(files.includes(f), f)
   assert.ok(files.length > 250, String(files.length)); assert.ok(!files.includes('backend/src/tmuxsocket.test.ts'), 'its own examples are not read')
   const script = path.resolve(import.meta.dirname, '../../scripts/tmux-socket.mjs'), r = spawnSync(process.execPath, [script, '--list'], { encoding: 'utf8' })
   assert.equal(r.status, 0, r.stdout + r.stderr); assert.match(r.stdout, /^tmux calls: \d+ written out \(baseline \d+\), \d+ in shell text, 0 with no socket named$/m)

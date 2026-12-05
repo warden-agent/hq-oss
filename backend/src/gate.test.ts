@@ -12,6 +12,7 @@ const { migrate, run, one, q, setSetting } = await import('./db.ts')
 migrate()
 setSetting('gate_timeout_s', 65) // held calls give up after 5s, so a failing test can't keep the run alive for 29 minutes
 const { onExitPlanMode, onPostExitPlanMode, answerReview, heldCount, pageReviews } = await import('./gate.ts')
+const { short } = await import('./util.ts')
 
 /** A hook response the gate can hold: `answer` resolves with what HQ sends back; `drop` is the client hanging up. */
 function hookCall() {
@@ -143,4 +144,42 @@ test('the page gets a plan\'s text only while its review is open, and newer clos
   for (const r of open) assert.equal(typeof r.plan_text, 'string')
   assert.ok(closed.length > 40); for (const r of closed) assert.equal(r.plan_text, null)
   assert.deepEqual([closed[0]!.id, closed[0]!.verdict, 'edited_plan_text' in closed[0]!], ['Q60', 'revise', false]) // newest first, as before
+})
+
+test('Bug 514: an edited plan goes back in the allow and HQ writes no file, wherever the review\'s plan path points', async () => {
+  run("INSERT INTO tickets(id, feature_id, key, slug, title, status, created_at, updated_at) VALUES ('t514', 'f1', 'B514-1', 'b514', 'B514', 'planning', ?, ?)", now, now)
+  run("INSERT INTO agents(id, role, feature_id, ticket_id, model_alias, token_hash, status, started_at) VALUES ('e514', 'engineer', 'f1', 't514', 'sonnet', 'h', 'working', ?)", now)
+  const eng = () => one<any>("SELECT * FROM agents WHERE id = 'e514'")!
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'b514-')), wt = path.join(root, 'wt'), out = path.join(root, 'outside'), wt2 = path.join(root, 'wt2')
+  fs.mkdirSync(path.join(wt, '.hq-plans'), { recursive: true }); fs.mkdirSync(out); fs.mkdirSync(wt2)
+  const dummy = path.join(out, 'dummy.md'); fs.writeFileSync(dummy, 'DUMMY\n')
+  const honest = path.join(wt, '.hq-plans', 'plan.md'); fs.writeFileSync(honest, 'the plan as written\n')
+  fs.symlinkSync(dummy, path.join(wt, '.hq-plans', 'link.md')) // the plan file a link out
+  fs.symlinkSync(out, path.join(wt2, '.hq-plans')) // the plans folder a link out
+  const open = () => one<any>("SELECT id FROM review_requests WHERE ticket_id = 't514' AND status = 'open'")!.id as string
+  const send = (plan: string, planFilePath: string | null) => { const c = hookCall(); onExitPlanMode(eng(), { tool_input: { plan, planFilePath } }, c.res); return c }
+  const cases: [string, string][] = [['outside', dummy], ['a link at the name', path.join(wt, '.hq-plans', 'link.md')],
+    ['a linked folder', path.join(wt2, '.hq-plans', 'new.md')], ['its own plan file', honest]]
+  for (const [n, [what, p]] of cases.entries()) {
+    const c = send(`Plan ${n}: ${what}`, p)
+    assert.equal((await pending(c.answer)), true, what)
+    assert.deepEqual(answerReview(open(), 'approve_with_edits', { by: 'user', plan: `Plan ${n}, edited by the user` }), { ok: true, held: true }, what)
+    const d = (await c.answer).hookSpecificOutput.decision
+    assert.deepEqual([d.behavior, d.updatedInput.plan, d.updatedInput.planFilePath], ['allow', `Plan ${n}, edited by the user`, p], what) // Claude Code writes it
+    run("UPDATE tickets SET status = 'planning' WHERE id = 't514'")
+  }
+  assert.equal(fs.readFileSync(dummy, 'utf8'), 'DUMMY\n'); assert.equal(fs.existsSync(path.join(out, 'new.md')), false)
+  assert.equal(fs.readFileSync(honest, 'utf8'), 'the plan as written\n'); assert.deepEqual(fs.readdirSync(out).sort(), ['dummy.md'])
+
+  // A review stored before the fix (its path outside), answered with no hook held (a restart in between): nothing written, and the engineer asking
+  // again with its unchanged plan gets the user's edited plan from the stored verdict
+  run("INSERT INTO plan_revisions(id, ticket_id, agent_id, round, plan_text, plan_hash, plan_file_path, submitted_at) VALUES ('p514', 't514', 'e514', 9, 'Old plan', ?, ?, ?)",
+    short('Old plan'), dummy, now)
+  run("INSERT INTO review_requests(id, ticket_id, plan_revision_id, round, status, opened_at) VALUES ('R514', 't514', 'p514', 9, 'open', ?)", now)
+  assert.deepEqual(answerReview('R514', 'approve_with_edits', { by: 'user', plan: 'Old plan, edited' }), { ok: true, held: false })
+  assert.equal(fs.readFileSync(dummy, 'utf8'), 'DUMMY\n')
+  const again = await send('Old plan', honest).answer
+  assert.deepEqual([again.hookSpecificOutput.decision.behavior, again.hookSpecificOutput.decision.updatedInput.plan], ['allow', 'Old plan, edited'])
+  assert.equal(heldCount(), 0)
+  fs.rmSync(root, { recursive: true, force: true })
 })

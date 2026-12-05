@@ -64,14 +64,29 @@ export async function ownCopy(bin: string, version: string, from: string[] = sou
 }
 
 export type ClaudeInfo = { checked: string; runs: string | null; installed: string | null }
-export type Told = { unchecked?: string; newer?: string }
+export type Told = { unchecked?: string; newer?: string; far?: true }
+export type NoticeKind = 'claude_unchecked' | 'claude_newer' | 'claude_behind'
+/** Bug 523: from how many releases past the checked version a newer Claude Code installed here counts as far ahead. Claude Code has put out about
+ *  20 releases a month (2.1.300 on 14 October 2026, 2.1.322 on 10 November, 2.1.332 on 27 November), so this is about a month of fixes HQ's agents
+ *  don't have. A new version line (2.2.0, 3.0.0) is always far. HQ learns of releases only from what is installed here: it asks no server. */
+export const FAR_RELEASES = 20
+/** How far `a` is ahead of `b`: the releases between them on one version line (2.1.322 → 2.1.340: 18), 'line' when `a` starts a newer line, 0 when it
+ *  isn't newer. */
+export function ahead(a: string, b: string): number | 'line' {
+  if (!newer(a, b)) return 0
+  const x = a.split('.').map(Number), y = b.split('.').map(Number)
+  return x[0] === y[0] && x[1] === y[1] ? x[2]! - y[2]! : 'line'
+}
+const far = (gap: number | 'line'): boolean => gap === 'line' || gap >= FAR_RELEASES
 /** What to tell the user, as notices by kind (null: that notice goes), and what has now been told. Each is told once per version: `told` is what was said
  *  before, so a notice ticked away stays away until the version changes again.
  *  - claude_unchecked: the agents run a version HQ wasn't checked on (HQ_CLAUDE_BIN or HQ_CLAUDE_VERSION names another one, or its file was replaced).
- *  - claude_newer: a newer one is installed here, and HQ's agents stay on the checked one. Information: nothing is wrong. */
-export function notices(info: ClaudeInfo, told: Told, bin: string): { say: Record<'claude_unchecked' | 'claude_newer', string | null | undefined>; told: Told } {
+ *  - claude_newer: a newer one is installed here, and HQ's agents stay on the checked one. Information: nothing is wrong.
+ *  - claude_behind (Bug 523): the same, but the installed one is far ahead (FAR_RELEASES), so the fixes HQ's agents lack, security fixes among them,
+ *    have piled up. Said more strongly, with what to do; it takes claude_newer's place, and is never an alert that stops anything. */
+export function notices(info: ClaudeInfo, told: Told, bin: string): { say: Record<NoticeKind, string | null | undefined>; told: Told } {
   const { checked, runs, installed } = info, next: Told = { ...told }
-  const say: Record<'claude_unchecked' | 'claude_newer', string | null | undefined> = { claude_unchecked: undefined, claude_newer: undefined } // undefined: leave it as it is
+  const say: Record<NoticeKind, string | null | undefined> = { claude_unchecked: undefined, claude_newer: undefined, claude_behind: undefined } // undefined: leave it as it is
   const off = runs !== checked, how = '(README: "Moving HQ to a new Claude Code")'
   if (off && told.unchecked !== (runs ?? 'unknown')) {
     next.unchecked = runs ?? 'unknown'
@@ -82,11 +97,17 @@ export function notices(info: ClaudeInfo, told: Told, bin: string): { say: Recor
       : `HQ can't tell which Claude Code its agents run: "${bin} --version" gave no version. HQ has only been checked on ${checked}, so agents may not start, `
         + 'or may misbehave.'
   } else if (!off && told.unchecked) { delete next.unchecked; say.claude_unchecked = null }
-  const ahead = !off && !!installed && newer(installed, checked)
-  if (ahead && told.newer !== installed) {
-    next.newer = installed!
-    say.claude_newer = `Claude Code ${installed} is installed on this computer. HQ's agents stay on ${checked}, the version HQ was checked on, so nothing changes `
-      + `for them. HQ moves up once it has been checked on a newer version ${how}.`
-  } else if (!ahead && told.newer) { delete next.newer; say.claude_newer = null }
+  const gap = !off && installed ? ahead(installed, checked) : 0, isFar = far(gap)
+  if (gap && (told.newer !== installed || !!told.far !== isFar)) {
+    next.newer = installed!; if (isFar) next.far = true; else delete next.far
+    if (told.newer) say[isFar ? 'claude_newer' : 'claude_behind'] = null // one notice about it: the other kind goes
+    say[isFar ? 'claude_behind' : 'claude_newer'] = !isFar
+      ? `Claude Code ${installed} is installed on this computer. HQ's agents stay on ${checked}, the version HQ was checked on, so nothing changes `
+        + `for them. HQ moves up once it has been checked on a newer version ${how}.`
+      : `Claude Code ${installed} is installed on this computer, ${gap === 'line' ? 'a newer version line than' : `${gap} releases after`} ${checked}, the `
+        + `version HQ's agents still run. Fixes made in Claude Code since then, security fixes among them, don't reach HQ's agents until HQ moves up. `
+        + `To move them up, update HQ (each HQ names the Claude Code it was checked on), or have HQ checked on a newer version ${how}. Or, at your own `
+        + `risk, start HQ with HQ_CLAUDE_VERSION=${installed}: its agents then run your version, and HQ marks it "Claude Code not checked".`
+  } else if (!gap && told.newer) { delete next.newer; delete next.far; say.claude_newer = null; say.claude_behind = null }
   return { say, told: next }
 }

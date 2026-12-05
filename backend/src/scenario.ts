@@ -7,6 +7,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { PATHS } from './config.ts'
 import { emit } from './events.ts'
+import { scrub } from './secrets.ts'
 import { getRepo } from './records.ts'
 import { git } from './reposync.ts'
 import { mergeBase } from './conflicts.ts'
@@ -16,8 +17,10 @@ import { moveLine } from './testports.ts'
 import { autoGen, detectTests, inCheckout, runSandboxed, type Shown } from './testrun.ts'
 import { savedCmd, stepsOf } from './teststepsstore.ts'
 import { buildTimeline, type Flag, type Row } from './timeline.ts'
-import { readSetup, type TestSetup } from './testsetupstore.ts'
-import { id, shq } from './util.ts'
+import { mergeSetup, readSetup, type TestSetup } from './testsetupstore.ts'
+import { copyPlain, writePlain } from './safefs.mjs'
+import { lastWords, newKey, resultReader } from './resultline.mjs'
+import { asObject, id, shq } from './util.ts'
 import type { Recipe } from './apprun.ts'
 
 /** `field`: an input named by its label or placeholder, when it has no role and name. `css`: a Playwright selector, for an element with neither (`nth`: which
@@ -37,6 +40,23 @@ const STAND_IN = (): string | null => process.env.HQ_SCENARIO_RUNNER || null
 const STEP_MS = 5000, SETTLE_MAX_MS = 10_000
 const KEEP = 50
 export const scenariosDir = (repoId: string): string => path.join(PATHS.projects, repoId, 'scenarios')
+
+type Said = { started: boolean; why: string | null; output: string | null; steps: StepResult[]; expect?: StepResult[] }
+/** What the scenario runner said (scenariorun.mjs, a signed line on its own stdout: resultline.mjs), as HQ takes it, or null when it isn't a scenario's result.
+ *  Checked here all the same, as it is put into words and drives a replay's verdict (Bug 501): each step's ok a true boolean, every word cut, at most one
+ *  result per step and expectation HQ gave, nothing else kept. */
+export function saidOf(v: unknown, steps: number, expects: number): Said | null {
+  const o = asObject(v), words = (x: unknown, n: number): string | null => (typeof x === 'string' ? x.slice(0, n) : null)
+  const results = (x: unknown, most: number): StepResult[] | null => {
+    if (!Array.isArray(x) || x.length > most) return null
+    const out = x.map((y) => { const r = asObject(y), why = words(r.why, 300); return typeof r.ok === 'boolean' ? { ok: r.ok, ...(why ? { why } : {}) } : null })
+    return out.every((y) => y !== null) ? out as StepResult[] : null
+  }
+  if (typeof o.started !== 'boolean' && o.started !== null) return null
+  const stepsDone = results(o.steps, steps), expect = o.expect === undefined ? undefined : results(o.expect, expects)
+  if (!stepsDone || expect === null) return null
+  return { started: o.started === true, why: words(o.why, 300), output: words(o.output, 3000), steps: stepsDone, ...(expect ? { expect } : {}) }
+}
 
 /** What the recorder is told (recorder.mjs's spec), for an app checked out at `wt`: the start steps' parts, each run as the test setup's production start
  *  says, the state paths and the seed. `out`: where it writes, in the checkout (the one folder the sandbox and HQ both reach). `plan`: as prepareApp left it
@@ -67,9 +87,11 @@ export function planFor(repoId: string, draft?: TestSetup): { plan: LookPlan; se
 }
 
 /** The recorder's spec for the UI tester's host (uitester.ts), which runs the app under the recorder for its whole run, when the project has a test setup
- *  that covers every part of `plan`'s start steps; else why its run isn't recorded. */
-export function recordingFor(repoId: string, wt: string, plan: LookPlan): { record: ReturnType<typeof recordingSpec>; setup: TestSetup } | { why: string } {
-  const setup = readSetup(repoId).setup; if (!setup) return { why: noSetupWhy(repoId) }
+ *  that covers every part of `plan`'s start steps; else why its run isn't recorded. `ticketId`: one ticket's check (hqcheck.ts): its code runs with the change
+ *  to the setup it proposed (update_test_setup), if any, as a renamed server needs. Only there: the project's setup stays the one the user has (Bug 508). */
+export function recordingFor(repoId: string, wt: string, plan: LookPlan, ticketId?: string | null): { record: ReturnType<typeof recordingSpec>; setup: TestSetup } | { why: string } {
+  const f = readSetup(repoId), mine = ticketId ? f.pending[ticketId] : undefined
+  const setup = f.setup && mine ? mergeSetup(f.setup, mine.setup) : f.setup; if (!setup) return { why: noSetupWhy(repoId) }
   const parts = plan.recipe.parts.map((p) => p.name).filter((n) => !setup.start.some((s) => s.part === n))
   if (parts.length) return { why: `the test setup has no production start for ${parts.join(', ')}: the start steps changed since` }
   return { record: recordingSpec(wt, plan, setup, ''), setup } // `out`: the host's own choice
@@ -96,19 +118,21 @@ export async function runScenario(repoId: string, steps: Step[], o: { name?: str
     const spec = { ...recordingSpec(wt, here, setup, out), steps, stepMs: STEP_MS, ...(o.expect?.length ? { expect: o.expect } : {}) }
     // a reset starts the app again; a build may take a while
     const limit = spec.startMs * 2 + 10 * 60_000 + steps.length * (STEP_MS * 3 + SETTLE_MAX_MS) + (o.expect?.length ?? 0) * STEP_MS + 60_000
+    // How the steps went comes as a signed line on the runner's own stdout, never a file in the checkout, which the app and its seed can write (Bug 501)
+    const key = newKey(), heard = resultReader(key)
     const run = await runSandboxed(wt, `${browsersPrefix()}${shq(process.execPath)} ${shq(STAND_IN() ?? RUNNER)} ${shq(JSON.stringify(spec))}`,
-      { network: false, timeoutMs: limit, signal, block: blocked(here) })
+      { network: false, timeoutMs: limit, signal, block: blocked(here), input: key, onStdout: heard.feed })
     if (signal.aborted) return 'stopped'
-    fs.mkdirSync(path.dirname(dest), { recursive: true })
-    if (fs.existsSync(out)) fs.cpSync(out, dest, { recursive: true }); else fs.mkdirSync(dest, { recursive: true })
-    let res: { started: boolean | null; why: string | null; output?: string | null; steps: StepResult[]; expect?: StepResult[] } | null = null
-    try { res = JSON.parse(fs.readFileSync(path.join(dest, 'result.json'), 'utf8')) } catch { /* it never wrote one */ }
+    // Sandboxed code wrote `out` (the recordings): only its plain files and folders come over, never a link it planted there (Bug 484)
+    fs.mkdirSync(path.dirname(dest), { recursive: true }); copyPlain(out, dest, { under: wt }); fs.mkdirSync(dest, { recursive: true })
+    let res: { started: boolean | null; why: string | null; output?: string | null; steps: StepResult[]; expect?: StepResult[] } | null = saidOf(heard.last('scenario'),
+      steps.length, o.expect?.length ?? 0)
     if (!res) {
-      const said = run.output.split('\n').map((l) => l.trim()).filter(Boolean).at(-1)?.slice(0, 200)
+      const said = lastWords(run.output)?.slice(0, 200)
       res = { started: false, why: run.timedOut ? `the scenario took over ${Math.round(limit / 60_000)} minutes` : `the scenario ended with no result${said ? ` (${said})` : ''}`, steps: [] }
     }
     if (!res.started && res.why) res.why = startWhy(res.why, here)
-    if (res.output) fs.writeFileSync(path.join(dest, 'start-output.log'), res.output)
+    if (res.output) writePlain(path.join(dest, 'start-output.log'), scrub(String(res.output))) // Bug 505
     const t = buildTimeline(dest, { endpoints: setup.endpoints, limits: setup.limits, name })
     return { id: sid, dir: dest, started: !!res.started, why: res.why, steps: res.steps, ...(res.expect ? { expect: res.expect } : {}), timeline: t.rows, flags: t.flags,
       summary: res.started ? t.summary : `${name}: didn't run (${res.why})`, markdown: t.markdown, clean: !!res.started && t.clean }

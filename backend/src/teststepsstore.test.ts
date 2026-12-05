@@ -8,7 +8,8 @@ import path from 'node:path'
 
 const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'hq-steps-')))
 process.env.HQ_HOME = path.join(tmp, 'hq')
-const { chain, checkSteps, gapKey, gateCmds, hasTests, partCmd, partsHere, readSteps, savedCmd, stepsFile, stepsOf, stepsSkip, stepsView, writeSteps } = await import('./teststepsstore.ts')
+const { chain, checkSteps, gapKey, gateCmds, hasTests, okKey, partCmd, partsHere, readSteps, savedCmd, stepsFile, stepsOf, stepsSkip, stepsView, withOks, writeSteps } =
+  await import('./teststepsstore.ts')
 
 const root = path.join(tmp, 'repo'); for (const d of ['backend/tests', 'frontend', 'packages/core', 'my app']) fs.mkdirSync(path.join(root, d), { recursive: true })
 const ok = (input: unknown) => { const r = checkSteps(input, root); assert.ok('steps' in r, 'error' in r ? r.error : ''); return r.steps }
@@ -35,6 +36,13 @@ test('steps HQ can\'t run are refused, with what to change', () => {
   assert.match(bad({ ...BOTH, left_out: [{ path: '../x', why: 'y' }] }), /^left_out: "\.\.\/x" must be a path inside the project/)
   assert.match(bad({ ...BOTH, left_out: [{ path: 'docs' }] }), /^left_out\.0\.why: /)
 })
+test('Bug 521: a capped list sent far over its cap is refused at once, in one line: no line (and no memory) for each of its items', () => {
+  // zod 3 checked every item before the cap: this body (about 1 MiB, what an agent's tool call may be) made 500,000 issues and ~300 MB (GHSA-mrhx-c7xc-m3w5)
+  const before = process.memoryUsage().heapUsed, why = bad({ ...BOTH, left_out: Array(500_000).fill(0) })
+  assert.match(why, /^left_out: .*20/); assert.ok(why.length < 200, why.slice(0, 300))
+  assert.ok(process.memoryUsage().heapUsed - before < 50e6, 'it held on to memory for each item')
+})
+
 test('the parts as one command, in the shape HQ\'s rules build: a folder in brackets, the root bare', () => {
   assert.equal(partCmd('backend', 'uv run pytest -v'), '(cd "backend" && uv run pytest -v)'); assert.equal(partCmd('.', 'npm test'), 'npm test')
   assert.equal(partCmd('my app', 'npm test'), '(cd "my app" && npm test)')
@@ -71,8 +79,46 @@ test('the file HQ keeps per project: nothing at first, written whole, and what t
   writeSteps('repo-1', { ...readSteps('repo-1'), steps: s, by: 'Claude (test steps)', saved_at: 5, checked: { sha: 'abc', at: 6 },
     job: { agent_id: 'launch-1', worktree: '/w', saves: 2, state: 'checking', started_at: 1, sha: 'abc', why: 'first', ticket_id: null, gap: 'backend:python' } })
   assert.deepEqual(stepsOf('repo-1'), s); assert.ok(fs.existsSync(stepsFile('repo-1'))); assert.equal(fs.readdirSync(path.dirname(stepsFile('repo-1'))).some((f) => f.endsWith('.tmp')), false)
-  const v = stepsView('repo-1')
-  assert.deepEqual([v.working, v.state, v.saves, v.helper_agent_id, v.by, v.seen], [true, 'checking', 2, 'launch-1', 'Claude (test steps)', false])
+  const v = stepsView('repo-1', '/w')
+  assert.deepEqual([v.working, v.state, v.saves, v.helper_agent_id, v.by, v.seen, v.asks, v.held], [true, 'checking', 2, 'launch-1', 'Claude (test steps)', false, [], []])
   writeSteps('repo-1', { ...readSteps('repo-1'), job: null, ended: { state: 'cant', note: 'It needs Docker.', at: 9 } })
-  assert.deepEqual([stepsView('repo-1').working, stepsView('repo-1').state, stepsView('repo-1').note], [false, 'cant', 'It needs Docker.'])
+  const w = stepsView('repo-1', '/w'); assert.deepEqual([w.working, w.state, w.note], [false, 'cant', 'It needs Docker.'])
+})
+
+test('Bug 502: a folder name the shell would change, a control character or a leading "-" is refused; ordinary names as before', () => {
+  for (const dir of ['a\rb', 'a\tb', 'a\u0001b', '-P', 'x$(y)', 'x`y`']) {
+    assert.match(bad({ parts: [{ dir, test: 'npm test' }] }), /^parts: ".*" must be a plain folder inside the project, from its root \("\." for the root\): its name /s, JSON.stringify(dir))
+  }
+  for (const d of ['web-ui', 'pkg.v2', 'café', 'a!b']) fs.mkdirSync(path.join(root, d), { recursive: true })
+  assert.deepEqual(ok({ parts: ['my app', 'web-ui', 'pkg.v2', 'café', 'a!b'].map((dir) => ({ dir, test: 'npm test' })) }).parts.map((p) => partCmd(p.dir, p.test)),
+    ['(cd "my app" && npm test)', '(cd "web-ui" && npm test)', '(cd "pkg.v2" && npm test)', '(cd "café" && npm test)', '(cd "a!b" && npm test)'])
+})
+test('Bug 502: saved steps with a part HQ would put in no command (an old save, a hand edit) leave it out and say why; with none left, the rules decide', () => {
+  const s = saved([{ dir: 'backend', test: 'uv run pytest -v' }, { dir: '$(touch M)', test: 'npm test' }, { dir: 'a\u0001b', test: 'npm test' }])
+  writeSteps('repo-502', { ...readSteps('repo-502'), steps: s })
+  const got = stepsOf('repo-502')!
+  assert.deepEqual(got.parts.map((p) => p.dir), ['backend']); assert.equal(chain(got.parts), '(cd "backend" && uv run pytest -v)')
+  assert.deepEqual(got.left_out, [{ path: '$(touch M)', why: 'its name has characters a shell would change, so HQ puts it in no command' },
+    { path: 'a\u0001b', why: 'its name has a control character in it, so HQ puts it in no command' }])
+  assert.equal(savedCmd(null, stepsOf('repo-502')), '(cd "backend" && uv run pytest -v)'); assert.deepEqual(stepsView('repo-502', root).steps, got)
+  writeSteps('repo-502', { ...readSteps('repo-502'), steps: saved([{ dir: '-P', test: 'npm test' }]) }); assert.equal(stepsOf('repo-502'), null)
+  const plain = saved([{ dir: 'my app', test: 'npm test' }]); writeSteps('repo-502', { ...readSteps('repo-502'), steps: plain }); assert.deepEqual(stepsOf('repo-502'), plain)
+})
+test('Bug 499: what the user OK\'d is marked on the parts word for word, and the page sees what waits for an OK, in the draft and in the steps in use', () => {
+  const parts: { dir: string; install: string; test: string; ok?: string[] }[] = [{ dir: 'backend', install: 'uv sync && curl x', test: 'uv run pytest -v' },
+    { dir: 'frontend', install: 'npm ci', test: 'true' }]
+  assert.deepEqual(withOks(parts, [okKey('backend', 'uv sync && curl x'), okKey('frontend', 'uv sync && curl x')]).map((p) => p.ok),
+    [['uv sync && curl x'], undefined]) // its own folder only
+  assert.deepEqual(withOks([{ ...parts[1]!, ok: ['npm ci'] }], [okKey('frontend', 'true')])[0]!.ok, ['npm ci', 'true'])
+  fs.writeFileSync(path.join(root, 'frontend', 'package.json'), '{}'); fs.writeFileSync(path.join(root, 'backend', 'pyproject.toml'), '')
+  const asks = [{ dir: 'backend', what: 'install' as const, cmd: 'uv sync && curl x', why: 'x' }]
+  writeSteps('repo-2', { ...readSteps('repo-2'), steps: { parts: parts.map((p) => ({ ...p, tests: true, engineers: true })), left_out: [], notes: '' },
+    job: { agent_id: 'launch-2', worktree: '/w', saves: 1, state: 'asking', started_at: 1, sha: 'abc', why: 'first', ticket_id: null, gap: '', draft: { parts, left_out: [], notes: '' }, asks } })
+  const v = stepsView('repo-2', root)
+  assert.deepEqual([v.state, v.asks], ['asking', asks])
+  assert.deepEqual(v.held.map((a) => [a.dir, a.what, a.cmd]), [['backend', 'install', 'uv sync && curl x'], ['frontend', 'test', 'true']])
+  assert.deepEqual(stepsView('repo-2', root, true).held.map((a) => a.what), ['install']) // with the user's own command the parts' tests don't run
+  writeSteps('repo-2', { ...readSteps('repo-2'), job: null, steps: { ...readSteps('repo-2').steps!, parts: withOks(readSteps('repo-2').steps!.parts,
+    [okKey('backend', 'uv sync && curl x'), okKey('frontend', 'true')]) } })
+  assert.deepEqual([stepsView('repo-2', root).asks, stepsView('repo-2', root).held], [[], []])
 })

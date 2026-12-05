@@ -16,7 +16,7 @@ before(async () => {
   fs.writeFileSync(path.join(bin, 'git'), `#!/bin/sh\ncase " $* " in *" merge --ff-only "*) if [ -f ${q(hook)} ]; then mv ${q(hook)} ${q(`${hook}.ran`)}; `
     + `sh ${q(`${hook}.ran`)}; fi;; esac\nexec ${q(real)} "$@"\n`, { mode: 0o755 })
   fs.writeFileSync(path.join(bin, 'gh'), `#!/bin/sh\nexec ${q(process.execPath)} ${q(path.join(import.meta.dirname, 'fake-gh.mjs'))} "$@"\n`, { mode: 0o755 })
-  hq = await startHq({ env: { PATH: `${bin}:${process.env.PATH}`, FAKE_GH_STATE: state } })
+  hq = await startHq({ env: { PATH: `${bin}:${process.env.PATH}`, FAKE_GH_STATE: state, HQ_GITHUB_ACCOUNT: 'hq-e2e-bot' } })
 })
 after(async () => { await hq?.stop(); fs.rmSync(bin, { recursive: true, force: true }) })
 

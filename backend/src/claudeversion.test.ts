@@ -4,7 +4,7 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { CHECKED_VERSION, installedBin, newer, notices, ownCopy, parseVersion, readVersion, versionOf, type ClaudeInfo } from './claudeversion.ts'
+import { ahead, CHECKED_VERSION, FAR_RELEASES, installedBin, newer, notices, ownCopy, parseVersion, readVersion, versionOf, type ClaudeInfo } from './claudeversion.ts'
 
 const dir = () => fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'hq-claude-')))
 /** A stand-in binary that answers --version as Claude Code does. */
@@ -26,7 +26,7 @@ test('newer: by its numbers, not as text', () => {
 const info = (runs: string | null, installed: string | null = null): ClaudeInfo => ({ checked: '2.1.322', runs, installed })
 test('notices: the checked version, with the same one or none installed, says nothing', () => {
   for (const i of [info('2.1.322'), info('2.1.322', '2.1.322'), info('2.1.322', '2.1.300')]) { // an older one installed is the user's business
-    assert.deepEqual(notices(i, {}, 'claude'), { say: { claude_unchecked: undefined, claude_newer: undefined }, told: {} })
+    assert.deepEqual(notices(i, {}, 'claude'), { say: { claude_unchecked: undefined, claude_newer: undefined, claude_behind: undefined }, told: {} })
   }
 })
 test('notices: agents on a version HQ was not checked on are told once per version', () => {
@@ -34,11 +34,12 @@ test('notices: agents on a version HQ was not checked on are told once per versi
   assert.match(first.say.claude_unchecked!, /now run Claude Code 2\.1\.340, but HQ has only been checked on 2\.1\.322/)
   assert.equal(first.say.claude_newer, undefined) // the agents already run it: one notice, not two
   assert.deepEqual(first.told, { unchecked: '2.1.340' })
-  assert.deepEqual(notices(info('2.1.340', '2.1.340'), first.told, 'claude').say, { claude_unchecked: undefined, claude_newer: undefined }) // ticked away or not, not said again
+  assert.deepEqual(notices(info('2.1.340', '2.1.340'), first.told, 'claude').say, // ticked away or not, not said again
+    { claude_unchecked: undefined, claude_newer: undefined, claude_behind: undefined })
   assert.match(notices(info('2.1.341'), first.told, 'claude').say.claude_unchecked!, /2\.1\.341/) // another version: said again
   assert.match(notices(info('2.1.300'), {}, 'claude').say.claude_unchecked!, /2\.1\.300/) // an older one wasn't checked either
   const back = notices(info('2.1.322'), first.told, 'claude') // back on the checked one: the notice goes, and a later change is told afresh
-  assert.deepEqual(back, { say: { claude_unchecked: null, claude_newer: undefined }, told: {} })
+  assert.deepEqual(back, { say: { claude_unchecked: null, claude_newer: undefined, claude_behind: undefined }, told: {} })
 })
 test("notices: a binary that won't say its version is told too, with its path", () => {
   const r = notices(info(null), {}, '/opt/claude')
@@ -53,11 +54,46 @@ test("notices: a newer Claude Code installed here is information, once per versi
   assert.deepEqual(first.told, { newer: '2.1.340' })
   assert.equal(notices(info('2.1.322', '2.1.340'), first.told, 'claude').say.claude_newer, undefined)
   assert.match(notices(info('2.1.322', '2.1.341'), first.told, 'claude').say.claude_newer!, /2\.1\.341/)
-  for (const installed of ['2.1.322', null]) assert.deepEqual(notices(info('2.1.322', installed), first.told, 'claude'), { say: { claude_unchecked: undefined, claude_newer: null }, told: {} })
+  for (const installed of ['2.1.322', null]) {
+    assert.deepEqual(notices(info('2.1.322', installed), first.told, 'claude'), { say: { claude_unchecked: undefined, claude_newer: null, claude_behind: null }, told: {} })
+  }
 })
 test('notices: HQ moving onto the newer version swaps one notice for the other', () => {
   const r = notices(info('2.1.340', '2.1.340'), { newer: '2.1.340' }, 'claude')
-  assert.match(r.say.claude_unchecked!, /2\.1\.340/); assert.equal(r.say.claude_newer, null); assert.deepEqual(r.told, { unchecked: '2.1.340' })
+  assert.match(r.say.claude_unchecked!, /2\.1\.340/); assert.equal(r.say.claude_newer, null); assert.equal(r.say.claude_behind, null); assert.deepEqual(r.told, { unchecked: '2.1.340' })
+})
+
+test('Bug 523: ahead counts releases on one version line, and a newer line is a line', () => {
+  assert.equal(ahead('2.1.340', '2.1.322'), 18); assert.equal(ahead('2.1.1000', '2.1.322'), 678)
+  for (const v of ['2.2.0', '3.0.0', '2.2.400']) assert.equal(ahead(v, '2.1.322'), 'line', v)
+  for (const v of ['2.1.322', '2.1.300', '2.0.999', '1.9.9']) assert.equal(ahead(v, '2.1.322'), 0, v) // the same or older: not ahead at all
+})
+test('Bug 523: far ahead, the notice says what HQ\'s agents miss and what to do, once per version, in place of the plain one', () => {
+  const far = `2.1.${322 + FAR_RELEASES}`, near = `2.1.${322 + FAR_RELEASES - 1}`
+  const n = notices(info('2.1.322', near), {}, 'claude') // just short of it: the plain notice, as before
+  assert.match(n.say.claude_newer!, /^Claude Code 2\.1\.341 is installed on this computer\. HQ's agents stay on 2\.1\.322/); assert.equal(n.say.claude_behind, undefined)
+  const f = notices(info('2.1.322', far), n.told, 'claude')
+  assert.equal(f.say.claude_newer, null) // one notice about the user's Claude Code: the plain one goes
+  assert.equal(f.say.claude_behind, `Claude Code ${far} is installed on this computer, ${FAR_RELEASES} releases after 2.1.322, the version HQ's agents still run. `
+    + "Fixes made in Claude Code since then, security fixes among them, don't reach HQ's agents until HQ moves up. To move them up, update HQ (each HQ names "
+    + 'the Claude Code it was checked on), or have HQ checked on a newer version (README: "Moving HQ to a new Claude Code"). Or, at your own risk, start HQ with '
+    + `HQ_CLAUDE_VERSION=${far}: its agents then run your version, and HQ marks it "Claude Code not checked".`)
+  assert.deepEqual(f.told, { newer: far, far: true }); assert.equal(f.say.claude_unchecked, undefined)
+  assert.deepEqual(notices(info('2.1.322', far), f.told, 'claude').say, { claude_unchecked: undefined, claude_newer: undefined, claude_behind: undefined }) // not again
+  const later = notices(info('2.1.322', '2.1.400'), f.told, 'claude') // the next update: said again (78 releases now); the plain one isn't brought back
+  assert.match(later.say.claude_behind!, /2\.1\.400 is installed on this computer, 78 releases after 2\.1\.322/); assert.equal(later.say.claude_newer, null)
+  assert.match(notices(info('2.1.322', '2.2.0'), {}, 'claude').say.claude_behind!, /2\.2\.0 is installed on this computer, a newer version line than 2\.1\.322, /)
+  const first = notices(info('2.1.322', far), {}, 'claude') // first heard of far ahead: nothing to take back
+  assert.equal(first.say.claude_newer, undefined); assert.ok(first.say.claude_behind)
+  for (const installed of ['2.1.322', '2.1.300', null]) { // gone back, older, or unreadable (versionOf's null): both go
+    assert.deepEqual(notices(info('2.1.322', installed), f.told, 'claude'), { say: { claude_unchecked: undefined, claude_newer: null, claude_behind: null }, told: {} })
+  }
+  const off = notices(info(far, far), f.told, 'claude') // the user took it with HQ_CLAUDE_VERSION: the "not checked" notice, and this one goes
+  assert.match(off.say.claude_unchecked!, new RegExp(`now run Claude Code ${far.replaceAll('.', '\\.')}`)); assert.equal(off.say.claude_behind, null)
+  assert.deepEqual(off.told, { unchecked: far })
+  assert.deepEqual(notices(info('2.1.330', far), {}, 'claude').say.claude_behind, undefined) // agents on another version: only "not checked" speaks
+  const moved = notices({ checked: '2.1.340', runs: '2.1.340', installed: far }, f.told, 'claude') // a newer HQ, checked on 2.1.340: no longer far
+  assert.match(moved.say.claude_newer!, /HQ's agents stay on 2\.1\.340/); assert.equal(moved.say.claude_behind, null); assert.deepEqual(moved.told, { newer: far })
 })
 
 test('readVersion and versionOf: asks the binary, and again only once its file has changed', async () => {

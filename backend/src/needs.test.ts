@@ -90,6 +90,13 @@ test('Bug 285: a Clear that left worktrees, or whose TPM didn\'t start again, co
   assert.deepEqual(splitNeeds(needs, 'r1').here.map((n) => n.key), ['attention:20', 'attention:21']) // the ⚠ count of the project on screen
   for (const k of ['repo_cleared_left:r1', 'repo_clear_tpm:r1']) assert.equal(projectNeeds(k), true, k)
   for (const k of ['repo_cleared:r1', 'repo_clear_failed:r1', 'repo_cleared_left', 'repo_cleared_leftover:r1']) assert.equal(projectNeeds(k), false, k)
+  // Bug 499: test steps that wait for the user's OK are theirs to do; the steps' other notices are not
+  assert.equal(projectNeeds('repo_teststeps_ask:r1'), true)
+  assert.equal(projectNeeds('test_cmd_unasked:r1'), true, 'Bug 500: a test command a repair saved before HQ asked')
+  for (const k of ['repo_teststeps:r1', 'repo_teststeps_ok:r1']) assert.equal(projectNeeds(k), false, k)
+  // Bug 508: a ticket's change to the test setup that waits for the user's OK is theirs to do, and isn't good news; the setup's other notices are not theirs
+  assert.equal(projectNeeds('repo_testsetup_ask:r1'), true); assert.equal(goodNews('repo_testsetup_ask:r1'), false)
+  for (const k of ['repo_testsetup:r1', 'repo_testsetup_ok:r1']) assert.equal(projectNeeds(k), false, k)
 })
 
 test('goodNews (Bug 61): finished and merged are green; anything that may need the user is not', () => {
@@ -156,6 +163,12 @@ test("Bug 97: agents on a Claude Code HQ wasn't checked on alert in every projec
   assert.equal(forRepo({ ...s, messages: [] }, 'r1').attention.length, 2) // both are listed in the ⚠ menu, whichever project is open
   assert.equal(goodNews('claude_newer'), false); assert.equal(plainNews('claude_newer'), true) // neither green nor red
   assert.equal(plainNews('claude_unchecked'), false)
+})
+test("Bug 523: a Claude Code installed far ahead is listed red in the ⚠ menu, and pops up nothing", () => {
+  const s = { ...state(), reviews: [], attention: [{ id: 22, kind: 'claude_behind', detail: 'Claude Code 2.1.342 is installed on this computer, 20 releases after 2.1.322.' }] }
+  assert.deepEqual(needsYou(s, () => null), []) // not an alert: nothing waits on the user, HQ's agents work on
+  assert.equal(forRepo({ ...s, messages: [] }, 'r1').attention.length, 1) // but it is in the ⚠ menu, whichever project is open
+  assert.equal(goodNews('claude_behind'), false); assert.equal(plainNews('claude_behind'), false) // red, not the plain notice's blue
 })
 test('Bug 444: a refused download counts like the blocker beside it: ⚠, the menu and the tab title agree, and it goes from the count once closed', () => {
   const eng = { id: 'eng-1', role: 'engineer', feature_id: 'f1', ticket_id: 't1' }

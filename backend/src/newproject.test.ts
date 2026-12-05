@@ -8,6 +8,7 @@ import path from 'node:path'
 import { execFileSync } from 'node:child_process'
 
 process.env.HQ_HOME = fs.mkdtempSync(path.join(os.tmpdir(), 'hq-newproject-'))
+process.env.HQ_GITHUB_ACCOUNT = 'hq-bot' // Bug 492: no default account; ghaccount.test.ts has the case with none
 const { migrate } = await import('./db.ts')
 migrate()
 const { createProject, RepoHere } = await import('./newproject.ts')

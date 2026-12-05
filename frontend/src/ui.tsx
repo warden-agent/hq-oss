@@ -6,7 +6,9 @@ import { clock } from './testruns.ts'
 import { mdBlocks, mdInline } from './md.ts'
 import { backdropCloses, confirmPressCounts } from './backdrop.ts'
 import { useEscape } from './layers.ts'
-import { ownHosts, REGISTRY_WORDS } from '../../backend/src/downloads.ts'
+import { IDN_WORDS, isIdn, ownHosts, REGISTRY_RULE } from '../../backend/src/downloads.ts'
+import type { GhAccount } from '../../backend/src/ghwords.ts'
+import { ghAccount } from './ghaccount.ts'
 
 const statusColor: Record<string, string> = { working: 'bg-emerald-500/20 text-emerald-300', idle: 'bg-zinc-700/50 text-zinc-300', plan_review: 'bg-amber-500/20 text-amber-300', blocked: 'bg-rose-500/20 text-rose-300', paused: 'bg-rose-500/20 text-rose-300', launching: 'bg-sky-500/20 text-sky-300', exited: 'bg-zinc-800 text-zinc-500',
   planning: 'bg-sky-500/20 text-sky-300', implementing: 'bg-emerald-500/20 text-emerald-300', awaiting_answer: 'bg-amber-500/20 text-amber-300', pr_ready: 'bg-indigo-500/20 text-indigo-300', pr_open: 'bg-indigo-500/20 text-indigo-300', resolving: 'bg-amber-500/20 text-amber-300', merged: 'bg-emerald-500/30 text-emerald-200' }
@@ -120,7 +122,7 @@ export function StopDialog() {
 
 /** New project…: a name, where it goes, and GitHub or not. HQ makes the folder and repo itself (backend newproject.ts). */
 export function NewProjectDialog({ onClose, onMade }: { onClose: () => void; onMade: (repoId: string) => void }) {
-  const [setup, setSetup] = useState<{ parent: string; account: string; githubReady: boolean } | null>(null)
+  const [setup, setSetup] = useState<{ parent: string; account: string | null; githubReady: boolean } | null>(null)
   const [name, setName] = useState(''), [parent, setParent] = useState(''), [github, setGithub] = useState(false)
   const [busy, setBusy] = useState<null | 'pick' | 'make' | 'add'>(null), [err, setErr] = useState('')
   const [away, setAway] = useState(false)
@@ -158,7 +160,8 @@ export function NewProjectDialog({ onClose, onMade }: { onClose: () => void; onM
       <div className="flex flex-col gap-1.5">Put it on GitHub?
         {opt(false, 'No, just this Mac')}
         {opt(true, `Yes, a private repo on ${setup?.account ?? 'GitHub'}`, !setup?.githubReady)}
-        {setup && !setup.githubReady && <div className="text-amber-300/80">HQ isn't logged in to GitHub as {setup.account}, so it can only make local projects.</div>}</div>
+        {setup && !setup.githubReady && <div className="break-words text-amber-300/80">{setup.account ? `HQ isn't logged in to GitHub as ${setup.account}, so it can only make local projects.`
+          : 'No GitHub account is set for HQ, so it can only make local projects. To choose one: + Project → GitHub account….'}</div>}</div>
       {away && <div role="status" className="text-amber-300/80">Can't reach HQ. It may be restarting. Trying again…</div>}
       {err && <div role="alert" className="break-words rounded-md border border-rose-500/40 bg-rose-950/30 p-2 text-rose-200">{err}</div>}
       <div className="flex flex-wrap justify-end gap-1.5"><button type="button" className="btn" onClick={onClose} disabled={working}>Cancel</button>
@@ -166,6 +169,57 @@ export function NewProjectDialog({ onClose, onMade }: { onClose: () => void; onM
         {offer ? <button type="submit" className="btn btn-primary min-w-0 break-words" disabled={!!busy}>
           {busy === 'add' ? 'Adding…' : offer.repoId ? `Open ${offer.name}` : `Add ${offer.name} to HQ`}</button>
           : <button type="submit" className="btn btn-primary" disabled={!ok}>{busy === 'make' ? (github ? 'Making it on GitHub…' : 'Making it…') : 'Create'}</button>}</div>
+    </form>
+  </Backdrop>
+}
+
+const ghWhere = (a: GhAccount) => a.folder ? `its gh login in ${a.folder}` : 'your own gh login'
+/** Bug 492: + Project → GitHub account…: which account HQ pushes, opens and merges PRs as. There is no default: the user's own gh login (its name
+ *  read from gh, never guessed), or another account and the folder gh keeps its login in, checked with gh before it's saved. */
+export function GithubAccountDialog({ state, onClose }: { state: { defaults?: Record<string, any>; settings?: Record<string, any> }; onClose: () => void }) {
+  const cur = ghAccount(state)
+  const [own, setOwn] = useState<string | null | undefined>(undefined) // undefined: not looked yet; null: gh couldn't say
+  const [account, setAccount] = useState(''), [folder, setFolder] = useState('')
+  const [busy, setBusy] = useState<null | 'look' | 'own' | 'other' | 'forget'>(null), [err, setErr] = useState('')
+  const send = (what: NonNullable<typeof busy>, body: Record<string, unknown>) => {
+    if (busy) return; setErr(''); setBusy(what)
+    api('github-account', body).then((r) => { if (what === 'look') setOwn(r.own ?? null); else if (what === 'other') { setAccount(''); setFolder('') } }, (e) => setErr(errText(e)))
+      .finally(() => setBusy(null))
+  }
+  const head = (t: string) => <div className="font-semibold text-zinc-300">{t}</div>
+  return <Backdrop onClose={onClose} canClose={!busy}>
+    <form role="dialog" aria-modal="true" aria-label="GitHub account" onSubmit={(e) => { e.preventDefault(); if (account.trim() && folder.trim()) send('other', { account, folder }) }}
+      className="flex max-h-[90vh] w-[520px] max-w-full flex-col gap-3 overflow-y-auto rounded-lg border border-zinc-700 bg-zinc-900 p-4 text-xs text-zinc-400 shadow-xl">
+      <div className="text-sm font-medium text-zinc-100">GitHub account</div>
+      <div>HQ pushes finished tickets' branches and opens and merges their PRs on GitHub as one account you choose. Agents never get its login. Projects
+        only on this Mac don't need one.</div>
+      <div role="status" className={`break-words rounded-md border p-2 ${cur ? 'border-zinc-700 text-zinc-300' : 'border-amber-500/40 text-amber-200'}`}>
+        {!cur ? 'No account is set, so HQ does nothing on GitHub: GitHub projects wait until you choose one.'
+          : <>HQ acts as <span className="font-semibold text-zinc-100">{cur.account}</span> ({ghWhere(cur)}){cur.from === 'env'
+            ? ", set by HQ_GITHUB_ACCOUNT in HQ's start command. Change it there and restart HQ." : '.'}</>}</div>
+      {cur?.from !== 'env' && <>
+        <div className="flex flex-col gap-1.5">{head('Your own gh login')}
+          <div>HQ then works on GitHub as you, with everything your login may do there.</div>
+          {own === undefined ? null : own ? <div>gh is logged in as <span className="font-semibold text-zinc-100">{own}</span>.</div>
+            : <div className="text-amber-300/80">gh can't say which account it's logged in as (not logged in, or GitHub can't be reached). Run gh auth login in a terminal.</div>}
+          <div className="flex flex-wrap gap-1.5"><button type="button" className="btn" disabled={!!busy} onClick={() => send('look', { look: true })}>
+            {busy === 'look' ? 'Asking gh…' : own === undefined ? 'Ask gh who I am' : 'Ask again'}</button>
+            {own && <button type="button" className="btn btn-primary min-w-0 break-words" disabled={!!busy || cur?.account === own && !cur.folder}
+              onClick={() => send('own', { own: true, login: own })}>{busy === 'own' ? 'Saving…' : `Use ${own}`}</button>}</div></div>
+        <div className="flex flex-col gap-1.5">{head('Another account')}
+          <div>Safer: an account of its own, with Write access only to the repos HQ works on. Log it in to gh in a folder of its own first
+            (<span className="break-all text-zinc-300">GH_CONFIG_DIR=&lt;folder&gt; gh auth login</span>); HQ checks gh is logged in there as it.</div>
+          <label className="flex flex-col gap-1">Its GitHub login<input className="input" value={account} onChange={(e) => { setAccount(e.target.value); setErr('') }}
+            placeholder="e.g. my-hq-bot" maxLength={40} autoComplete="off" /></label>
+          <label className="flex flex-col gap-1">The folder gh keeps its login in<input className="input" value={folder} onChange={(e) => { setFolder(e.target.value); setErr('') }}
+            placeholder="e.g. ~/.config/gh-my-hq-bot" autoComplete="off" /></label>
+          <div className="flex justify-end"><button type="submit" className="btn btn-primary" disabled={!account.trim() || !folder.trim() || !!busy}>
+            {busy === 'other' ? 'Checking with gh…' : 'Use this account'}</button></div></div></>}
+      {err && <div role="alert" className="break-words rounded-md border border-rose-500/40 bg-rose-950/30 p-2 text-rose-200">{err}</div>}
+      <div className="flex flex-wrap justify-end gap-1.5">
+        {cur?.from === 'page' && <button type="button" className="btn text-rose-300!" disabled={!!busy} onClick={() => send('forget', { forget: true })}
+          title="HQ stops working on GitHub until you choose an account again">{busy === 'forget' ? 'Stopping…' : `Stop using ${cur.account}`}</button>}
+        <button type="button" className="btn" onClick={onClose} disabled={!!busy}>Close</button></div>
     </form>
   </Backdrop>
 }
@@ -183,9 +237,10 @@ export function DownloadsDialog({ repo, onClose }: { repo: any; onClose: () => v
     <form role="dialog" aria-modal="true" aria-label={`Downloads for ${repo.name}`} onSubmit={(e) => { e.preventDefault(); if (host.trim()) send(host, true) }}
       className="flex max-h-[90vh] w-[480px] max-w-full flex-col gap-3 overflow-y-auto rounded-lg border border-zinc-700 bg-zinc-900 p-4 text-xs text-zinc-400 shadow-xl">
       <div className="break-words text-sm font-medium text-zinc-100">Downloads for {repo.name}</div>
-      <div>Agents work in a sandbox that lets them download packages only from {REGISTRY_WORDS}. These hosts are allowed for {repo.name} too:</div>
+      <div>Agents work in a sandbox that lets them download packages only from the registries the project's files call for ({REGISTRY_RULE}). These hosts are
+        allowed for {repo.name} too:</div>
       {hosts.length ? <ul className="flex flex-col gap-1">{hosts.map((h) => <li key={h} className="flex items-center gap-2 rounded-md border border-zinc-800 px-2 py-1">
-        <span className="min-w-0 grow break-all text-zinc-200">{h}</span>
+        <span className="min-w-0 grow break-all text-zinc-200">{h}{isIdn(h) && <span className="block break-normal wrap-break-word text-amber-300/90">{IDN_WORDS}</span>}</span>
         <button type="button" className="btn-sm shrink-0" disabled={!!busy} title={`Agents started from now on can't download from ${h}`} onClick={() => send(h, false)}>
           {busy === h ? 'Removing…' : 'Remove'}</button></li>)}</ul>
         : <div className="text-zinc-500">None yet. When an agent is refused a download, HQ's "Download refused" notice names the host and has an Allow button for it.</div>}

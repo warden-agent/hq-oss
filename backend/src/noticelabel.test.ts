@@ -14,11 +14,13 @@ const { kindLabel, mergeActs } = await import(BOARD) as { kindLabel: (k: string)
 
 test('Bug 251: project notices are named for what happened, never a bare "Repo"', () => {
   assert.equal(kindLabel('repo_cleared:r1'), 'Project cleared')
+  assert.equal(kindLabel('test_cmd_unasked:r1'), 'Test command saved without your OK') // Bug 500
   assert.equal(kindLabel('repo_cleared_left:r1'), 'Cleared, worktrees left')
   assert.equal(kindLabel('repo_clear_tpm:r1'), "TPM didn't start after Clear")
   assert.equal(kindLabel('repo_clear_failed:r1'), "Clear didn't finish")
   assert.equal(kindLabel('repo_sync:r1'), "Couldn't sync")
   assert.equal(kindLabel('repo_testsetup_ok:r1'), 'Test setup ready'); assert.equal(kindLabel('repo_testsetup:r1'), 'Test setup problem')
+  assert.equal(kindLabel('repo_testsetup_ask:r1'), 'Test setup change to OK') // Bug 508
   assert.equal(kindLabel('repo_new_thing:r1'), 'Project') // one HQ has no words for yet
   // what it must not change: kinds that aren't about a project, and auto mode's own
   assert.equal(kindLabel('merged'), 'Merged'); assert.equal(kindLabel('auto_finished:r1'), 'Auto mode finished')

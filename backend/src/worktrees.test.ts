@@ -6,7 +6,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { execFileSync, spawn } from 'node:child_process'
-import { claudeLockPid, claudeRunning, copyPackages, copyTree, excludeLeftovers, listWorktrees, removeMerged, seedPackages, unlockStale } from './worktrees.ts'
+import { claudeLockPid, claudeRunning, copyPackages, copyTree, excludeHqFolders, excludeLeftovers, listWorktrees, removeMerged, seedPackages, unlockStale } from './worktrees.ts'
 
 const sh = (cwd: string, ...args: string[]): string => execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', '-c', 'core.hooksPath=/dev/null', ...args], { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim()
 const DEAD = 999_999 // above macOS's pid limit: never running
@@ -92,6 +92,15 @@ test('seedPackages (Bug 30): a new worktree gets main\'s node_modules at the roo
   assert.equal(fs.readFileSync(path.join(wt('T-1'), 'node_modules', 'p', 'i.js'), 'utf8'), 'mine')
 })
 
+test('Bug 526: a folder whose name starts with a dash is a path to git, not an option: seedPackages and excludeLeftovers treat it as any other', async () => {
+  const { dir, wt } = repo(); fs.writeFileSync(path.join(dir, '.gitignore'), 'node_modules/\n-ui/.cache/\n')
+  for (const d of ['-ui', 'web']) { fs.mkdirSync(path.join(dir, d)); fs.writeFileSync(path.join(dir, d, 'package.json'), '{}') }
+  sh(dir, 'add', '.'); sh(dir, 'commit', '-qm', 'packages'); sh(dir, 'worktree', 'add', '-q', '-b', 'hq/f/T-1', wt('T-1'))
+  for (const d of ['-ui', 'web']) { fs.mkdirSync(path.join(dir, d, 'node_modules'), { recursive: true }); fs.writeFileSync(path.join(dir, d, 'node_modules', '.package-lock.json'), '{}') }
+  assert.deepEqual((await seedPackages(dir, wt('T-1'))).sort(), ['-ui', 'web']) // `web`: what it must not catch
+  assert.deepEqual(await excludeLeftovers(dir, ['-ui/.cache/', '-ui/.pnp.cjs']), ['/-ui/.pnp.cjs']) // ignored already: left out, as for any name
+})
+
 test('seedPackages: no copy when git doesn\'t ignore node_modules there, or main has none', async () => {
   const { dir, wt } = repo(); fs.writeFileSync(path.join(dir, '.gitignore'), ''); fs.writeFileSync(path.join(dir, 'package.json'), '{}')
   sh(dir, 'add', '.'); sh(dir, 'commit', '-qm', 'not ignored'); sh(dir, 'worktree', 'add', '-q', '-b', 'hq/f/T-1', wt('T-1'))
@@ -99,6 +108,20 @@ test('seedPackages: no copy when git doesn\'t ignore node_modules there, or main
   fs.mkdirSync(path.join(dir, 'node_modules')); fs.writeFileSync(path.join(dir, 'node_modules', '.package-lock.json'), '{}')
   assert.deepEqual(await seedPackages(dir, wt('T-1')), [], 'would show up as new files')
   assert.ok(!fs.existsSync(path.join(wt('T-1'), 'node_modules')))
+})
+
+// Bug 509: what a branch commits decides what a fresh checkout of it holds. A folder it commits as a link (here to a dummy folder of this test's) never
+// takes main's packages: seedPackages looks only in real folders
+test('Bug 509: seedPackages copies nothing through a folder the branch committed as a link', async () => {
+  const { dir, wt } = repo(), dummy = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'hq-wt509-')))
+  for (const d of ['web', 'api']) { fs.mkdirSync(path.join(dir, d)); fs.writeFileSync(path.join(dir, d, 'package.json'), '{}') }
+  sh(dir, 'add', '.'); sh(dir, 'commit', '-qm', 'packages')
+  for (const d of ['web', 'api']) { fs.mkdirSync(path.join(dir, d, 'node_modules', 'p'), { recursive: true }); fs.writeFileSync(path.join(dir, d, 'node_modules', '.package-lock.json'), '{}') }
+  sh(dir, 'worktree', 'add', '-q', '-b', 'hq/f/T-9', wt('T-9')); fs.mkdirSync(path.join(dummy, 'web')); fs.writeFileSync(path.join(dummy, 'web', 'package.json'), '{}')
+  sh(wt('T-9'), 'rm', '-rq', 'web'); fs.symlinkSync(path.join(dummy, 'web'), path.join(wt('T-9'), 'web')); sh(wt('T-9'), 'add', '-A'); sh(wt('T-9'), 'commit', '-qm', 'web as a link')
+  assert.ok(fs.lstatSync(path.join(wt('T-9'), 'web')).isSymbolicLink())
+  assert.deepEqual(await seedPackages(dir, wt('T-9')), ['api'], 'what must not be caught: a plain folder still gets its packages')
+  assert.deepEqual(fs.readdirSync(path.join(dummy, 'web')), ['package.json'], 'nothing copied where the link leads')
 })
 
 /** Main's node_modules for Bug 393: a package with a program in .bin, and the tool's last file when `done` names it. */
@@ -163,4 +186,15 @@ test('excludeLeftovers (Bug 263): an install\'s files never show in git status, 
   const excl = fs.readFileSync(path.join(dir, '.git', 'info', 'exclude'), 'utf8')
   assert.equal(excl.split('\n').filter((l) => l === '/.pnp.cjs').length, 1); assert.match(excl, /^\/web\/\.pnp\.cjs$/m)
   assert.deepEqual(await excludeLeftovers(dir, []), [])
+})
+
+test('excludeHqFolders (Bug 486): HQ\'s own folders, the UI tester\'s host\'s among them, never show as changes to commit; the project\'s own files still do', async () => {
+  const { dir, wt } = repo('T-1')
+  await excludeHqFolders(dir); await excludeHqFolders(dir)
+  const excl = fs.readFileSync(path.join(dir, '.git', 'info', 'exclude'), 'utf8')
+  for (const l of ['.hq-plans/', '.claude/worktrees/', '.hq-uitest/']) assert.equal(excl.split('\n').filter((x) => x === l).length, 1, l)
+  for (const at of [dir, wt('T-1')]) { fs.mkdirSync(path.join(at, '.hq-uitest'), { recursive: true }); fs.writeFileSync(path.join(at, '.hq-uitest', 'host.json'), '{}') }
+  fs.writeFileSync(path.join(wt('T-1'), 'hq-uitest.json'), '{}') // a name like it is the project's own
+  assert.equal(sh(dir, 'status', '--porcelain', '--untracked-files=all'), '')
+  assert.equal(sh(wt('T-1'), 'status', '--porcelain', '--untracked-files=all'), '?? hq-uitest.json')
 })

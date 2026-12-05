@@ -8,7 +8,7 @@ import { execFileSync, spawn } from 'node:child_process'
 
 const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'hq-leftovers-')))
 process.env.HQ_HOME = path.join(tmp, 'hq')
-const { bashBegan, bashEnded, busySince, inHq, leftoverGroups, markFor, marksOf, parsePs, readBackCommands, readPs, rootsToAsk, runCandidates, runsLeft, stopLeftovers,
+const { bashBegan, bashEnded, busySince, environMarks, inHq, leftoverGroups, markFor, marksOf, psEnvMarks, parsePs, readBackCommands, readPs, rootsToAsk, runCandidates, runsLeft, stopLeftovers,
   sweepAgentTmp } = await import('./leftovers.ts')
 const { AGENT_TMP, agentTmpDir } = await import('./config.ts')
 const { cwdsOf } = await import('./procs.ts')
@@ -165,8 +165,8 @@ test("a finished preview run's orphans are leftovers; a running app's, another H
   const cands = runCandidates(procs, cwds, runs)
   assert.deepEqual([...cands.keys()], [700, 710, 720, 740, 750, 770, 780]) // not 730 (in no project), 760 (it has a parent), 790 (a terminal)
   assert.deepEqual(cands.get(700), [700, 701])
-  const marks = new Map([[701, was], // its parent's own isn't shown (a /bin/sh wrapper on a Mac): the child's says whose both are
-    [710, on], [720, was], [740, `ffffffff.repo-a.1000`], [750, markFor('repo-b', 500)], [770, was], [771, on]]) // 780 carries none: the user's own
+  const marks = new Map([[701, [was]], // its parent's own isn't shown (a /bin/sh wrapper on a Mac): the child's says whose both are
+    [710, [on]], [720, [was]], [740, [`ffffffff.repo-a.1000`]], [750, [markFor('repo-b', 500)]], [770, [was]], [771, [on]]]) // 780 carries none: the user's own
   assert.deepEqual([...runsLeft(cands, cwds, runs, marks, new Set())], [[700, 'garden'], [750, 'site']])
   assert.deepEqual([...runsLeft(cands, cwds, runs, marks, new Set([was]))], [[750, 'site']]) // a run being started: its row isn't written yet
   // and the usual rules still hold for them: the whole tree, never one with a terminal in it
@@ -185,8 +185,51 @@ test('for real: the mark a program inherited is read back from it, here and on L
   let inner = 0; for (const end = Date.now() + 10_000; !(inner = childOf());) { assert.ok(Date.now() < end, 'the shell never started its child'); await new Promise((r) => setTimeout(r, 20)) }
   const gone = spawn(process.execPath, ['-e', '0'], { stdio: 'ignore' }); await new Promise((r) => gone.once('exit', r)) // one that ended between the look and the question
   const marks = await marksOf([marked.pid!, inner, plain.pid!, gone.pid!])
-  assert.equal(marks.get(marked.pid!), mark); assert.equal(marks.get(inner), mark, 'a grandchild, through a shell'); assert.equal(marks.has(plain.pid!), false)
+  assert.deepEqual(marks.get(marked.pid!), [mark]); assert.deepEqual(marks.get(inner), [mark], 'a grandchild, through a shell'); assert.equal(marks.has(plain.pid!), false)
   assert.equal((await marksOf([])).size, 0)
+})
+
+// Bug 537: a mark is read from the environment only, never from a program's arguments (ps -E prints both with only a space between)
+test('environMarks and psEnvMarks (Bug 537): the variable itself, not the same text in an argument or inside another variable', () => {
+  assert.deepEqual(environMarks('A=1\0HQ_PREVIEW_RUN=aaaaaaaa.r.1\0B=x HQ_PREVIEW_RUN=aaaaaaaa.r.2\0XHQ_PREVIEW_RUN=aaaaaaaa.r.3\0'), ['aaaaaaaa.r.1'])
+  assert.deepEqual(environMarks('A=1\0B=2\0'), [])
+  const args = 'node app.js HQ_PREVIEW_RUN=aaaaaaaa.r.9 --x=HQ_PREVIEW_RUN=aaaaaaaa.r.8'
+  assert.deepEqual(psEnvMarks(`${args} HOME=/h HQ_PREVIEW_RUN=aaaaaaaa.r.1 PATH=/bin`, args), ['aaaaaaaa.r.1'])
+  assert.deepEqual(psEnvMarks(`${args} HOME=/h`, args), [], 'in the arguments only: no mark')
+  assert.deepEqual(psEnvMarks(args, args), [], "a program whose environment ps can't show (one of macOS's own)")
+  assert.equal(psEnvMarks('other HQ_PREVIEW_RUN=aaaaaaaa.r.1', args), null, 'it ran another program between the two looks')
+})
+
+test('runsLeft (Bug 537): a program with two marks, one of a run that is on, is spared', () => {
+  const was = markFor('repo-a', 1000), on = markFor('repo-a', 2000), runs = new Map([['repo-a', { name: 'garden', roots: ['/p/garden'], live: on }]])
+  const cwds = new Map([[700, '/p/garden']]), cands = new Map([[700, [700]]])
+  assert.deepEqual([...runsLeft(cands, cwds, runs, new Map([[700, [was]]]), new Set())], [[700, 'garden']])
+  assert.deepEqual([...runsLeft(cands, cwds, runs, new Map([[700, [was, on]]]), new Set())], [])
+})
+
+test('for real (Bug 537): a mark in a program\'s arguments is no mark; its environment\'s is read past them', async () => {
+  const fake = markFor('repo-fake', 1), real = markFor('repo-real', 2), code = 'setInterval(() => {}, 1e6)', tag = `b537.${process.pid}`
+  const run = (args: string[], env: NodeJS.ProcessEnv = {}) => spawn(process.execPath, ['-e', code, tag, ...args], { env: { PATH: process.env.PATH, ...env }, detached: true, stdio: 'ignore' })
+  const argOnly = run([`HQ_PREVIEW_RUN=${fake}`]), inner = run([`x HQ_PREVIEW_RUN=${fake}`]), both = run([`HQ_PREVIEW_RUN=${fake}`], { HQ_PREVIEW_RUN: real })
+  const inValue = run([], { FOO: `a HQ_PREVIEW_RUN=${fake}` })
+  after(() => { for (const p of [argOnly, inner, both, inValue]) try { process.kill(-p.pid!, 'SIGKILL') } catch { /* gone */ } })
+  const pids = [argOnly, inner, both, inValue].map((p) => p.pid!), shown = () => execFileSync('ps', ['-ww', '-o', 'command=', '-p', pids.join(',')]).toString()
+  for (const end = Date.now() + 10_000; (shown().match(new RegExp(tag, 'g')) ?? []).length < 4;) {
+    assert.ok(Date.now() < end, 'the programs never started'); await new Promise((r) => setTimeout(r, 20))
+  }
+  const marks = await marksOf(pids)
+  assert.equal(marks.has(argOnly.pid!), false, 'an argument that reads like the variable'); assert.equal(marks.has(inner.pid!), false, 'inside a longer argument')
+  assert.deepEqual(marks.get(both.pid!), [real], 'the environment\'s, not the argument before it')
+  // the same text inside another variable's value: Linux tells them apart; a Mac's ps can't, so such a mark is one more (a run that is on still spares it)
+  assert.deepEqual(marks.get(inValue.pid!), process.platform === 'linux' ? undefined : [fake])
+})
+
+test('for real on Linux (Bug 537): /proc/<pid>/environ is read variable by variable', { skip: process.platform !== 'linux' && 'Linux only: a Mac has no /proc' }, async () => {
+  const mark = markFor('repo-proc', 3), env = { PATH: process.env.PATH, A: `x HQ_PREVIEW_RUN=${markFor('repo-proc', 4)}`, HQ_PREVIEW_RUN: mark }
+  const p = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1e6)'], { env, detached: true, stdio: 'ignore' })
+  after(() => { try { process.kill(-p.pid!, 'SIGKILL') } catch { /* gone */ } })
+  for (const end = Date.now() + 10_000; !fs.readFileSync(`/proc/${p.pid}/environ`, 'utf8').includes('HQ_PREVIEW_RUN');) { assert.ok(Date.now() < end); await new Promise((r) => setTimeout(r, 20)) }
+  assert.deepEqual(environMarks(fs.readFileSync(`/proc/${p.pid}/environ`, 'utf8')), [mark]); assert.deepEqual((await marksOf([p.pid!])).get(p.pid!), [mark])
 })
 
 const alive = (pid: number) => { try { process.kill(pid, 0); return true } catch { return false } }

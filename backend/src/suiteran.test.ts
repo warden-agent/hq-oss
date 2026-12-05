@@ -8,7 +8,7 @@ import path from 'node:path'
 import { execFileSync } from 'node:child_process'
 
 process.env.HQ_HOME = fs.mkdtempSync(path.join(os.tmpdir(), 'hq-suiteran-'))
-const { migrate, run } = await import('./db.ts')
+const { migrate, run, one } = await import('./db.ts')
 migrate()
 const { emit } = await import('./events.ts')
 const { getAgent } = await import('./agents.ts')
@@ -260,4 +260,13 @@ test('Bug 404: open_pr still asks for a split project\'s tests after `(cd "web" 
   assert.equal(await pre(piped, 'eng-3', 'u2'), false, 'only a tail after it'); put('web/snap.txt', 'v3'); bash(piped, undefined, 'eng-3', 'u2'); handoff('before_pr', 'eng-3')
   assert.equal(await suiteProblem(t2()), null)
   g(GWT, 'checkout', '-q', '--', 'web/snap.txt'); setRepo('test_cmd = NULL')
+})
+
+test('Bug 505: a test command with a secret in it is stored hidden on the run\'s event, and open_pr still finds the run', async () => {
+  reset(); setRepo('test_cmd = ?', 'API_TOKEN=tok-b505-1234 node --test test/')
+  bash('API_TOKEN=tok-b505-1234 node --test test/'); handoff()
+  const p = JSON.parse(one<{ payload: string }>("SELECT payload FROM events WHERE kind = 'hook.PostToolUse:Bash'")!.payload)
+  assert.equal(p.suite, 'API_TOKEN=[hidden] node --test test/')
+  assert.equal(await suiteProblem(t()), null)
+  setRepo('test_cmd = NULL'); reset()
 })

@@ -12,6 +12,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { pathToFileURL } from 'node:url'
+import { ownFolder } from '../backend/src/safefs.mjs'
 
 // --tests=<glob>, first (npm test, npm run e2e): the test files to run when the command line names none (Bug 200). npm adds what
 // follows `--` at the end, so files named there replace the glob, and every option goes before the files: node reads anything
@@ -46,18 +47,27 @@ function testFiles(argv) {
 
 const outer = fs.realpathSync(os.tmpdir()), short = fs.realpathSync('/tmp'), uid = process.getuid?.() ?? 0
 const alive = (pid) => { try { process.kill(pid, 0); return true } catch (e) { return e.code === 'EPERM' } }
+/** Bug 526: a socket of this user's, right in a real folder of theirs (`<dir>/tmux-<uid>/default`, no link on the way), whose `dir` passed ownFolder. */
+const ownSocket = (sock) => { try { const st = fs.lstatSync(sock); return ownFolder(path.dirname(sock)) && st.isSocket() && st.uid === uid } catch { return false } }
 /** Stops a tmux server whose socket is there, by that socket: never a bare tmux call, it would reach the user's own server. */
-const stopTmux = (sock) => { if (fs.existsSync(sock)) try { execFileSync('tmux', ['-S', sock, 'kill-server'], { stdio: 'ignore' }) } catch { /* not running */ } }
+const stopTmux = (sock) => { if (ownSocket(sock)) try { execFileSync('tmux', ['-S', sock, 'kill-server'], { stdio: 'ignore' }) } catch { /* not running */ } }
+/** Bug 526: only a real folder of this user's, and inside it only real folders of theirs: /tmp is everyone's, and another user could leave an `hqt-<pid>-`
+ *  there (or a link of that name) that leads to a live tmux server's socket. */
 function remove(dir) {
+  if (!ownFolder(dir)) return
   stopTmux(path.join(dir, `tmux-${uid}`, 'default')) // the run's own (TMUX_TMPDIR)
-  for (const d of fs.existsSync(dir) ? fs.readdirSync(dir) : []) stopTmux(path.join(dir, d, `tmux-${uid}`, 'default')) // test HQs' (harness.ts)
+  for (const d of fs.readdirSync(dir)) if (ownFolder(path.join(dir, d))) stopTmux(path.join(dir, d, `tmux-${uid}`, 'default')) // test HQs' (harness.ts)
   fs.rmSync(dir, { recursive: true, force: true })
 }
 for (const root of new Set([outer, short])) for (const d of fs.readdirSync(root)) {
   const pid = Number(/^hqt-(\d+)-/.exec(d)?.[1])
   if (pid && pid !== process.pid && !alive(pid)) try { remove(path.join(root, d)) } catch { /* someone else's, or busy: the next run */ }
 }
-const tmp = fs.mkdtempSync(path.join(outer, `hqt-${process.pid}-`)), sockets = fs.mkdtempSync(path.join(short, `hqt-${process.pid}-`))
+// HQ's own test sandbox on a Mac (HQ testing itself) may write only its own temp folder, which is short already (testrun.ts runTmpRoot, Bug 498)
+const shortTmp = () => { try { return fs.mkdtempSync(path.join(short, `hqt-${process.pid}-`)) } catch (e) {
+  if (e.code !== 'EPERM' && e.code !== 'EACCES') throw e; return fs.mkdtempSync(path.join(outer, `hqt-${process.pid}-s-`))
+} }
+const tmp = fs.mkdtempSync(path.join(outer, `hqt-${process.pid}-`)), sockets = shortTmp()
 const [cmd, ...args] = testFiles(process.argv.slice(2))
 const env = { ...process.env, TMPDIR: tmp, HQ_SHORT_TMPDIR: sockets, HQ_OUTER_TMPDIR: outer, HQ_AGENT_TMP: path.join(tmp, 'a-'), TMUX_TMPDIR: sockets }
 delete env.TMUX; delete env.TMUX_PANE // inside tmux, TMUX would win over TMUX_TMPDIR

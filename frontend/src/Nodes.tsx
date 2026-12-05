@@ -6,8 +6,8 @@ import { useLayoutEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { Handle, Position, useStore, type Node, type NodeProps } from '@xyflow/react'
 import { alertFrom, answerAsk, api, beforeChange, pausedBy, type State } from './api'
-import { askLabels, askText, cancelConfirm, featureCancelText, mergeConfirm, removeText, startLabel, startText, turnOn, waitingOn } from './board'
-import { actLabel, answerReview, fixWhy, kindLabel, freshBlocker, freshConfirm, freshOffered, localOnly, OPEN_PREVIEW, stopOthers, ticketLabel, ticketTone, useBoard, useBusy, useRevisionCap,
+import { askLabels, askText, cancelConfirm, featureCancelText, mergeConfirm, removeText, startLabel, startText, tryConfirm, turnOn, waitingOn } from './board'
+import { actLabel, answerReview, fixWhy, kindLabel, freshBlocker, freshConfirm, freshOffered, localOnly, OPEN_PREVIEW, ticketLabel, tpmSend, ticketTone, useBoard, useBusy, useRevisionCap,
   type Act, type FeatureView, type FixWhy, type Line, type TicketView, type TpmView, type Tone } from './board'
 import { goodNews, plainNews, ticketBase, turnQuestionText, type Question, type Turn } from './needs.ts'
 import { MORE } from './reply.ts'
@@ -15,11 +15,13 @@ import { mergeTestOf, mergeTestWords } from './testruns.ts'
 import { DoRestBtn } from './Auto'
 import type { Agent } from './api'
 import { ActBtn, Elapsed, Linked, LiveDot, Md, Pill } from './ui'
+import { ghAccount } from './ghaccount.ts'
 import { sendHere, sentHere, useAtEnd } from './atend.ts'
 import { placePop } from './fit'
 import { openDone } from './donefold'
 import { byKind, criteriaOf, KIND_HEADING } from '../../backend/src/criteria.ts'
-import { hostProblem, ownHosts, refusedHosts } from '../../backend/src/downloads.ts'
+import { hostProblem, IDN_WORDS, isIdn, ownHosts, refusedHosts } from '../../backend/src/downloads.ts'
+import { allowedKinds, kindsNamed, type ProtectedKind } from '../../backend/src/protectedrules.ts'
 import { mergedWith } from '../../backend/src/trialwords.ts'
 import { allSteps, canSend, changedWords, checkButton, checkFacts, checkHeadline, checkOf, checksOf, checkTone, fixBack, outOfDate, roundOf, STEP_NAME, unseenOnly,
   type HqCheck, type Tone as CheckTone } from '../../backend/src/hqcheckrules.ts'
@@ -181,6 +183,7 @@ export function AttentionList({ items, show, s }: { items: any[]; show?: (a: any
       {FIX_KINDS.has(a.kind) && a.ticket_id && <FixAct t={{ id: a.ticket_id }} base={ticketBase(s, a.ticket_id)} why={a.kind === 'fix_stalled' ? fixWhy(s.tickets.find((x) => x.id === a.ticket_id)) ?? 'tests' : a.kind === 'look_stalled' ? 'look' : a.kind === 'review_stalled' ? 'review' : a.kind === 'change_stalled' ? 'change' : undefined} />}{a.kind === 'bg_stalled' && a.agent_id && <StopRunAct agentId={a.agent_id} />}{paused && <ResumeRoleAct role={paused} />}{go && <button className="btn-sm" onClick={go}>Show</button>}{!answerOnly(a.kind) && !paused && <ActBtn label="✓" title="Done: hide it" run={() => api(`attention/${a.id}/resolve`, {})} />}</span></div>
     <div className="mt-1 break-words text-zinc-400"><Linked text={a.detail} /></div>
     {a.kind === 'download_refused' && <HostActs a={a} s={s} />}
+    {a.kind === 'protected_files' && <ProtectedActs a={a} s={s} />}
     {(() => { const from = alertFrom(a, s); return from && <div className="mt-1 break-words text-zinc-500">{from.line}</div> })()}</div> })}</div>
 }
 /** Bug 425: a refused download's hosts, each with Allow for the project, or once allowed (here, in + Project → Downloads or another tab), what its agent
@@ -192,18 +195,38 @@ function HostActs({ a, s }: { a: any; s: Pick<State, 'agents' | 'repos' | 'featu
   const own = ownHosts(repo.network_allowlist), up = !!ag && ag.status !== 'exited', name = ag?.display_name ?? ag?.id ?? 'The agent'
   return <div className="mt-1.5 flex flex-col items-start gap-1">{hosts.map((h) => {
     if (own.includes(h)) {
-      return <div key={h} className="flex flex-wrap items-center gap-1.5"><span className="min-w-0 break-words text-sky-300">{h} is allowed for {repo.name} now. {up
+      return <div key={h} className="flex max-w-full flex-wrap items-center gap-1.5"><span className="min-w-0 break-words text-sky-300">{h} is allowed for {repo.name} now. {up
         ? `${name} started before that, so it still can't download from there: ${ag!.role === 'engineer' ? 'a Fresh start gives it the new list.' : 'it gets it the next time it starts.'}`
         : 'Agents started from now on can download from it.'}</span>{up && <FreshBtn a={ag!} label="Fresh start" />}</div>
     }
     const bad = hostProblem(h)
-    return bad ? <div key={h} className="break-words text-zinc-500">HQ can't allow {h}: {bad}</div> : <AllowBtn key={h} repo={repo} host={h} />
+    if (bad) return <div key={h} className="max-w-full break-all text-zinc-500">HQ can't allow {h}: {bad}</div>
+    return <div key={h} className="flex max-w-full flex-col items-start gap-0.5"><AllowBtn repo={repo} host={h} />
+      {isIdn(h) && <span className="max-w-full break-words text-amber-300/90">{h} {IDN_WORDS}</span>}</div>
   })}</div>
+}
+/** Bug 487: the kinds of protected file a refusal names, each with Allow for its ticket, or once allowed, what its engineer still needs: Claude Code reads
+ *  its sandbox once, as a session starts, so a running engineer can write them only after a Fresh start (HQ pushes and merges them at once). */
+function ProtectedActs({ a, s }: { a: any; s: Pick<State, 'agents' | 'tickets'> }) {
+  const t = s.tickets.find((x) => x.id === a.ticket_id); if (!t) return null
+  const kinds = kindsNamed(String(a.detail ?? '')), ok = allowedKinds(t.edit_overrides)
+  const eng = s.agents.find((x) => x.id === t.assignee_agent_id && x.status !== 'exited')
+  return <div className="mt-1.5 flex flex-col items-start gap-1">{kinds.map((k) => ok.has(k.allowAs)
+    ? <div key={k.allowAs} className="flex flex-wrap items-center gap-1.5"><span className="min-w-0 break-words text-sky-300">{k.name}: allowed for {t.key}.{eng
+      ? ` ${eng.display_name ?? eng.id} started before that, so its sandbox still stops it writing them: a Fresh start lets it.` : ''}</span>
+      {eng && <FreshBtn a={eng} label="Fresh start" />}</div>
+    : <ProtectedAllow key={k.allowAs} t={t} k={k} />)}</div>
+}
+export function ProtectedAllow({ t, k, label }: { t: any; k: ProtectedKind; label?: string }) {
+  return <ActBtn primary={!label} label={label ?? `Allow ${k.name} for ${t.key}`} busyLabel="Allowing…" run={() => api(`tickets/${t.id}/protected`, { kind: k.allowAs })}
+    title={`Only if ${t.key} should change them: ${k.why}. HQ then pushes and merges ${t.key}'s changes to them, and its engineers may write them from their next `
+      + 'start. Take it back on its Ticket tab.'} />
 }
 function AllowBtn({ repo, host }: { repo: any; host: string }) {
   const [busy, go] = useBusy()
   return <button className="btn-sm btn-primary nopan max-w-full whitespace-normal! break-all text-left" disabled={busy}
-    title={`${repo.name}'s agents may download from ${host} from their next start (a running engineer needs a Fresh start). See or remove it under + Project → Downloads.`}
+    title={`${host} is the name the agent's command asked for, as Claude Code reported it: allow it only if you know ${repo.name} needs it. Every agent of `
+      + `${repo.name} may then download from it from its next start (a running engineer needs a Fresh start). See or remove it under + Project → Downloads.`}
     onClick={() => go(() => api(`repos/${repo.id}/allowed-hosts`, { host }))}>{busy ? 'Allowing…' : `Allow ${host} for this project`}</button>
 }
 /** A box's notices, under it. Only while it has some: a reply can clear the last one, and an empty popover has no chip to close it. */
@@ -273,7 +296,7 @@ export function TpmNode({ id, data }: NodeProps<Node<{ view: TpmView }>>) {
 function TpmInput({ v, chat, toggleChat }: { v: TpmView; chat: boolean; toggleChat: () => void }) {
   const repo = v.repo, [text, setText] = useState(() => drafts.get(repo?.id) ?? ''); const [busy, run] = useBusy()
   const edit = (t: string) => { setText(t); if (repo) drafts.set(repo.id, t) }
-  const off = !repo || !!repo.clearing_at
+  const off = !repo || !!repo.clearing_at, how = tpmSend(v)
   const send = () => { if (text.trim() && !off) run(() => sendHere(() => api(`repos/${repo.id}/message`, { body: text }), (r) => r.message?.id)
     .then(() => { setText(''); drafts.delete(repo.id) })) }
   return <div className="nodrag nopan nowheel mt-1.5 flex flex-col gap-1">
@@ -283,7 +306,7 @@ function TpmInput({ v, chat, toggleChat }: { v: TpmView; chat: boolean; toggleCh
         onKeyDown={(e) => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); send() } }} />
       <div className="flex h-[22px] gap-1">
         <button className="btn-sm btn-primary" disabled={off || busy || !text.trim()} onClick={send}
-          title={v.live ? 'Send it to the TPM' : 'Starts the TPM with this message'}>{busy ? 'Sending…' : v.live ? 'Send' : 'Send and start'}</button>
+          title={how.tip}>{busy ? 'Sending…' : how.label}</button>
         <button className={`btn-sm ${chat ? 'btn-primary' : ''}`} disabled={!repo} onClick={toggleChat}>Chat</button>
         {localOnly(repo) && <span className="min-w-0 truncate self-center text-[10px] text-zinc-500" title="HQ can't push to this repo">local edits only</span>}
       </div>
@@ -535,8 +558,8 @@ function TryAct({ on, t }: { on: boolean; t: any }) {
   if (!repoId) return null
   if (on) return <ActBtn label="Back to main" busyLabel="Switching…" title="Show main in the preview again" run={() => api(`previews/${repoId}/start`, { ticket: null })} />
   const go = async () => { window.dispatchEvent(new Event(OPEN_PREVIEW)); await api(`previews/${repoId}/start`, { ticket: t.id }) }
-  return <ActBtn label="Try it" busyLabel="Starting…" run={go} ask={() => stopOthers(b.state, repoId, { title: `Try ${t.key}?`, go: 'Try it' })}
-    title={`Run ${t.key}'s version in the preview before you merge it. It uses a copy of your data, so nothing you do while trying changes main.`} />
+  return <ActBtn label="Try it" busyLabel="Starting…" run={go} ask={() => tryConfirm(b.state, repoId, t)}
+    title={`Run ${t.key}'s unmerged version in the preview before it merges: on your machine, outside HQ's sandbox, with a copy of your settings and data.`} />
 }
 /** Merge into main after an are-you-sure (local repos: HQ merges; GitHub: HQ opens and merges the PR, Bug 45; either refuses and says
  *  why), Make PR, the PR link, or Fix conflicts. On the box and in the ⚠ menu. */
@@ -545,7 +568,7 @@ export function MergeAct({ a, t }: { a: Act; t: any }) {
   if (a.kind === 'fix') return <FixAct t={t} why={a.why} base={ticketBase(state, t.id)} />
   if (a.kind === 'merge') {
     return <ActBtn primary={!a.soft} label={`Merge into ${a.into}`} busyLabel="Merging…" run={() => api(`tickets/${t.id}/merge`, {})}
-      ask={() => mergeConfirm(t, a, state.defaults.github_account ?? 'the HQ account')} title={a.github
+      ask={() => mergeConfirm(t, a, ghAccount(state)?.account ?? "HQ's GitHub account")} title={a.github
       ? `HQ ${a.pr ? `merges PR #${a.pr}` : 'opens a PR and merges it'} on GitHub. If GitHub won't, or ${t.key} conflicts with ${a.into}, nothing changes and HQ tells you why.`
       : `HQ merges ${t.branch} into ${a.into} in your checkout. If that isn't safe it changes nothing and tells you why.`} />
   }

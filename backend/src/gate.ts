@@ -1,5 +1,4 @@
 // Plan gate: PermissionRequest(ExitPlanMode) is held until a verdict; hash re-attach; pending answers; user override.
-import fs from 'node:fs'
 import type { ServerResponse } from 'node:http'
 import { one, q, run, now, getSetting, tx } from './db.ts'
 import { DEFAULTS } from './config.ts'
@@ -160,10 +159,10 @@ export function answerReview(reviewId: string, verdict: Verdict, opts: { plan?: 
     return { ok: false, held: held.has(reviewId), error: `revision cap reached (sent back ${revisionCap()} times): approve it or cancel the ticket` }
   }
   const approve = verdict === 'approve' || verdict === 'approve_with_edits' || verdict === 'user_engineer'
+  // Bug 514: HQ writes no file for an edited plan. Claude Code writes the plan in the allow's updatedInput to its own plan file itself (planWasEdited; real
+  // 2.1.322, 2026-12-03), and an engineer that asks again after a restart gets the edited plan from the stored verdict. The path in a review came from a hook
+  // body, so nothing here may open it.
   const planText = opts.plan ?? rev.plan_text
-  if (approve && opts.plan && rev.plan_file_path) {
-    try { fs.writeFileSync(rev.plan_file_path, opts.plan) } catch (e) { emit({ agentId: rev.agent_id, source: 'system', kind: 'gate.plan_file_write_failed', payload: { error: String(e) } }) }
-  }
   const ticketStatus = approve ? 'implementing' : verdict === 'escalate' ? 'escalated' : 'planning'
   tx(() => {
     run('UPDATE plan_revisions SET verdict = ?, edited_plan_text = ?, verdict_by = ?, verdict_at = ?, verdict_message = ? WHERE id = ?',

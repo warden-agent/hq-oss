@@ -5,34 +5,45 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import { execFileSync } from 'node:child_process'
 
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'hq-roles-'))
 fs.mkdirSync(path.join(tmp, 'real-hq')); fs.symlinkSync(path.join(tmp, 'real-hq'), path.join(tmp, 'hq')) // a Mac's /tmp is a link, and so can ~/.hq be
 process.env.HQ_HOME = path.join(tmp, 'hq'); process.env.HQ_ENGINEER_CACHE = path.join(tmp, 'cache')
 const { migrate } = await import('./db.ts')
 migrate()
-const { buildSettings, toolReads, rustReads, checkoutReads, usesPnpm, pnpmLockDirs } = await import('./roles.ts')
+const { buildSettings, toolReads, rustReads, checkoutReads, usesPnpm, pnpmLockDirs, ownLoopback } = await import('./roles.ts')
+const { blockPorts } = await import('./slotports.ts'); const { slotEnv } = await import('./slots.ts')
 const config = await import('./config.ts'); const { ENGINEER_CACHE } = config
+const { projectCache } = await import('./cachedirs.ts')
+/** Bug 517: the project's own cache folder (a call with no project: one of the agent folder's own), and what an engineer on a Mac may read of the caches */
+const own = (repoPath?: string): string => projectCache(repoPath ?? tmp), ownReads = (repoPath?: string): string[] => process.platform === 'darwin' ? [own(repoPath)] : []
 
-test('engineers\' package caches (npm, Go, Python) sit outside home; PyPI is reachable, github.com stays blocked', () => {
-  const s = buildSettings('engineer', 'tok', { agentDir: tmp }) as any
+test('engineers\' package caches (npm, Go, Python) sit outside home, in the project\'s own folder; PyPI is reachable, github.com stays blocked', () => {
+  const repo = path.join(tmp, 'b517proj'); fs.mkdirSync(repo, { recursive: true })
+  const s = buildSettings('engineer', 'tok', { agentDir: tmp, repoPath: repo }) as any, C = own(repo)
   const domains: string[] = s.sandbox.network.allowedDomains
   for (const d of ['pypi.org', 'files.pythonhosted.org', 'registry.npmjs.org']) assert.ok(domains.includes(d), d)
   assert.ok(!domains.some((d) => d.includes('github')))
   assert.equal(ENGINEER_CACHE, fs.realpathSync(path.join(tmp, 'cache')))
-  assert.deepEqual(s.sandbox.filesystem.allowWrite, [ENGINEER_CACHE, ...pnpmLockDirs()]) // and pnpm 12's lock folders (Bug 455)
-  assert.equal(s.env.UV_CACHE_DIR, path.join(ENGINEER_CACHE, 'uv')); assert.equal(s.env.PIP_CACHE_DIR, path.join(ENGINEER_CACHE, 'pip'))
-  assert.equal(s.env.UV_PYTHON_INSTALL_DIR, path.join(ENGINEER_CACHE, 'python')); assert.equal(s.env.UV_PYTHON_DOWNLOADS, 'never')
-  assert.equal(s.env.npm_config_cache, path.join(ENGINEER_CACHE, 'npm')) // npm writes its _logs there too, not under ~/.npm
-  for (const k of ['GOCACHE', 'GOMODCACHE', 'GOPATH', 'CARGO_HOME']) assert.ok(String(s.env[k]).startsWith(ENGINEER_CACHE), k)
+  assert.equal(path.dirname(C), ENGINEER_CACHE); assert.match(path.basename(C), /^[0-9a-f]{8}$/)
+  assert.deepEqual(s.sandbox.filesystem.allowWrite, [C, ...pnpmLockDirs()]) // and pnpm 12's lock folders (Bug 455)
+  assert.equal(s.env.UV_CACHE_DIR, path.join(C, 'uv')); assert.equal(s.env.PIP_CACHE_DIR, path.join(C, 'pip'))
+  assert.equal(s.env.UV_PYTHON_INSTALL_DIR, path.join(C, 'python')); assert.equal(s.env.UV_PYTHON_DOWNLOADS, 'never')
+  assert.equal(s.env.npm_config_cache, path.join(C, 'npm')) // npm writes its _logs there too, not under ~/.npm
+  for (const k of ['GOCACHE', 'GOMODCACHE', 'GOPATH', 'CARGO_HOME', 'COREPACK_HOME']) assert.ok(String(s.env[k]).startsWith(`${C}/`), k)
   // Bug 411: Poetry, Pipenv and PDM keep their caches there too, and make their environments inside the project's folder
-  for (const k of ['POETRY_CACHE_DIR', 'PIPENV_CACHE_DIR', 'PDM_CACHE_DIR']) assert.ok(String(s.env[k]).startsWith(ENGINEER_CACHE), k)
+  for (const k of ['POETRY_CACHE_DIR', 'PIPENV_CACHE_DIR', 'PDM_CACHE_DIR']) assert.ok(String(s.env[k]).startsWith(`${C}/`), k)
+  // Bug 517: on a Mac the other projects' folders are shut, the project's own given back (checked on the real 2.1.322); not yet on Linux
+  const f = s.sandbox.filesystem
+  assert.equal(f.denyRead.includes(ENGINEER_CACHE), process.platform === 'darwin'); assert.deepEqual(f.allowRead.filter((r: string) => r.startsWith(ENGINEER_CACHE)), ownReads(repo))
   assert.equal(s.env.POETRY_VIRTUALENVS_IN_PROJECT, 'true'); assert.equal(s.env.PIPENV_VENV_IN_PROJECT, '1')
 })
 
-test('the test setup helper (localOnly) reaches localhost and nothing else: no package registry, not the repo\'s own allowlist', () => {
+test('the test setup helper (localOnly) reaches no host through the sandbox\'s proxy: no package registry, not the repo\'s own allowlist', () => {
   const s = buildSettings('launcher', 'tok', { agentDir: tmp, localOnly: true, repoAllowlist: ['api.example.com'] }) as any
-  assert.deepEqual(s.sandbox.network.allowedDomains, ['127.0.0.1', 'localhost', '[::1]']); assert.equal(s.sandbox.network.strictAllowlist, true)
+  // Bug 520: no ports of its own, so of this machine only HQ's hook address (Claude Code's http hooks go through the sandbox's proxy)
+  assert.deepEqual(s.sandbox.network.allowedDomains, [`127.0.0.1:${config.PORTS.hooks}`]); assert.equal(s.sandbox.network.strictAllowlist, true)
   const launch = (buildSettings('launcher', 'tok', { agentDir: tmp, repoAllowlist: ['api.example.com'] }) as any).sandbox.network.allowedDomains // the Launch helper keeps them
   assert.ok(launch.includes('registry.npmjs.org') && launch.includes('api.example.com'))
 })
@@ -41,6 +52,44 @@ test('Bug 425: the project\'s own hosts reach engineers\' sandbox as checked: on
   const d: string[] = (buildSettings('engineer', 'tok', { agentDir: tmp, repoAllowlist: ['github.com', '*.com', '192.168.1.5', 'nas', 'x.example'] }) as any).sandbox.network.allowedDomains
   assert.ok(d.includes('github.com') && d.includes('x.example'), d.join(' '))
   for (const bad of ['*.com', '192.168.1.5', 'nas']) assert.ok(!d.includes(bad), bad)
+})
+
+test('Bug 503: a list saved before today\'s rules: hosts that are addresses or local names are left out, odd values don\'t stop the start', () => {
+  const saved = ['github.com', '169.254.169.0xfe', '10.0.0.0x1', '127.1', 'app.test', 3, null, ' X.Example. '] as unknown as string[]
+  const d: string[] = (buildSettings('engineer', 'tok', { agentDir: tmp, repoAllowlist: saved }) as any).sandbox.network.allowedDomains
+  assert.deepEqual(d.slice(d.indexOf('sum.golang.org') + 1), ['github.com', 'x.example'])
+  assert.deepEqual(d.filter((h) => /^(127\.0\.0\.1|localhost|\[::1\])(:|$)/.test(h)), [`127.0.0.1:${config.PORTS.hooks}`], 'no ports of its own: HQ\'s hooks only')
+})
+
+test('Bug 520: a session\'s sandbox reaches this machine only on its own ports, by each spelling, never a bare address (every port)', () => {
+  const loop = /^(127\.0\.0\.1|localhost|\[::1\])(:\d+)?$/
+  const net = (role: 'engineer' | 'launcher', o: Record<string, unknown> = {}) => (buildSettings(role, 'tok', { agentDir: tmp, ...o }) as any).sandbox.network
+  const block = blockPorts(slotEnv(1, 15400)), eng = net('engineer', { localPorts: block }), hooks = `127.0.0.1:${config.PORTS.hooks}`
+  assert.deepEqual(block, [15400, 15401, 15402, 15403, 15404, 15405, 15406, 15407, 15408, 15409])
+  assert.deepEqual(eng.allowedDomains.filter((h: string) => loop.test(h)), [hooks, ...block.flatMap((p) => [`127.0.0.1:${p}`, `localhost:${p}`, `[::1]:${p}`])])
+  const helper = net('launcher', { localPorts: [3090, 3091] }) // the Launch helper: its test ports
+  assert.deepEqual(helper.allowedDomains.filter((h: string) => loop.test(h)),
+    [hooks, '127.0.0.1:3090', 'localhost:3090', '[::1]:3090', '127.0.0.1:3091', 'localhost:3091', '[::1]:3091'])
+  for (const n of [eng, helper, net('engineer'), net('launcher'), net('launcher', { localOnly: true, localPorts: [3090] })]) {
+    for (const h of ['127.0.0.1', 'localhost', '[::1]']) assert.ok(!n.allowedDomains.includes(h), `${h} on every port: ${n.allowedDomains.join(' ')}`)
+    for (const p of [config.PORTS.ui, config.PORTS.mcp, 5432, 3090 + 9]) assert.ok(!n.allowedDomains.some((h: string) => h.endsWith(`:${p}`)), `port ${p}`)
+    assert.deepEqual(n.allowedDomains.filter((h: string) => h.endsWith(`:${config.PORTS.hooks}`)), [hooks], 'HQ\'s hooks by the one address they use')
+  }
+  assert.deepEqual(ownLoopback([0, -1, 70000, 1.5, Number.NaN, 15400, 15400]), ['127.0.0.1:15400', 'localhost:15400', '[::1]:15400'], 'only real ports, once')
+  // What it must NOT take away: its own servers still listen (without allowLocalBinding a listen is EPERM, real 2.1.322), its downloads stay as they were
+  for (const n of [eng, helper]) { assert.equal(n.allowLocalBinding, true); assert.equal(n.strictAllowlist, true) }
+  assert.deepEqual(eng.allowedDomains.filter((h: string) => !loop.test(h)), net('engineer').allowedDomains.filter((h: string) => !loop.test(h)))
+  assert.ok(eng.allowedDomains.includes('registry.npmjs.org'))
+})
+
+test('Bug 520: every http hook of a sandboxed session goes to an address on its sandbox\'s list (Claude Code sends them through the sandbox\'s proxy)', () => {
+  const cases: ['engineer' | 'launcher', { localPorts?: number[]; localOnly?: boolean }][] = [['engineer', { localPorts: [15400] }], ['launcher', {}], ['launcher', { localOnly: true }]]
+  for (const [role, o] of cases) {
+    const s = buildSettings(role, 'tok', { agentDir: tmp, ...o }) as any, list: string[] = s.sandbox.network.allowedDomains
+    const urls = Object.values(s.hooks).flat().flatMap((g: any) => g.hooks).filter((h: any) => h.type === 'http').map((h: any) => h.url as string)
+    assert.ok(urls.length > 5, `${role}: its http hooks`)
+    for (const u of urls) assert.ok(list.includes(new URL(u).host), `${role}: ${u} not on ${list.join(' ')}`)
+  }
 })
 
 test('Bug 59: engineers can\'t read HQ\'s folder, by its real path, because that\'s the one the sandbox compares', () => {
@@ -57,7 +106,7 @@ test('the Launch helper: the engineer sandbox, Go and npm caches out of home, no
   const { roleFlags, modelFor } = await import('./roles.ts')
   const s = buildSettings('launcher', 'tok', { agentDir: tmp }) as any
   assert.equal(s.sandbox.enabled, true); assert.equal(s.sandbox.network.allowLocalBinding, true)
-  for (const k of ['GOCACHE', 'GOMODCACHE', 'GOPATH', 'npm_config_cache', 'UV_CACHE_DIR']) assert.ok(String(s.env[k]).startsWith(ENGINEER_CACHE), k)
+  for (const k of ['GOCACHE', 'GOMODCACHE', 'GOPATH', 'npm_config_cache', 'UV_CACHE_DIR']) assert.ok(String(s.env[k]).startsWith(`${own()}/`), k)
   assert.ok(s.permissions.deny.includes('Bash(git commit*)')); assert.ok(s.permissions.deny.includes('Read(.env)'))
   assert.ok(!(buildSettings('engineer', 'tok', { agentDir: tmp }) as any).permissions.deny.includes('Bash(git commit*)')) // engineers commit their work
   const flags = roleFlags('launcher', { worktreeName: 'launch-x', model: 'sonnet' })
@@ -167,7 +216,65 @@ test('Bug 111: no role denies `Cd` (Claude Code 2.1.322 calls that a typo on eve
     for (const rule of ['Bash(git push*)', 'Bash(tmux *)', 'Read(.env)', 'Edit(.git/**)']) assert.ok(p.deny.includes(rule), `${role} ${rule}`)
     assert.ok(roleFlags(role, { worktreeName: 'w', model: 'm' }).includes('--disable-slash-commands'), role)
   }
-  assert.equal((buildSettings('tpm', 'tok', { agentDir: tmp }) as any).permissions.deny, undefined)
+  for (const role of ['tpm', 'architect'] as const) { // Bug 511: only Read rules, no Cd and nothing of the engineer's
+    assert.ok((buildSettings(role, 'tok', { agentDir: tmp }) as any).permissions.deny.every((r: string) => r.startsWith('Read(')), role)
+  }
+})
+
+test('Bug 536: engineers and the helper may not publish a package or log in to a registry; installs, builds, packing and npm scripts stay open', async () => {
+  const { PUBLISH_DENIED } = await import('./roles.ts')
+  // Claude Code reads `Bash(x*)` as "starts with x" (real 2.1.322, 2026-12-03: `cd pkg && npm publish …`, `npm publish --dry-run`, `twine upload …` and
+  // `echo start; npm login` were refused; `npm pack --dry-run` and `npm run publish-docs` ran)
+  const refuses = (deny: string[], cmd: string) => deny.some((r) => { const m = /^Bash\((.*)\*\)$/.exec(r); return !!m && cmd.startsWith(m[1]!) })
+  for (const role of ['engineer', 'launcher'] as const) {
+    const deny: string[] = (buildSettings(role, 'tok', { agentDir: tmp }) as any).permissions.deny
+    for (const r of PUBLISH_DENIED) assert.ok(deny.includes(r), `${role} ${r}`)
+    for (const cmd of ['npm publish', 'npm publish --dry-run', 'pnpm publish --no-git-checks', 'yarn publish', 'yarn npm publish', 'bun publish',
+      'npm login', 'npm adduser', 'npm token create', 'cargo publish', 'cargo login', 'twine upload dist/*', 'uv publish', 'poetry publish --build']) {
+      assert.ok(refuses(deny, cmd), `${role} ${cmd}`)
+    }
+    for (const cmd of ['npm install', 'npm ci', 'npm test', 'npm pack', 'npm run publish-docs', 'npm run build', 'pnpm install', 'yarn', 'yarn add left-pad',
+      'bun install', 'cargo build', 'cargo test', 'uv sync', 'uv run pytest', 'poetry install', 'twine check dist/*', 'npm whoami']) {
+      assert.ok(!refuses(deny, cmd), `${role} ${cmd}`)
+    }
+  }
+  for (const role of ['tpm', 'architect'] as const) { // read-only in their own folders: no Bash rules of the engineer's
+    assert.ok(!(buildSettings(role, 'tok', { agentDir: tmp }) as any).permissions.deny.some((r: string) => PUBLISH_DENIED.includes(r)), role)
+  }
+})
+
+test('Bug 511: the TPM and the Architect get the engineer\'s secret Read rules, by their project\'s path too, and read nothing outside their folders', async () => {
+  const { secretReadRules, roleFlags, PROJECT_SECRET_GLOBS, PLANNER_SETTING_SOURCES } = await import('./roles.ts')
+  const { PATHS } = config
+  const repo = fs.mkdtempSync(path.join(tmp, 'b511-')), link = path.join(tmp, 'b511-link'); fs.symlinkSync(repo, link)
+  const ws = path.join(PATHS.home, 'workspaces', 'repo-b511', 'tpm') // the TPM's workspace is in HQ's own folder
+  const tpm = (buildSettings('tpm', 'tok', { agentDir: tmp, repoPath: ws, addDirs: [link] }) as any).permissions
+  assert.equal(tpm.blockReadsOutsideWorkingDirectories, true)
+  for (const g of PROJECT_SECRET_GLOBS) { // real 2.1.322: `Read(.env)` let a TPM read its --add-dir project's .env; a rule by the folder's path refused it
+    for (const d of [link, fs.realpathSync(repo)]) assert.ok(tpm.deny.includes(`Read(//${d}/${g})`), `${d} ${g}`)
+  }
+  for (const r of ['Read(.env)', 'Read(.env.*)', 'Read(**/secrets/**)', 'Read(~/.ssh/**)', 'Read(~/.aws/**)', 'Read(~/.claude/**)', 'Read(~/.claude.json)']) assert.ok(tpm.deny.includes(r), r)
+  // what the rules must not catch: its own workspace (a rule on HQ's folder would shut it; blockReadsOutsideWorkingDirectories keeps the rest of it away)
+  assert.ok(!tpm.deny.some((r: string) => r.includes(path.resolve(PATHS.home) + '/**)') || r.includes(`${os.homedir()}/.hq/**)`)), tpm.deny.join(' '))
+  const pats = tpm.deny.filter((r: string) => r.startsWith(`Read(//${link}/`)).map((r: string) => r.slice(7, -1))
+  // gitignore-style, as Claude Code matched them in the real run: `**` crosses dot folders (.claude/worktrees) too, which path.matchesGlob's doesn't
+  const re = (p: string) => new RegExp(`^${p.replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*\*\//g, '\0').replace(/\*\*/g, '.*').replace(/\*/g, '[^/]*').replaceAll('\0', '(?:.*/)?')}$`)
+  const caught = (f: string) => pats.some((p: string) => re(p).test(path.join(link, f)))
+  for (const f of ['.env', '.env.local', '.env.example', 'api/.env', 'secrets/token.txt', 'config/secrets/db.txt', '.claude/worktrees/T-1/.env']) assert.ok(caught(f), f)
+  for (const f of ['README.md', 'package.json', 'src/app.js', 'secrets.py', 'src/secrets.ts', 'docs/env.md', '.envrc.md/x', 'environment.ts']) assert.ok(!caught(f), f)
+  // engineers: the same table (one list, Bugs 518 and 531 add it to the sandbox), by their project's and worktree's paths, and HQ's folder stays shut to them
+  const eng = (buildSettings('engineer', 'tok', { agentDir: tmp, repoPath: link, worktreeName: 'T-1' }) as any).permissions.deny
+  for (const r of secretReadRules([link, path.join(fs.realpathSync(repo), '.claude', 'worktrees', 'T-1')])) assert.ok(eng.includes(r), r)
+  assert.ok(eng.includes(`Read(//${path.resolve(PATHS.home)}/**)`) && eng.includes(`Read(//${os.homedir()}/.hq/**)`))
+  const arch = (buildSettings('architect', 'tok', { agentDir: tmp, repoPath: link }) as any).permissions
+  assert.equal(arch.blockReadsOutsideWorkingDirectories, true); assert.ok(arch.deny.includes(`Read(//${link}/**/.env)`))
+  assert.ok(arch.deny.includes(`Read(//${path.resolve(PATHS.home)}/**)`), 'working outside HQ\'s folder, it gets that rule too')
+  // none of the user's settings files (allow rules, hooks, CLAUDE.md, commands), and no slash commands: / cd, nor the project's commands --add-dir brought in
+  assert.equal(PLANNER_SETTING_SOURCES, '')
+  for (const role of ['tpm', 'architect'] as const) {
+    const f = roleFlags(role, { model: 'sonnet' })
+    assert.deepEqual(f.slice(f.indexOf('--setting-sources'), f.indexOf('--setting-sources') + 3), ['--setting-sources', '', '--disable-slash-commands'], role)
+  }
 })
 
 test('Bug 71: engineers and the Launch helper reach crates.io and may read rustup\'s programs and toolchains, and no other part of home', () => {
@@ -181,12 +288,12 @@ test('Bug 71: engineers and the Launch helper reach crates.io and may read rustu
       for (const d of ['index.crates.io', 'static.crates.io']) assert.ok(s.sandbox.network.allowedDomains.includes(d), `${role} ${d}`)
       const reads: string[] = s.sandbox.filesystem.allowRead // ~/.cargo/bin only, not ~/.cargo (credentials); a linked folder by both spellings
       const both = (p: string) => [p, fs.realpathSync(p)]
-      assert.deepEqual(reads.sort(), [...new Set([...both(path.join(cargo, 'bin')), ...both(path.join(r, 'rustup'))])].sort(), role)
+      assert.deepEqual(reads.sort(), [...new Set([...both(path.join(cargo, 'bin')), ...both(path.join(r, 'rustup')), ...ownReads()])].sort(), role)
       assert.ok(reads.includes(path.join(r, 'rustup')) && reads.includes(fs.realpathSync(rustup)), role)
       assert.ok(!reads.includes(os.homedir()) && !reads.includes(cargo), role)
     }
     process.env.CARGO_HOME = path.join(r, 'none'); process.env.RUSTUP_HOME = path.join(r, 'none2') // no rustup on this machine: nothing to read
-    assert.deepEqual((buildSettings('engineer', 'tok', { agentDir: tmp }) as any).sandbox.filesystem.allowRead, [])
+    assert.deepEqual((buildSettings('engineer', 'tok', { agentDir: tmp }) as any).sandbox.filesystem.allowRead, ownReads())
   } finally {
     for (const [k, v] of Object.entries(saved)) if (v === undefined) delete process.env[k]; else process.env[k] = v
   }
@@ -239,8 +346,8 @@ test('Bug 413: a package tool HQ finds in home is readable in an engineer\'s san
     delete process.env.COREPACK_NPM_REGISTRY
     for (const role of ['engineer', 'launcher'] as const) {
       const s = buildSettings(role, 'tok', { agentDir: tmp }) as any
-      assert.deepEqual(s.sandbox.filesystem.allowRead, [...new Set([...rustReads(), ...toolReads()])], role)
-      assert.equal(s.env.COREPACK_HOME, path.join(ENGINEER_CACHE, 'corepack')); assert.equal(s.env.COREPACK_NPM_REGISTRY, 'https://registry.npmjs.org')
+      assert.deepEqual(s.sandbox.filesystem.allowRead, [...new Set([...rustReads(), ...toolReads(), ...ownReads()])], role)
+      assert.equal(s.env.COREPACK_HOME, path.join(own(), 'corepack')); assert.equal(s.env.COREPACK_NPM_REGISTRY, 'https://registry.npmjs.org')
     }
     process.env.COREPACK_NPM_REGISTRY = 'https://npm.example.test' // the user's own mirror is kept
     assert.equal((buildSettings('engineer', 'tok', { agentDir: tmp }) as any).env.COREPACK_NPM_REGISTRY, 'https://npm.example.test')
@@ -281,7 +388,9 @@ test('Bug 412: the engineer prompt makes Python environments with uv, not pip, a
   assert.match(text, /`uv venv`, then `uv pip install -r requirements\.txt`/)
   assert.match(text, /Don't install with pip itself: on a Mac it usually can't download in your sandbox/)
   assert.match(text, /`which uv` or `ls ~\/\.local\/bin` can say uv isn't there when it runs fine: check with `uv --version`/) // a real engineer read "not found" as no uv
-  assert.match(text, /packages come from npm, PyPI, crates\.io and Go's module mirror; other hosts are blocked/)
+  assert.match(text, new RegExp("packages come from the registries this project's files call for \\(npm for a package\\.json, PyPI for a pyproject\\.toml or a requirements "
+    + "file, crates\\.io for a Cargo\\.toml, Go's module mirror for a go\\.mod; all four while the project has none of them\\); other hosts are blocked")) // Bug 494
+  assert.match(text, /`\$HQ_ENV_HELD` lists by name the ones it left out .* tell the TPM its name, never its value/) // Bug 494
   // Bug 424: with no uv, a pip that works in the sandbox (real 2.1.322: plain pip "OSStatus -26276", legacy-certs installs), and only after that error (pip 21 refuses the option)
   assert.match(text, /Only when `uv --version` fails too: `python3 -m venv \.venv`, then `\.venv\/bin\/pip install -r requirements\.txt`/)
   assert.match(text, /if pip gives that certificate error, the same pip install again with `--use-deprecated=legacy-certs`/)
@@ -302,7 +411,7 @@ test('Bug 423: an agent\'s sandbox may read the main checkout\'s config files th
     for (const no of ['', '.env', 'test_a.py', 'app.py', 'tox.ini', 'setup.py', '.claude', '.claude/settings.json', '.claude/worktrees']) { // must not open
       assert.ok(!reads.some((r) => r === path.join(repo, no) || r === path.join(fs.realpathSync(real), no)), `${role} ${no || 'the checkout'}`)
     }
-    assert.deepEqual((buildSettings(role, 'tok', { agentDir: tmp }) as any).sandbox.filesystem.allowRead, [...new Set([...rustReads(), ...toolReads()])], role)
+    assert.deepEqual((buildSettings(role, 'tok', { agentDir: tmp }) as any).sandbox.filesystem.allowRead, [...new Set([...rustReads(), ...toolReads(), ...ownReads()])], role)
   }
   assert.deepEqual(checkoutReads(path.join(tmp, 'b423none')), []) // no such folder: nothing
   assert.equal((buildSettings('tpm', 'tok', { agentDir: tmp, repoPath: repo }) as any).sandbox, undefined)
@@ -324,14 +433,13 @@ test('Bug 455: engineers and the Launch helper keep Yarn\'s, pnpm\'s and Bun\'s 
   for (const d of pnpmOnes) assert.equal(usesPnpm(d), true, d)
   for (const d of others) assert.equal(usesPnpm(d), false, d)
   assert.equal(usesPnpm(undefined), false)
-  const store = path.join(ENGINEER_CACHE, 'pnpm-store')
   for (const role of ['engineer', 'launcher'] as const) {
     for (const repoPath of [...pnpmOnes, ...others, undefined]) {
-      const env = (buildSettings(role, 'tok', { agentDir: tmp, repoPath }) as any).env
-      assert.equal(env.YARN_CACHE_FOLDER, path.join(ENGINEER_CACHE, 'yarn')); assert.equal(env.YARN_GLOBAL_FOLDER, path.join(ENGINEER_CACHE, 'yarn-berry'))
-      assert.equal(env.BUN_INSTALL_CACHE_DIR, path.join(ENGINEER_CACHE, 'bun')); assert.equal(env.pnpm_config_store_dir, store) // pnpm 11 and 12
+      const env = (buildSettings(role, 'tok', { agentDir: tmp, repoPath }) as any).env, C = own(repoPath), store = path.join(C, 'pnpm-store') // the project's own (Bug 517)
+      assert.equal(env.YARN_CACHE_FOLDER, path.join(C, 'yarn')); assert.equal(env.YARN_GLOBAL_FOLDER, path.join(C, 'yarn-berry'))
+      assert.equal(env.BUN_INSTALL_CACHE_DIR, path.join(C, 'bun')); assert.equal(env.pnpm_config_store_dir, store) // pnpm 11 and 12
       assert.equal(env.npm_config_store_dir, repoPath && pnpmOnes.includes(repoPath) ? store : undefined, `${role} ${repoPath}`) // pnpm 10 and older
-      assert.equal(env.npm_config_cache, path.join(ENGINEER_CACHE, 'npm')) // the rest stays
+      assert.equal(env.npm_config_cache, path.join(C, 'npm')) // the rest stays
     }
   }
   assert.equal((buildSettings('tpm', 'tok', { agentDir: tmp, repoPath: pnpmOnes[0] }) as any).env, undefined)
@@ -342,5 +450,176 @@ test('Bug 455: engineers and the Launch helper keep Yarn\'s, pnpm\'s and Bun\'s 
     const w: string[] = (buildSettings(role, 'tok', { agentDir: tmp }) as any).sandbox.filesystem.allowWrite
     for (const d of pnpmLockDirs()) assert.ok(w.includes(d), `${role} ${d}`)
     assert.ok(!w.includes(t) && !w.includes('/tmp'), role)
+  }
+})
+
+// Bug 487: engineers may not write the files that steer or run code outside the sandbox, by Edit rule (Claude Code 2.1.322 makes those sandbox rules too)
+// and by the worktree's own path (Linux applies a glob only to files that exist already); a kind the user allowed for the ticket is left out of both.
+test('Bug 487: engineers\' protected files: Edit rules, and denyWrite by the worktree\'s real path; the ticket\'s allowed kinds are left out', () => {
+  const repo = path.join(tmp, 'repo-link'); fs.mkdirSync(path.join(tmp, 'repo-real')); fs.symlinkSync(path.join(tmp, 'repo-real'), repo)
+  const s = buildSettings('engineer', 'tok', { agentDir: tmp, repoPath: repo, worktreeName: 'T-01' }) as any
+  const wt = path.join(fs.realpathSync(repo), '.claude', 'worktrees', 'T-01')
+  for (const r of ['Edit(.claude/**)', 'Edit(**/.claude-plugin/**)', 'Edit(.mcp.json)', 'Edit(.git/**)', 'Edit(.githooks/**)', 'Edit(.github/workflows/**)',
+    'Edit(**/CLAUDE.md)', 'Edit(**/CLAUDE.local.md)']) assert.ok(s.permissions.deny.includes(r), r)
+  const deny: string[] = s.sandbox.filesystem.denyWrite
+  for (const p of ['.claude', '.claude-plugin', '**/.claude-plugin/**', '.mcp.json', '.githooks', '.github/workflows', 'CLAUDE.md', 'CLAUDE.local.md', '**/CLAUDE.md']) {
+    assert.ok(deny.includes(path.join(wt, p)), p)
+  }
+  // the worktree itself sits in <repo>/.claude/: never the repo's .claude (no git repo here, so nothing of a shared .git either: Bugs 527, 528 below)
+  assert.ok(deny.every((d) => d.startsWith(wt + path.sep)), 'nothing outside its own worktree')
+  assert.ok(!deny.some((d) => d.includes('**/.claude/**')), 'not every .claude/ (a package may ship one)')
+  const ok = buildSettings('engineer', 'tok', { agentDir: tmp, repoPath: repo, worktreeName: 'T-01', editOverrides: ['.github/workflows/**', 'CLAUDE.md', 'nonsense'] }) as any
+  assert.ok(!ok.permissions.deny.some((r: string) => /workflows|CLAUDE\.(local\.)?md/.test(r)), ok.permissions.deny.join(' '))
+  assert.ok(!ok.sandbox.filesystem.denyWrite.some((d: string) => /workflows|CLAUDE\.(local\.)?md/.test(d)))
+  assert.ok(ok.permissions.deny.includes('Edit(.claude/**)') && ok.sandbox.filesystem.denyWrite.includes(path.join(wt, '.claude')), 'the rest stay')
+  // no worktree known (an old caller): the Edit rules only, as before
+  assert.equal((buildSettings('engineer', 'tok', { agentDir: tmp }) as any).sandbox.filesystem.denyWrite, undefined)
+  // the Launch helper gets the same (it changes nothing in the project at all)
+  assert.ok((buildSettings('launcher', 'tok', { agentDir: tmp, repoPath: repo, worktreeName: 'launch-x' }) as any).sandbox.filesystem.denyWrite.length > 0)
+})
+
+// Bugs 527, 528: real 2.1.322 on a Mac let an engineer's Bash move main and the user's checkout through the shared .git; Claude Code itself already shut
+// the worktree's .git file, its commondir and config.worktree, .git/config and hooks. HQ shuts these by real path; never what an engineer's own work writes.
+test('Bugs 527, 528: engineers can\'t write main, the user\'s checkout, tags, origin\'s branches or what redirects git; their own branch stays theirs', async () => {
+  const { gitDirDenies } = await import('./roles.ts'), { run } = await import('./db.ts')
+  const real = fs.realpathSync(fs.mkdtempSync(path.join(tmp, 'b527-'))), repo = path.join(tmp, 'b527-link'); fs.symlinkSync(real, repo)
+  const g = (...a: string[]) => execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', '-c', 'core.hooksPath=/dev/null', ...a], { cwd: real })
+  g('init', '-q', '-b', 'main'); fs.writeFileSync(path.join(real, 'a.txt'), 'x'); g('add', '-A'); g('commit', '-qm', 'init'); g('tag', 'v0'); g('pack-refs', '--all')
+  g('branch', 'hq/f/T-2-other'); g('worktree', 'add', '-q', '-b', 'hq/f/T-1-x', path.join(real, '.claude', 'worktrees', 'T-1'), 'main')
+  run("INSERT INTO repos(id, name, path, kind, default_branch, created_at) VALUES ('r527', 'b527', ?, 'local', 'trunk', ?)", repo, Date.now())
+  const git = path.join(real, '.git'), wt = path.join(real, '.claude', 'worktrees', 'T-1'), own = path.join(git, 'worktrees', 'T-1')
+  for (const role of ['engineer', 'launcher'] as const) {
+    const deny: string[] = (buildSettings(role, 'tok', { agentDir: tmp, repoId: 'r527', repoPath: repo, worktreeName: 'T-1' }) as any).sandbox.filesystem.denyWrite
+    const mustShut = ['refs/heads/trunk', 'refs/heads/main', 'refs/remotes', 'refs/tags', 'refs/replace', 'packed-refs', 'HEAD', 'index', 'info', 'shallow', 'config', 'hooks',
+      'objects/info/alternates'].map((p) => path.join(git, p))
+    // on Linux only what exists now is shut (below): the same list, less what isn't there yet
+    const there = (p: string) => process.platform !== 'linux' || fs.existsSync(p)
+    for (const p of [...mustShut, path.join(wt, '.git'), ...['commondir', 'config.worktree', 'gitdir'].map((f) => path.join(own, f))].filter(there)) assert.ok(deny.includes(p), `${role} ${p}`)
+    // what its own work writes: objects, its branch, its worktree's HEAD and index, the stash, the reflogs. Never the folders above them, nor a link's spelling
+    for (const p of ['', 'objects', 'refs', 'refs/heads', 'refs/heads/hq', 'refs/heads/hq/f/T-1-x', 'refs/stash', 'logs', 'worktrees', 'worktrees/T-1', 'worktrees/T-1/HEAD',
+      'worktrees/T-1/index']) assert.ok(!deny.includes(path.join(git, p).replace(/\/$/, '')), `${role} not ${p || '.git itself'}`)
+    assert.ok(!deny.some((d) => d.startsWith(repo + path.sep)), 'by real path only')
+  }
+  // Linux: only what exists now (its sandbox puts /dev/null where a missing path is denied: an empty refs/heads/main reads as a broken branch)
+  const linux = gitDirDenies(repo, wt, ['main', 'trunk'], 'linux')
+  for (const p of ['refs/heads/trunk', 'refs/heads/main', 'refs/replace', 'shallow', 'objects/info/alternates']) assert.ok(!linux.includes(path.join(git, p)), `linux not ${p}`)
+  for (const p of ['packed-refs', 'HEAD', 'index', 'info', 'refs/tags', 'config', 'hooks']) assert.ok(linux.includes(path.join(git, p)), `linux ${p}`)
+  g('-C', wt, 'commit', '-q', '--allow-empty', '-m', 'x'); g('checkout', '-q', '-b', 'trunk') // a loose branch now, and the user's checkout on it
+  assert.ok(gitDirDenies(repo, wt, ['trunk'], 'linux').includes(path.join(git, 'refs/heads/trunk')))
+  assert.ok(gitDirDenies(repo, wt, ['trunk', '../x', '', 'a/./b'], 'darwin').every((p) => p.startsWith(git + path.sep) || p.startsWith(wt + path.sep)), 'no odd branch name leaves .git')
+  // no git repo (or none yet): nothing of a .git, the rest as before
+  assert.deepEqual(gitDirDenies(path.join(tmp, 'b527-none'), path.join(tmp, 'b527-none', 'wt'), ['main']), [])
+})
+
+test('Bug 494: an agent gets the package registries its project\'s files call for, in the top folder, a part\'s folder or its own worktree; none it doesn\'t', async () => {
+  const { projectRegistries, PACKAGE_REGISTRIES } = await import('./roles.ts')
+  const NPM = ['registry.npmjs.org', 'registry.yarnpkg.com'], PYPI = ['pypi.org', 'files.pythonhosted.org'], CRATES = ['index.crates.io', 'static.crates.io']
+  const GO = ['proxy.golang.org', 'sum.golang.org']
+  const proj = (name: string, files: string[]) => {
+    const d = path.join(tmp, 'b494', name); fs.mkdirSync(d, { recursive: true })
+    for (const f of files) { fs.mkdirSync(path.dirname(path.join(d, f)), { recursive: true }); fs.writeFileSync(path.join(d, f), '') }
+    return d
+  }
+  const got = (...roots: (string | null)[]) => projectRegistries(roots).sort()
+  assert.deepEqual(got(proj('node', ['package.json', 'src/a.js'])), [...NPM].sort())
+  assert.deepEqual(got(proj('py', ['requirements-dev.txt'])), [...PYPI].sort()); assert.deepEqual(got(proj('py2', ['requirements/base.txt'])), [...PYPI].sort())
+  assert.deepEqual(got(proj('uvlock', ['uv.lock'])), [...PYPI].sort()); assert.deepEqual(got(proj('rs', ['Cargo.toml'])), [...CRATES].sort())
+  const mono = proj('mono', ['api/go.mod', 'web/package.json', 'services/ml/pyproject.toml'])
+  assert.deepEqual(got(mono), [...GO, ...NPM, ...PYPI].sort(), 'each part\'s folder')
+  assert.deepEqual(got(proj('deep', ['a/b/c/d/Cargo.toml'])), [...CRATES].sort(), 'four folders down')
+  // What doesn't count: installed packages, build output, hidden folders (.claude holds the engineers' worktrees), and too deep
+  const noise = proj('noise', ['main.py', 'pyproject.toml', 'node_modules/x/package.json', 'target/Cargo.toml', '.venv/lib/go.mod', '.claude/worktrees/T-01/package.json', 'a/b/c/d/e/go.mod'])
+  assert.deepEqual(got(noise), [...PYPI].sort())
+  // A ticket that adds the project's first go.mod has it in its worktree: its next start gets Go's mirror
+  const wt = proj('noise/.claude/worktrees/T-02', ['go.mod']); assert.deepEqual(got(noise, wt), [...GO, ...PYPI].sort())
+  // No package files at all: a new project, whose first ticket picks the language, gets every registry; another language's only, none
+  assert.deepEqual(got(proj('empty', ['README.md'])), [...PACKAGE_REGISTRIES].sort()); assert.deepEqual(got(null), [...PACKAGE_REGISTRIES].sort())
+  assert.deepEqual(got(proj('ruby', ['Gemfile', 'app.rb'])), []); assert.deepEqual(got(proj('java', ['pom.xml'])), [])
+  // Through the settings: a Python project's engineer, and its Launch helper, reach PyPI and not Go's mirror or npm
+  const py = proj('settings', ['pyproject.toml', 'tests/test_a.py'])
+  for (const role of ['engineer', 'launcher'] as const) {
+    const d: string[] = (buildSettings(role, 'tok', { agentDir: tmp, repoPath: py, worktreeName: 'T-09', repoAllowlist: ['api.example.com'], localPorts: [3091] }) as any)
+      .sandbox.network.allowedDomains
+    assert.deepEqual(d, [`127.0.0.1:${config.PORTS.hooks}`, '127.0.0.1:3091', 'localhost:3091', '[::1]:3091', ...PYPI, 'api.example.com'], role)
+  }
+  const both = (buildSettings('engineer', 'tok', { agentDir: tmp, repoPath: py, repoAllowlist: ['pypi.org'] }) as any).sandbox.network.allowedDomains
+  assert.equal(both.filter((h: string) => h === 'pypi.org').length, 1, 'once')
+})
+
+test('Bug 494: the sandbox hides Claude Code\'s logins and HQ\'s ids from an agent\'s commands, a second layer under the clean start', () => {
+  const names = (buildSettings('engineer', 'tok', { agentDir: tmp }) as any).sandbox.credentials.envVars
+  for (const n of ['HQ_AGENT_ID', 'HQ_BACKEND', 'ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'CLAUDE_CODE_OAUTH_TOKEN', 'AWS_SECRET_ACCESS_KEY', 'GH_TOKEN', 'GITHUB_TOKEN']) {
+    assert.ok(names.some((x: any) => x.name === n && x.mode === 'deny'), n)
+  }
+})
+
+// Bug 529: a command that reached HQ's tmux server could type into the TPM, which has no sandbox, and read any agent's screen. Claude Code's sandbox
+// refuses every Unix socket unless a setting opens them, and takes that setting from the user's own settings too (engineers load them). Bug 530: the
+// Keychain is shut to their commands because they read nothing in home (blockReadsOutsideWorkingDirectories): its files are there.
+test('Bugs 529, 530: engineers\' and the Launch helper\'s commands get no Unix socket outside the sandbox, nor the Keychain\'s files, nor a command outside it', () => {
+  const keychains = path.join(os.homedir(), 'Library', 'Keychains')
+  for (const role of ['engineer', 'launcher'] as const) {
+    const s = buildSettings(role, 'tok', { agentDir: tmp }) as any
+    assert.equal(s.sandbox.network.allowAllUnixSockets, false, `${role}: said, so a user's own true is overruled`)
+    for (const k of ['allowUnixSockets', 'allowMachLookup']) assert.equal(k in s.sandbox.network, false, `${role} ${k}`)
+    assert.equal(s.sandbox.allowUnsandboxedCommands, false, role); assert.equal(s.permissions.blockReadsOutsideWorkingDirectories, true, role)
+    const reads: string[] = s.sandbox.filesystem.allowRead
+    assert.ok(!reads.some((p) => keychains === p || keychains.startsWith(`${p}/`) || p.startsWith(`${keychains}/`)), `${role}: ${reads.join(' ')}`)
+  }
+})
+
+test('Bugs 518, 531: the sandbox shuts the project\'s secret files (main checkout and worktree, both spellings); the branch\'s own .env.example stays readable', async () => {
+  const { secretDenyReads, trackedSecrets, PROJECT_SECRET_GLOBS } = await import('./roles.ts')
+  const real = fs.realpathSync(fs.mkdtempSync(path.join(tmp, 'b518-'))), repo = path.join(tmp, 'b518-link'); fs.symlinkSync(real, repo)
+  const g = (...a: string[]) => execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', '-c', 'core.hooksPath=/dev/null', ...a], { cwd: real })
+  g('init', '-q', '-b', 'main')
+  const put = (root: string, f: string, s = 'x') => { fs.mkdirSync(path.dirname(path.join(root, f)), { recursive: true }); fs.writeFileSync(path.join(root, f), s) }
+  put(real, '.gitignore', '.env\n.env.local\n.npmrc\nsecrets/\n.claude/\n'); put(real, '.env.example', 'API_KEY='); put(real, 'api/.env.test', 'T=1')
+  put(real, 'README.md'); put(real, 'secrets.py'); fs.symlinkSync('README.md', path.join(real, '.env.sym')) // a link git tracks: never opened by its name
+  g('add', '-A'); g('commit', '-qm', 'init'); g('worktree', 'add', '-q', '-b', 't1', path.join(real, '.claude', 'worktrees', 'T-1'))
+  const wt = path.join(real, '.claude', 'worktrees', 'T-1')
+  for (const root of [real, wt]) { put(root, '.env', 'SECRET'); put(root, '.env.local', 'SECRET'); put(root, 'secrets/key.txt', 'SECRET'); put(root, '.npmrc', 'x') }
+  for (const role of ['engineer', 'launcher'] as const) {
+    const fsys = (buildSettings(role, 'tok', { agentDir: tmp, repoPath: repo, worktreeName: 'T-1' }) as any).sandbox.filesystem
+    for (const r of [repo, real]) for (const glob of PROJECT_SECRET_GLOBS) assert.ok(fsys.denyRead.includes(`${r}/${glob}`), `${role} ${r}/${glob}`)
+    // the globs, read as the sandbox reads them (`**` crosses dot folders): the worktree's copies and the main checkout's own, never an ordinary file
+    const re = (p: string) => new RegExp(`^${p.replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*\*\//g, '\0').replace(/\*\*/g, '.*').replace(/\*/g, '[^/]*').replaceAll('\0', '(?:.*/)?')}$`)
+    const shut = (f: string) => fsys.denyRead.some((p: string) => re(p).test(f))
+    for (const f of ['.env', '.env.local', 'secrets/key.txt', 'api/.env.test', '.claude/worktrees/T-1/.env', '.claude/worktrees/T-1/secrets/key.txt']) {
+      assert.ok(shut(path.join(real, f)) && shut(path.join(repo, f)), `${role} ${f}`)
+    }
+    for (const f of ['README.md', 'secrets.py', 'src/env.ts', '.claude/worktrees/T-1/app.js']) assert.ok(!shut(path.join(real, f)), `${role} not ${f}`)
+    // what git holds anyway may be read (else `git add -A` died on "unable to stat '.env.example'"), by both spellings; never an untracked file or a link
+    for (const f of ['.env.example', 'api/.env.test']) assert.ok(fsys.allowRead.includes(path.join(wt, f)), `${role} ${f}`)
+    for (const f of ['.env', '.env.local', 'secrets/key.txt', '.npmrc', '.env.sym']) assert.ok(!fsys.allowRead.some((p: string) => p.endsWith(`/T-1/${f}`)), `${role} not ${f}`)
+    assert.ok(!fsys.allowRead.some((p: string) => p.startsWith(`${real}/.env`) || p.startsWith(`${repo}/.env`)), 'nothing of the main checkout\'s')
+  }
+  const lw = path.join(tmp, 'b518-wtlink'); fs.symlinkSync(wt, lw) // a worktree reached through a link: its files by both spellings
+  assert.deepEqual(trackedSecrets(lw).sort(), [path.join(lw, '.env.example'), path.join(wt, '.env.example'), path.join(lw, 'api/.env.test'), path.join(wt, 'api/.env.test')].sort())
+  assert.deepEqual(trackedSecrets(path.join(tmp, 'b518-none')), []); assert.deepEqual(trackedSecrets(null), []); assert.deepEqual(secretDenyReads(undefined), [])
+  // the same settings on Linux and a Mac (nothing here depends on the platform); the TPM and Architect have no sandbox, as before
+  assert.equal((buildSettings('tpm', 'tok', { agentDir: tmp, repoPath: repo }) as any).sandbox, undefined)
+})
+
+test('Bug 522: every address HQ gives an agent for its hooks and tools servers names a host those servers take', async () => {
+  const { buildMcp } = await import('./roles.ts'); const { agentRefusal } = await import('./uiguard.ts')
+  const { hooks, mcp } = config.PORTS
+  const given = (text: string) => [...text.matchAll(/https?:\/\/([^/\s'"\\]+)/g)].map((m) => m[1]!)
+  const ok = (host: string, why: string) => {
+    const port = Number(/:(\d+)$/.exec(host)?.[1])
+    if (port === hooks || port === mcp) assert.equal(agentRefusal({ method: 'POST', headers: { host } }, port), null, `${why}: ${host}`)
+  }
+  // the settings and MCP config each role starts with: http hooks, the command hooks' URLs, the relay's
+  let seen = 0
+  for (const role of ['tpm', 'architect', 'engineer', 'launcher', 'tester'] as const) {
+    for (const h of given(JSON.stringify(buildSettings(role, 'tok', { agentDir: tmp })))) { ok(h, role); seen++ }
+  }
+  for (const h of given(JSON.stringify(buildMcp(path.join(tmp, 'token'))))) { ok(h, 'mcp.json'); seen++ }
+  assert.ok(seen >= 6, `found ${seen} addresses`)
+  // and in the source: the mod's HQ_BACKEND, tmux's hooks (agents.ts), anything new that names either port
+  const dir = new URL('.', import.meta.url)
+  for (const f of fs.readdirSync(dir).filter((n) => /\.(ts|mjs)$/.test(n) && !n.endsWith('.test.ts'))) {
+    const src = fs.readFileSync(new URL(f, dir), 'utf8')
+    for (const m of src.matchAll(/https?:\/\/([^/\s'"`$]*):\$\{PORTS\.(hooks|mcp)\}/g)) ok(`${m[1]}:${config.PORTS[m[2] as 'hooks' | 'mcp']}`, f)
   }
 })

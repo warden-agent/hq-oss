@@ -9,10 +9,13 @@
 // minutes Claude Code itself moves a waiting call to the background and lets the agent go on; the answer still arrives, and
 // wakes the agent. One case can't simply be sent again: a tool call the backend had received when it went down. HQ can't
 // tell whether it went through, so the agent is told to check first.
+// Bug 491: each call first asks the backend to prove it is HQ (hqhello.mjs), and sends the token only then. A program that took HQ's port while it
+// was down counts as HQ being away: it gets no token and no call, and its answers aren't passed on.
 // Plain Node with no imports from HQ: it runs with the backend's node, as a child of the agent's Claude Code.
 import fs from 'node:fs'
 import http from 'node:http'
 import readline from 'node:readline'
+import { whoIsThere } from './hqhello.mjs'
 
 const url = new URL(process.env.HQ_MCP_URL ?? 'http://127.0.0.1:4782/mcp')
 const tokenFile = process.env.HQ_TOKEN_FILE ?? ''
@@ -35,9 +38,16 @@ let token = ''
 const bearer = () => { if (!token) try { token = fs.readFileSync(tokenFile, 'utf8').trim() } catch { /* 401 says it */ } return token }
 let protocol = '' // the version agreed at initialize, sent with every later message as an HTTP client would
 
-/** One POST of one message. `refused`: nothing was listening, so the backend never saw it. `lost`: it got there, and the
- *  answer never came back whole. Otherwise the status and the messages the backend sent back (plain JSON, or one per event). */
-function post(msg, waited = 0, started = () => {}) {
+let warned = false
+/** One POST of one message. `refused`: nothing was listening, so the backend never saw it, or what listens there couldn't prove it is HQ (Bug 491: said
+ *  once on stderr), so it got nothing. `lost`: it got there, and the answer never came back whole. Otherwise the status and the messages the backend sent
+ *  back (plain JSON, or one per event). */
+async function post(msg, waited = 0, started = () => {}, cancelled = () => false) {
+  const who = await whoIsThere(url, 'mcp', tokenFile)
+  if (who === 'other' && !warned) { warned = true; log('something other than HQ answers on its port; holding calls until HQ is back') }
+  return (who === 'hq' || who === 'unchecked') && !cancelled() ? send(msg, waited, started) : { refused: true } // cancelled meanwhile: never sent
+}
+function send(msg, waited, started) {
   return new Promise((resolve) => {
     let reached = false
     const headers = { 'content-type': 'application/json', accept: 'application/json, text/event-stream', authorization: `Bearer ${bearer()}`,
@@ -71,7 +81,7 @@ async function relay(m) {
   let noted = began, notes = 0, waited = 0
   try {
     for (;;) {
-      const r = await post(m, waited, (req) => { call.req = req })
+      const r = await post(m, waited, (req) => { call.req = req }, () => call.cancelled)
       if (call.cancelled) return
       if (r.refused || (r.lost && REPEATABLE.has(m.method))) {
         if (!downSince) { downSince = Date.now(); log('the backend isn\'t answering; holding calls until it does') }

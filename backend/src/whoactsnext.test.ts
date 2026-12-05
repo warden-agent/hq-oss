@@ -196,7 +196,7 @@ test('the tool descriptions agents get are the same in every mode: Claude Code k
     run('INSERT INTO repos(id, name, path, kind, default_branch, auto_mode, auto_stopped_why, clearing_at, created_at) VALUES (?,?,?,?,?,?,?,?,?)',
       id, `garden${i}`, `/tmp/garden${i}`, 'local', 'main', r.auto_mode, r.auto_stopped_why, r.clearing_at, 1)
     for (const role of ['tpm', 'engineer']) {
-      const aid = `${role}-${i}`, token = `token-of-${aid}`
+      const aid = `${role}-${i}`, token = `token-of-${aid}`.padEnd(32, '_') // a token's shape (newToken's): HQ looks up no other (Bug 513)
       run(`INSERT INTO agents(id, role, repo_id, model_alias, tmux_session, cwd, token_hash, status, in_plan_mode, started_at, last_event_at)
         VALUES (?, ?, ?, 'sonnet', ?, '/tmp', ?, 'working', 0, 1, 1)`, aid, role, id, `hq-${aid}`, sha(token))
       const list = await tools(token)

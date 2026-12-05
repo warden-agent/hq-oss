@@ -3,8 +3,8 @@ import { bus, type HqEvent } from './events.ts'
 import { getFeature, getTicket, setTicket } from './records.ts'
 import { releaseFor, releaseSlot } from './slots.ts'
 import { checkMerges } from './mergewatch.ts'
-import { fillSlots, stopFinished, FINISHED_STOP_MS } from './tickets.ts'
-import { onTicketMerged } from './preview.ts'
+import { fillSlots, stopFinished, stopForTry, FINISHED_STOP_MS } from './tickets.ts'
+import { onTicketMerged, setTryGate } from './preview.ts'
 import { onAgentGone } from './launchhelper.ts'
 import { dropSetupChange, onMergedSetup, onSetupAgentGone } from './testsetup.ts'
 import { onStepsAgentGone } from './teststeps.ts'
@@ -43,7 +43,8 @@ export function startListeners(): void {
     setTicket(t.id, { status: back, prior_status: null })
   })
   for (const kind of ['hook.Stop', 'ticket.pr_ready', 'ticket.merged', 'question.answered', 'agent.stopped', 'agent.lost', 'hook.SessionEnd', 'attention.launch_failed',
-    'attention.blocked', 'attention.stuck', 'teststeps.helper_done']) bus.on(`event:${kind}`, autoSoon) // the last: what waited for a project's test steps goes on (Bug 411)
+    'attention.blocked', 'attention.stuck', 'teststeps.helper_done', 'teststeps.saved', 'teststeps.approved', 'teststeps.refused']) bus.on(`event:${kind}`, autoSoon)
+  // the last four: what waited for a project's test steps goes on (Bug 411), and auto says what it waits for when they wait for the user's OK, and after (Bug 499)
   // An engineer whose ticket is finished stops once its turn has ended: it isn't kept (with its memory) until the merge. The look comes just
   // after the wait stopFinished gives it, and looks at every engineer, so it must not be what cuts another one's wait short (stopFinished checks).
   const leave = () => { setTimeout(stopFinished, FINISHED_STOP_MS + 50).unref() }
@@ -51,6 +52,7 @@ export function startListeners(): void {
   bus.on('event:ticket.pr_ready', (e: HqEvent) => dropLateNotes(e.agentId)) // before the turn that called open_pr ends (Bug 147)
   setInterval(() => { try { stopFinished() } finally { beat('finished') } }, FINISHED_TICK_MS).unref()
   bus.on('event:ticket.merged', onTicketMerged)
+  setTryGate(stopForTry) // Bug 518: Try it stops a finished ticket's engineer that HQ would stop anyway, else waits for it
   bus.on('event:ticket.merged', onMergedSetup) // an engineer's change to the test setup applies with its ticket
   bus.on('event:ticket.cancelled', (e: HqEvent) => { const t = getTicket(String(e.payload.ticket ?? '')), f = t ? getFeature(t.feature_id) : undefined; if (t && f) dropSetupChange(f.repo_id, t.id) })
   bus.on('event:ticket.merged', () => { void checkMerges().catch(() => {}) }) // main moved: do the tickets still waiting merge cleanly?

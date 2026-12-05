@@ -4,24 +4,15 @@
   "license": "MIT",
   "version": "0.0.1",
   "type": "module",
-  "main": "dist/index.js",
   "scripts": {
     "dev": "node --experimental-strip-types --watch src/index.ts",
     "start": "node --experimental-strip-types src/index.ts",
     "typecheck": "tsc --noEmit",
-    "lint": "cd .. && oxlint -c backend/.oxlintrc.json backend/src backend/e2e scripts plugin",
+    "lint": "cd .. && oxlint -c backend/.oxlintrc.json backend/src backend/e2e scripts plugin bin",
     "test": "node ../scripts/own-tmp.mjs --tests='src/**/*.test.ts' node --experimental-strip-types --test --test-timeout=120000 --test-force-exit",
     "e2e": "node ../scripts/own-tmp.mjs --tests='e2e/*.test.ts' node --experimental-strip-types --test --test-timeout=120000 --test-force-exit",
     "coverage": "node ../scripts/own-tmp.mjs --tests='src/**/*.test.ts' node --experimental-strip-types --test --experimental-test-coverage --test-coverage-include='src/**' --test-coverage-exclude='src/**/*.test.ts' --test-timeout=120000 --test-force-exit",
     "coverage:all": "node ../scripts/own-tmp.mjs --tests='src/**/*.test.ts' --tests='e2e/*.test.ts' node --experimental-strip-types --test --experimental-test-coverage --test-coverage-include='src/**' --test-coverage-exclude='src/**/*.test.ts' --test-timeout=120000 --test-force-exit"
-  },
-  "dependencies": {
-    "@modelcontextprotocol/sdk": "^1.32.1",
-    "node-pty": "^1.1.0",
-    "@playwright/mcp": "0.0.84",
-    "playwright-core": "1.65.0-alpha-2026-10-30",
-    "ws": "^8.18.0",
-    "zod": "^3.25.0"
   },
   "devDependencies": {
     "@types/node": "^22.0.0",

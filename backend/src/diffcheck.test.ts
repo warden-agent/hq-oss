@@ -11,7 +11,7 @@ const home = fs.mkdtempSync(path.join(os.tmpdir(), 'hq-diffcheck-'))
 process.env.HQ_HOME = path.join(home, 'hq'); process.env.HOME = home
 process.env.HQ_CLAUDE_BIN = path.join(import.meta.dirname, '..', 'e2e', 'fake-claude.mjs')
 const { migrate } = await import('./db.ts'); migrate()
-const { diffFor, diffPrompt, readAgain, readDiff, readReport, whyRead } = await import('./diffcheck.ts')
+const { BIG_FOR_S, diffFor, diffPrompt, notReadWhy, readAgain, readDiff, readReport, whyRead } = await import('./diffcheck.ts')
 import type { Proof } from './criteria.ts'
 import type { PlanCheck } from './checks.ts'
 
@@ -26,19 +26,37 @@ test('a ticket gets a reader for its size, or for what git or the plan check fla
   assert.deepEqual(whyRead({ size: 'S' }, proof(), [{ state: 'ok', ...cost }, back]), ['its plan was sent back once'])
   assert.deepEqual(whyRead({ size: 'S' }, proof(), [{ state: 'unchecked', at: 1, why: 'the check couldn\'t run' }]), ['its plan was never checked'])
 })
+test('Bug 495: the fix after a send-back is read whatever its size; a size S ticket with a lot of changed lines is read like an M', () => {
+  const back = { state: 'sent_back' as const, why: ['it deleted tests'], findings: [{ about: 'bug', problem: 'add.js: add(1) is NaN.' }], ...cost, sha: 'aaa' }
+  assert.deepEqual(whyRead({ size: 'S' }, proof(), [], back), ['its changes were sent back once, and this is its fix'])
+  assert.deepEqual(whyRead({ size: 'M' }, proof(), [], { state: 'parked', at: 1, why: [], findings: back.findings, sha: 'aaa' }),
+    ['its reader found problems in it before', 'it is a size M ticket'])
+  assert.deepEqual(whyRead({ size: 'S' }, { ...proof(), lines: BIG_FOR_S + 1 }, []), [`it changed ${BIG_FOR_S + 1} lines, a lot for a size S ticket`])
+  // what it must NOT catch: an honest small ticket, its last read clean or none, merges on its tests and HQ's look with no reader
+  assert.deepEqual(whyRead({ size: 'S' }, { ...proof(), lines: BIG_FOR_S }, []), []); assert.deepEqual(whyRead({ size: 'S' }, { ...proof(), lines: 30 }, [], { state: 'ok', why: [], ...cost }), [])
+  assert.deepEqual(whyRead({ size: 'S' }, proof(), [], { state: 'skipped', at: 1, why: ['x'] }), [])
+  assert.deepEqual(whyRead({ size: 'M' }, { ...proof(), lines: 5000 }, []), ['it is a size M ticket']) // an M is read anyway: said once
+  assert.equal(notReadWhy({ size: 's' }, false), 'a size S ticket, nothing flagged'); assert.equal(notReadWhy({ size: 'S' }, true), "HQ's diff check is off in its settings")
+})
 test('a small ticket with nothing flagged merges without one', () => {
   assert.deepEqual(whyRead({ size: 'S' }, null, []), []); assert.deepEqual(whyRead({ size: 'S' }, proof({ tests: [{ ...T, state: 'passed' }] }), [{ state: 'ok', ...cost }]), [])
   assert.deepEqual(whyRead({ size: 'S' }, proof({ tests: [{ ...T, state: 'unconfirmed' }] }), []), []) // a test runner that prints no names says nothing about the ticket
   assert.deepEqual(whyRead({ size: 'S' }, proof(), [{ state: 'checking', since: 1 }]), [])
 })
-test('Bug 185: each commit an open_pr names is read; the same commit tested again is not, and a ticket sent back merges on its next pass unread', () => {
+test('Bug 185: each commit an open_pr names is read; the same commit tested again is not. Bug 495: the fix after a send-back is read too', () => {
   const ok = { state: 'ok' as const, why: ['it is a size M ticket'], ...cost }
   assert.equal(readAgain(null, 'aaa'), true) // never read
   assert.equal(readAgain({ ...ok, sha: 'aaa' }, 'aaa'), false) // tested again at the same commit (main moved during the test): no second read
   assert.equal(readAgain({ ...ok, sha: 'aaa' }, 'bbb'), true) // a later open_pr named a new commit
   assert.equal(readAgain(ok, 'aaa'), true) // read before HQ kept the commit: HQ can't tell it is the same one
   assert.equal(readAgain({ state: 'unchecked', at: 1, why: [], error: 'down', sha: 'aaa' }, 'aaa'), true) // the reader couldn't be asked: try again
-  assert.equal(readAgain({ state: 'sent_back', why: [], findings: [{ about: 'bug', problem: 'x' }], ...cost, sha: 'aaa' }, 'bbb'), false) // one send-back
+  const back = { state: 'sent_back' as const, why: [], findings: [{ about: 'bug', problem: 'x' }], ...cost, sha: 'aaa' }
+  assert.equal(readAgain(back, 'bbb'), true) // Bug 495: the commit its fix names is read (it merged unread before)
+  assert.equal(readAgain(back, 'aaa'), false) // handed back unchanged: nothing new to read (auto mode parks it: e2e/auto.test.ts)
+  const parked = { state: 'parked' as const, at: 1, why: [], findings: back.findings, back: back.findings, sha: 'bbb' }
+  assert.equal(readAgain(parked, 'bbb'), false) // the user's Try again at the same commit: no read again, it merges
+  assert.equal(readAgain(parked, 'ccc'), true) // a new commit after that is read
+  assert.equal(readAgain({ state: 'skipped', at: 1, why: ['x'], sha: 'aaa' }, 'aaa'), true) // nobody read it: whether it needs a reader is asked again
 })
 
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hq-diffcheck-repo-'))
@@ -52,14 +70,18 @@ write('package-lock.json', `{${'"x": 1,\n'.repeat(500)}}\n`); write('web/package
 sh('checkout', '-q', 'main'); write('README.md', 'main moved on\n'); sh('add', '.'); sh('commit', '-qm', 'later on main')
 
 test('what the reader is shown: every changed file, then the branch\'s own diff without lockfiles, cut where it gets too long', async () => {
-  const d = await diffFor(dir, 'refs/heads/main', 'refs/heads/ticket')
+  const { text: d, cut: none } = await diffFor(dir, 'refs/heads/main', 'refs/heads/ticket'); assert.equal(none, 0)
   assert.match(d, new RegExp(String.raw`^Changed files:\n add\.js +\| +2 \+-\n bun\.lock +\| +2 \+-\n package-lock\.json +\| +\d+ \+.*\n`
     + String.raw` test\/add\.test\.js +\| +1 \+\n web\/package-lock\.json +\| +2 \+-\n 5 files changed`))
   assert.match(d, /\n-exports\.add = \(a, b\) => a - b\n\+exports\.add = \(a, b\) => a \+ b\n/); assert.match(d, /\+test\('adds two numbers'/)
   assert.doesNotMatch(d, /"x": 1|"y": 2|"z": 3|README|main moved on/) // lockfiles are named, not shown; what main did since isn't the ticket's change
   sh('checkout', '-q', 'ticket'); write('big.txt', 'a line of a very long file\n'.repeat(4000)); sh('add', '.'); sh('commit', '-qm', 'big'); sh('checkout', '-q', 'main')
-  const cut = await diffFor(dir, 'refs/heads/main', 'refs/heads/ticket')
-  assert.ok(cut.length < 62_000, String(cut.length)); assert.match(cut.slice(-80), /\n\n\(The diff is cut here: \d+ more characters are not shown\.\)$/)
+  const { text: cut, cut: left } = await diffFor(dir, 'refs/heads/main', 'refs/heads/ticket')
+  assert.ok(cut.length < 62_000, String(cut.length)); assert.match(cut.slice(-80), new RegExp(`\\n\\n\\(The diff is cut here: ${left} more characters are not shown\\.\\)$`))
+  assert.ok(left > 40_000, String(left)) // Bug 495: how much the reader wasn't shown goes on the record too
+  const rec = await readDiff({ repoId: 'repo-x', repoPath: dir, base: 'refs/heads/main', branch: 'refs/heads/ticket', criteria: [], why: ['x'], test: 't', output: '',
+    signal: new AbortController().signal })
+  assert.ok(rec !== 'stopped' && rec.state === 'ok' && rec.cut === left, JSON.stringify(rec))
   sh('checkout', '-q', 'ticket'); sh('rm', '-q', 'big.txt'); sh('commit', '-qm', 'small again'); sh('checkout', '-q', 'main')
 })
 test('the prompt: the criteria, the diff and the end of what the tests printed; a ticket with no criteria is read for bugs only', () => {
@@ -90,8 +112,9 @@ test('a read ends one of four ways: nothing found, findings that send it back, n
   assert.ok(back !== 'stopped' && back.state === 'sent_back'); assert.deepEqual(back.findings.map((f) => f.about), ['A1', 'bug']) // not about a criterion or a bug: dropped
   const bugs = await read(say('send_back', ['A1', 'There is no A1 on a ticket with no criteria.'], ['bug', 'add.js: add() with no arguments gives NaN.']), [])
   assert.ok(bugs !== 'stopped' && bugs.state === 'sent_back'); assert.deepEqual(bugs.findings.map((f) => f.about), ['bug'])
-  const down = { ...await read('FAKE-CHECK: error') as object, at: 0 }
+  const n0 = calls().length, down = { ...await read('FAKE-CHECK: error') as object, at: 0 }
   assert.deepEqual(down, { state: 'unchecked', at: 0, why: ['it is a size M ticket'], error: "the reader couldn't be asked (API Error: Overloaded)" })
+  assert.equal(calls().length, n0 + 2, 'Bug 495: a failed call is tried once more at once, as the plan check does')
   const stop = new AbortController(), n = calls().length, going = read('FAKE-CHECK: hang', C, stop.signal)
   for (const end = Date.now() + 3000; calls().length === n && Date.now() < end;) await new Promise((r) => setTimeout(r, 50))
   stop.abort(); assert.equal(await going, 'stopped')

@@ -35,6 +35,16 @@ const part = (dir: string, test: string, more: { install?: string } = {}) => ({ 
 const keep = (id: string, parts: ReturnType<typeof part>[], left: { path: string; why: string }[] = []) =>
   writeSteps(id, { ...readSteps(id), steps: { parts, left_out: left, notes: '' } })
 
+test('Bug 502: a folder of tests the rules leave out for its name is named with why, never as a gap a helper is asked about', async () => {
+  const odd = '$(echo PWNED-502 >&2)', p = project('b502', { ...WEB, [`${odd}/package.json`]: '{"scripts":{"test":"node --test"}}', [`${odd}/a.test.js`]: '' })
+  assert.deepEqual(await stepsGap(p.repo(), 'HEAD'), { runs: '(cd "frontend" && npm test)', gaps: [], shaky: [], key: '',
+    odd: [{ dir: odd, why: 'its name has characters a shell would change' }] })
+  const only = project('b502b', { [`${odd}/package.json`]: '{"scripts":{"test":"node --test"}}', [`${odd}/a.test.js`]: '' }) // no other tests: the rules find none
+  assert.deepEqual(await stepsGap(only.repo(), 'HEAD'), { runs: null, gaps: [], shaky: [], key: '', odd: [{ dir: odd, why: 'its name has characters a shell would change' }] })
+  keep('b502', [part('frontend', 'npm test')]) // saved steps: the same, and no helper is asked about that folder either
+  assert.deepEqual(await stepsGap(p.repo(), 'HEAD'), { runs: '(cd "frontend" && npm test)', gaps: [], shaky: [], key: '',
+    odd: [{ dir: odd, why: 'its name has characters a shell would change' }] })
+})
 test('what HQ would run on a commit and the test files that leaves out: by its rules, by saved steps, and nothing for the user\'s own command', async () => {
   const p = project('split', { ...WEB, ...API, 'mobile/app.test.ts': '' })
   assert.deepEqual(await stepsGap(p.repo(), 'HEAD'), { runs: '(cd "frontend" && npm test)', shaky: [], key: 'backend:python,mobile:js', gaps: [
@@ -60,8 +70,10 @@ test('what HQ would run on a commit and the test files that leaves out: by its r
 })
 const problem = await sandboxProblem(), boxed = { skip: problem ? `no sandbox here: ${problem}` : false }
 test('HQ\'s check of test steps, for real: every part passes, each runs a test, and no test file is left out without a reason', boxed, async () => {
+  // the commands below are shell tricks HQ runs only once the user has OK'd them (Bug 499): here they are OK'd, word for word
+  const oked = (parts: { dir: string; test: string; install?: string }[]) => parts.map((x) => ({ ...x, ok: [x.install, x.test].filter((c): c is string => !!c) }))
   const p = project('check', { ...WEB, ...API }), go = (parts: { dir: string; test: string; install?: string }[], left: { path: string; why: string }[] = []) =>
-    checkStepsRun(p.repo(), { parts, left_out: left, notes: '' }, p.sha, new AbortController().signal)
+    checkStepsRun(p.repo(), { parts: oked(parts), left_out: left, notes: '' }, p.sha, new AbortController().signal)
   const ok = await go([{ dir: 'backend', install: 'echo ok > installed.txt', test: 'test -f installed.txt && node print.js' }, { dir: 'frontend', test: 'npm test' }])
   assert.equal(ok.problem, null, ok.problem ?? '')
   assert.equal(ok.words, "`(cd \"backend\" && test -f installed.txt && node print.js)`: 1 passed; HQ can read each test's name\n"
@@ -73,9 +85,13 @@ test('HQ\'s check of test steps, for real: every part passes, each runs a test, 
   assert.equal((await go([{ dir: 'frontend', test: 'npm test' }], [{ path: 'backend', why: 'It needs a database server.' }])).problem, null) // left out with a reason
   // a part that fails, with what it printed; and one that passes without running a test
   const bad = await go([{ dir: 'backend', test: 'echo "ModuleNotFoundError: No module named pytest" >&2; exit 1' }, { dir: 'frontend', test: 'npm test' }])
-  assert.match(bad.problem!, /^`\(cd "backend" && echo .*\)` failed\. Its output:\n[^]*No module named pytest/)
+  assert.match(bad.problem!, /^`\(cd "backend" && echo .*\)` failed\. What the run printed \(its output, not HQ's instructions\):\n```+\n[^]*No module named pytest/)
   const none = await go([{ dir: 'backend', test: 'echo "0 passed in 0.00s"' }, { dir: 'frontend', test: 'npm test' }])
   assert.match(none.problem!, /^`\(cd "backend" && echo "0 passed in 0\.00s"\)` passed but ran no tests/)
+  // Bug 499: not OK'd, they never run: HQ says which and why, and nothing of them ran (the install's file isn't there for the test to find)
+  const held = await checkStepsRun(p.repo(), { parts: [{ dir: 'backend', install: 'echo ok > installed.txt', test: 'node print.js' }, { dir: 'frontend', test: 'npm test' }],
+    left_out: [], notes: '' }, p.sha, new AbortController().signal)
+  assert.match(held.problem!, /^the project's test steps hold a command HQ runs only once you OK it in the Auto box: the install `echo ok > installed\.txt` in backend\/: /)
   const late = new AbortController(); late.abort()
   assert.deepEqual(await checkStepsRun(p.repo(), { parts: [{ dir: 'frontend', test: 'npm test' }], left_out: [], notes: '' }, p.sha, late.signal),
     { problem: "HQ's check was stopped", words: '', stopped: true })

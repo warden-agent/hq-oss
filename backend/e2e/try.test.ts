@@ -11,6 +11,8 @@ let hq: Hq
 before(async () => { hq = await startHq() })
 after(async () => { await hq?.stop() })
 
+/** The engineer's turn ends (Claude Code's Stop hook): idle on its finished ticket. */
+const turnEnds = (id: string) => hq.hook(id, { hook_event_name: 'Stop', last_assistant_message: 'Done.' })
 const preview = async (repoId: string) => (await hq.state()).previews.find((p: any) => p.id === repoId)
 const page = async (url: string) => (await fetch(url)).text()
 /** The preview restarted (a new start time), answers, and serves `text`. */
@@ -39,6 +41,7 @@ test('Bug 22: Try it runs a finished ticket with main\'s data; Back to main; mer
   fs.mkdirSync(path.join(wt, 'data')); fs.writeFileSync(path.join(wt, 'data', 'stock.json'), '["test item"]') // the engineer's test data
   assert.equal((await hq.mcp(eng.id, 'update_handoff', { kind: 'before_pr', text: 'v2' })).isError, false)
   assert.equal((await hq.mcp(eng.id, 'open_pr', { title: 'v2', body: 'v2\n\n## Deviations from approved plan\nNone' })).isError, false)
+  await turnEnds(eng.id) // Bug 518: its last turn ends; Try it stops it (as HQ would a moment later), so no copy of the user's data meets an agent
 
   // Try it: the ticket's code, the user's data
   const r = await hq.api(`previews/${repo.id}/start`, { ticket: t1.id }); assert.equal(r.status, 200, JSON.stringify(r.json))
@@ -58,6 +61,92 @@ test('Bug 22: Try it runs a finished ticket with main\'s data; Back to main; mer
   assert.equal(await page(p.url), 'v2\n'); assert.equal(p.path, dir)
   await waitFor('the merged worktree to go', () => !fs.existsSync(wt))
   assert.equal(fs.readFileSync(path.join(dir, 'data', 'stock.json'), 'utf8'), '["apples"]')
+})
+
+test('Bug 518: the try\'s copy of the user\'s settings and data is in the worktree only while the app runs it, and never where an engineer works', async () => {
+  const dir = hq.repo('b518t')
+  fs.appendFileSync(path.join(dir, '.gitignore'), '.env\n.npmrc\n*.db\n'); sh(dir, 'commit', '-qam', 'settings stay out of git')
+  const repo = (await hq.api('repos', { path: dir })).json
+  const f = (await hq.api('features', { repoId: repo.id, title: 'b518', request: 'Build b518' })).json
+  await waitFor('the TPM', async () => (await hq.state()).agents.find((a: any) => a.id === f.tpm_agent_id && a.status === 'working'))
+  fs.writeFileSync(path.join(dir, '.env'), 'API_KEY=made-up-518\n'); fs.writeFileSync(path.join(dir, '.npmrc'), '//registry.example/:_authToken=made-up-518\n') // made up
+  fs.mkdirSync(path.join(dir, 'data')); fs.writeFileSync(path.join(dir, 'data', 'stock.json'), '["apples"]')
+  await hq.api(`previews/${repo.id}/command`, { command: 'npm start' })
+  const t1 = (await hq.api('tickets', { featureId: f.id, title: 'Version two', size: 'S', spec: 'v2.' })).json, eng = (await hq.api(`tickets/${t1.id}/launch`, {})).json
+  await waitFor('the engineer', async () => (await hq.state()).agents.find((a: any) => a.id === eng.id && a.status === 'working'))
+  const wt = path.join(dir, '.claude', 'worktrees', t1.key)
+  fs.writeFileSync(path.join(wt, 'version.txt'), 'v2\n')
+  fs.writeFileSync(path.join(wt, 'server.js'), "require('http').createServer((q, s) => { if (q.url === '/crash') process.exit(3); s.end(require('fs')"
+    + ".readFileSync(__dirname + '/version.txt', 'utf8')) }).listen(process.env.PORT)\n")
+  sh(wt, 'add', '.'); sh(wt, 'commit', '-qm', 'v2')
+  assert.equal((await hq.mcp(eng.id, 'update_handoff', { kind: 'before_pr', text: 'v2' })).isError, false)
+  assert.equal((await hq.mcp(eng.id, 'open_pr', { title: 'v2', body: 'v2\n\n## Deviations from approved plan\nNone' })).isError, false)
+  // its engineer is still in its turn, in that folder: no try
+  assert.match((await hq.api(`previews/${repo.id}/start`, { ticket: t1.id })).json.error, /can't be tried right now: an engineer is working in its folder/)
+  await turnEnds(eng.id)
+  const copies = ['.env', '.npmrc', 'data'], has = () => copies.filter((c) => fs.existsSync(path.join(wt, c)))
+  const gone = (how: string) => waitFor(`the copy to leave the worktree (${how})`, () => has().length === 0 || null)
+  const trying = async (body: Record<string, unknown>, after: number) => {
+    const r = await hq.api(`previews/${repo.id}/start`, body); assert.equal(r.status, 200, JSON.stringify(r.json))
+    const x = await serving(repo.id, after, 'v2\n'); assert.deepEqual(has(), copies); return x
+  }
+  let p = await trying({ ticket: t1.id }, 0) // the finished engineer was stopped first
+  assert.equal((await hq.state()).agents.find((a: any) => a.id === eng.id).status, 'exited')
+  assert.equal(sh(wt, 'status', '--porcelain'), '')
+  await hq.api(`previews/${repo.id}/start`, { ticket: null }); p = await serving(repo.id, p.started_at, 'v1\n'); await gone('Back to main')
+  p = await trying({ ticket: t1.id }, p.started_at)
+  await hq.api(`previews/${repo.id}/stop`, {}); await gone('Stop')
+  p = await trying({ ticket: t1.id }, p.started_at) // tried again: a fresh copy
+  await fetch(`${p.url}crash`).catch(() => {})
+  await waitFor('the app to crash', async () => (await preview(repo.id)).status === 'crashed' || null); await gone('a crash')
+  p = await trying({ ticket: t1.id }, p.started_at)
+  await hq.down(); hq.tmux('kill-session', '-t', `hq-preview-${repo.id}`); await hq.up(); await gone('a restart with the app gone')
+  p = await trying({ ticket: t1.id }, p.started_at)
+  // a copy an older HQ left with no record (byte for byte main's) goes too; the engineer's own file of the same kind stays
+  fs.writeFileSync(path.join(dir, 'old.db'), 'main 1'); fs.writeFileSync(path.join(wt, 'old.db'), 'main 1')
+  fs.writeFileSync(path.join(dir, 'own.db'), 'main 2'); fs.writeFileSync(path.join(wt, 'own.db'), 'the engineer\'s')
+  // the ticket goes back to an engineer while it is tried: back on main, the copy out, then the engineer starts
+  const back = await hq.mcp(f.tpm_agent_id, 'update_ticket_spec', { key: t1.key, spec: 'v2, and say hello.', user_asked: true })
+  assert.equal(back.isError, false, back.text)
+  const eng2 = await waitFor('a new engineer', async () => (await hq.state()).agents.find((a: any) => a.ticket_id === t1.id && a.id !== eng.id))
+  await gone('a send-back'); assert.ok(!fs.existsSync(path.join(wt, 'old.db'))); assert.equal(fs.readFileSync(path.join(wt, 'own.db'), 'utf8'), 'the engineer\'s')
+  p = await preview(repo.id); assert.equal(p.ticket_id, null)
+  const ev = (await hq.api('events?limit=300')).json.reverse() // oldest first
+  const removed = ev.filter((e: any) => e.kind === 'preview.copy_removed' && JSON.parse(e.payload).repo === 'b518t').map((e: any) => e.id)
+  const launched = ev.find((e: any) => e.kind === 'agent.launched' && e.agent_id === eng2.id)?.id
+  assert.ok(removed.length >= 6 && launched && removed.at(-1) < launched, `removals ${removed} before the launch ${launched}`)
+  assert.equal(fs.readFileSync(path.join(dir, '.env'), 'utf8'), 'API_KEY=made-up-518\n') // main's own stay as they were
+  await hq.api(`previews/${repo.id}/stop`, {}); await hq.api(`agents/${eng2.id}/stop`, {})
+})
+
+// Bug 509: the ticket's checkout is the engineer's to change. One that is no longer a plain folder (replaced by a link, here to the folder it was moved to)
+// takes no copy of the user's data: Try it is refused with words that say why, nothing is written where the link leads, and once it is a folder again it works
+test('Bug 509: Try it copies nothing into a ticket checkout that was replaced by a link, says why on the pane, and works once it is a folder again', async () => {
+  const dir = hq.repo('b509try'), repo = (await hq.api('repos', { path: dir })).json
+  const f = (await hq.api('features', { repoId: repo.id, title: 'b509', request: 'Build b509' })).json
+  await waitFor('the TPM', async () => (await hq.state()).agents.find((a: any) => a.id === f.tpm_agent_id && a.status === 'working'))
+  fs.mkdirSync(path.join(dir, 'data')); fs.writeFileSync(path.join(dir, 'data', 'stock.json'), '["apples"]')
+  await hq.api(`previews/${repo.id}/command`, { command: 'npm start' }); assert.equal((await hq.api(`previews/${repo.id}/start`, {})).status, 200)
+  const p = await serving(repo.id, 0, 'v1\n')
+  const t = (await hq.api('tickets', { featureId: f.id, title: 'Version two', size: 'S', spec: 'v2.' })).json, eng = (await hq.api(`tickets/${t.id}/launch`, {})).json
+  await waitFor('the engineer', async () => (await hq.state()).agents.find((a: any) => a.id === eng.id && a.status === 'working'))
+  const wt = path.join(dir, '.claude', 'worktrees', t.key), moved = `${wt}-moved`
+  fs.writeFileSync(path.join(wt, 'version.txt'), 'v2\n'); sh(wt, 'add', '.'); sh(wt, 'commit', '-qm', 'v2')
+  assert.equal((await hq.mcp(eng.id, 'update_handoff', { kind: 'before_pr', text: 'v2' })).isError, false)
+  assert.equal((await hq.mcp(eng.id, 'open_pr', { title: 'v2', body: 'v2\n\n## Deviations from approved plan\nNone' })).isError, false)
+  await turnEnds(eng.id) // Bug 518: Try it stops the finished engineer first
+  fs.renameSync(wt, moved); fs.symlinkSync(moved, wt); fs.mkdirSync(path.join(moved, 'data')); fs.writeFileSync(path.join(moved, 'data', 'stock.json'), '["kept"]')
+  const r = await hq.api(`previews/${repo.id}/start`, { ticket: t.id })
+  const words = `Can't try ${t.key}. HQ didn't copy data and node_modules into its checkout, because in ${t.key}'s version the checkout folder itself has been replaced (HQ copies your`
+    + " settings and data only into the checkout's own folders, never through a link)."
+  assert.notEqual(r.status, 200); assert.equal(r.json.error, words)
+  await waitFor('the pane to say why', async () => { const x = await preview(repo.id); return x.status === 'stopped' && x.detail === words ? x : null })
+  assert.equal(fs.readFileSync(path.join(moved, 'data', 'stock.json'), 'utf8'), '["kept"]', 'nothing written where the link leads')
+  // a folder again: Try it runs the ticket with the user's data
+  fs.rmSync(wt); fs.renameSync(moved, wt)
+  assert.equal((await hq.api(`previews/${repo.id}/start`, { ticket: t.id })).status, 200); await serving(repo.id, p.started_at, 'v2\n')
+  assert.equal(fs.readFileSync(path.join(wt, 'data', 'stock.json'), 'utf8'), '["apples"]')
+  await hq.api(`previews/${repo.id}/stop`, {}); await hq.api(`agents/${eng.id}/stop`, {}).catch(() => null)
 })
 
 /** The mod hands the helper its next batch and Claude Code submits it. */
@@ -83,6 +172,7 @@ test('Bug 46: Try it on a new project with no start steps: Claude works them out
   sh(wt, 'add', '.'); sh(wt, 'commit', '-qm', 'hello page')
   assert.equal((await hq.mcp(eng.id, 'update_handoff', { kind: 'before_pr', text: 'hello' })).isError, false)
   assert.equal((await hq.mcp(eng.id, 'open_pr', { title: 'hello', body: 'hello\n\n## Deviations from approved plan\nNone' })).isError, false)
+  await turnEnds(eng.id)
 
   // Try it: no 409; a helper starts on the ticket's code (main is empty)
   const r = await hq.api(`previews/${repo.id}/start`, { ticket: t1.id }); assert.equal(r.status, 200, JSON.stringify(r.json))
@@ -129,6 +219,7 @@ test('Bug 67: Try it on a main with no files at all still gets a helper: the tic
   sh(wt, 'add', '.'); sh(wt, 'commit', '-qm', 'hello page')
   assert.equal((await hq.mcp(eng.id, 'update_handoff', { kind: 'before_pr', text: 'hello' })).isError, false)
   assert.equal((await hq.mcp(eng.id, 'open_pr', { title: 'hello', body: 'hello\n\n## Deviations from approved plan\nNone' })).isError, false)
+  await turnEnds(eng.id)
   const r = await hq.api(`previews/${repo.id}/start`, { ticket: t.id }); assert.equal(r.status, 200, JSON.stringify(r.json))
   assert.match(r.json.helper_agent_id, /^launch-/); assert.equal(r.json.helper_ticket_id, t.id); assert.ok(fs.existsSync(path.join(r.json.helper_worktree, 'server.js')))
   await hq.api(`previews/${repo.id}/dismiss`, {})

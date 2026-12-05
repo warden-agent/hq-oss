@@ -9,11 +9,14 @@ import path from 'node:path'
 import { execFile } from 'node:child_process'
 import { createRequire } from 'node:module'
 import { npmWorkspace, packageManager, type Recipe } from './apprun.ts'
-import { copyMainData } from './trydata.ts'
+import { copyMainData, notCopied, type Copied } from './trydata.ts'
 import { shq } from './util.ts'
-import { movedNoStart, type MovedPort, type Seen } from './smokerules.ts'
+import { movedNoStart, seenOf, type MovedPort, type Seen } from './smokerules.ts'
 import { blocked, placePorts } from './testports.ts'
-import { testInstall, toolCaches } from './testrun.ts'
+import { testInstall } from './testrun.ts'
+import { lastWords, newKey, resultReader } from './resultline.mjs'
+import { plainFolder, realUnder } from './safefs.mjs'
+import { killUnder } from './procs.ts'
 
 /** What HQ starts to look at a project's app: its launch recipe (the user's own command, or the steps they OK'd for the preview), the checkout whose own
  *  settings and data a copy is taken of (as Try it does), and the recipe in a few words for a report. */
@@ -39,14 +42,15 @@ const browsersEnv = (): Record<string, string> => process.env.HQ_BROWSERS_PATH ?
 
 /** Is HQ's browser on this machine already? From playwright-core's own list of browser revisions and the cache folder: no download, no process. */
 export function browserHere(): boolean { const d = shellDir(); return !!d && fs.existsSync(path.join(d, 'INSTALLATION_COMPLETE')) }
+/** Playwright's cache folder, where HQ's browser is kept (browsersEnv). A sandboxed run reads it (Bug 485: testrun.ts readsBack). */
+export const browsersDir = (): string => process.env.HQ_BROWSERS_PATH ?? (process.platform === 'darwin' ? path.join(os.homedir(), 'Library', 'Caches', 'ms-playwright')
+  : path.join(process.env.XDG_CACHE_HOME ?? path.join(os.homedir(), '.cache'), 'ms-playwright'))
 /** The folder HQ's browser is (or will be) in: playwright-core's revision of it, in Playwright's cache folder. Null when that can't be read. */
 function shellDir(): string | null {
   try {
     const all = (JSON.parse(fs.readFileSync(path.join(pwCore(), 'browsers.json'), 'utf8')) as { browsers: { name: string; revision: string }[] }).browsers
-    const rev = all.find((b) => b.name === 'chromium-headless-shell')?.revision, home = os.homedir()
-    const dir = process.env.HQ_BROWSERS_PATH ?? (process.platform === 'darwin' ? path.join(home, 'Library', 'Caches', 'ms-playwright')
-      : path.join(process.env.XDG_CACHE_HOME ?? path.join(home, '.cache'), 'ms-playwright'))
-    return rev ? path.join(dir, `chromium_headless_shell-${rev}`) : null
+    const rev = all.find((b) => b.name === 'chromium-headless-shell')?.revision
+    return rev ? path.join(browsersDir(), `chromium_headless_shell-${rev}`) : null
   } catch { return null }
 }
 /** HQ's browser's program, for what starts it by path (the UI tester's Playwright MCP, uitester.ts, which otherwise wants a full Chrome). Null when it isn't
@@ -71,7 +75,8 @@ export function ensureBrowser(): Promise<string | null> {
   return fetching
 }
 
-type Run = (cwd: string, cmd: string, o: { network: boolean; timeoutMs: number; signal?: AbortSignal; block?: number[]; env?: Record<string, string> }) =>
+type Run = (cwd: string, cmd: string, o: { network: boolean; timeoutMs: number; signal?: AbortSignal; block?: number[]; env?: Record<string, string>
+  input?: string; onStdout?: (s: string) => void }) =>
   Promise<{ code: number | null; output: string; timedOut: boolean }>
 /** A part's install is needed in a fresh checkout unless its packages came with it: HQ copies the main checkout's node_modules into a test checkout
  *  (worktrees.ts seedPackages), and an npm install on top of them would only rewrite files. Anything else (uv sync, go build) is quick when up to date.
@@ -89,28 +94,41 @@ const installs = (p: Recipe['parts'][number], dir: string, wt: string): { cwd: s
 }
 
 export type Prepared = { kind: 'ready'; plan: LookPlan } | Exclude<Seen, { kind: 'looked' }> | { kind: 'stopped' }
-/** Gets a throwaway checkout ready for the app to run in: HQ's browser on the machine, a copy of the user's own settings and data (as Try it takes), a port
- *  of its own for a part whose hard-wired one is in use (Bug 374, testports.ts), and each part's install, with the network on, as for the tests.
- *  `ready`: the plan as it runs in this checkout (`moved`: the ports HQ changed there), for appSpec and, as `block`, for every sandboxed run of it. Else why
- *  the app can't be started here. */
+/** Gets a throwaway checkout ready for the app to run in: HQ's browser on the machine, each part's install, with the network on, as for the tests, then a
+ *  copy of the user's own settings and data (as Try it takes) and a port of its own for a part whose hard-wired one is in use (Bug 374, testports.ts).
+ *  Bug 485: the settings and data come in only once the installs are over, so no install script can send them anywhere; main's installed packages, which
+ *  an install starts from, come before. `ready`: the plan as it runs in this checkout (`moved`: the ports HQ changed there), for appSpec and, as `block`,
+ *  for every sandboxed run of it. Else why the app can't be started here. */
 export async function prepareApp(wt: string, plan0: LookPlan, o: { signal: AbortSignal; run: Run }): Promise<Prepared> {
   const stopped = { kind: 'stopped' } as const
   const none = await ensureBrowser(); if (none) return { kind: 'skipped', why: none }
   if (o.signal.aborted) return stopped
-  const copied = await copyMainData(plan0.repoPath, wt, plan0.recipe.worktree_files).catch(() => []) // an app that needs its .env or its data to start gets a copy, never the user's own
-  const placed = await placePorts(wt, plan0, copied).catch((e) => ({ skip: `HQ couldn't check the app's ports (${(e as Error).message.split('\n')[0]})` }))
-  if ('skip' in placed) return { kind: 'skipped', why: placed.skip }
-  if (o.signal.aborted) return stopped
-  const plan = placed.plan
-  for (const p of plan.recipe.parts) {
+  const copy = (only: 'packages' | 'data') => copyMainData(plan0.repoPath, wt, plan0.recipe.worktree_files, only).catch((): Copied => ({ copied: [], refused: [] }))
+  const refused = (c: Copied): Prepared => ({ kind: 'skipped', why: notCopied(c.refused, wt, "HQ's test copy of the app", 'this version') })
+  const got = await copy('packages'), copied = got.copied; if (got.refused.length) return refused(got)
+  for (const p of plan0.recipe.parts) {
     const how = installs(p, path.join(wt, p.dir), wt); if (!how) continue
-    // Bug 454: where Yarn, pnpm and Bun keep what they download, as for HQ's test runs: else a folder of the one run, and pnpm's store in the checkout
-    const i = await o.run(how.cwd, how.cmd, { network: true, timeoutMs: INSTALL_MS, signal: o.signal, env: toolCaches(how.cmd) })
+    // Bug 509: the sandbox lets a run write the folder it starts in, by its real path: a part's folder reached through a link (`apps` a link, the part in
+    // apps/web) would let the install write wherever the link points
+    if (!realUnder(wt, how.cwd)) return { kind: 'skipped', why: `its ${p.name} part's folder ${p.dir} leads out of the checkout in this version (through a link), so HQ didn't install it` }
+    // Bug 454: Yarn, pnpm and Bun keep what they download in the project's caches, as for HQ's test runs (runSandboxed gives every run them, Bug 517)
+    const i = await o.run(how.cwd, how.cmd, { network: true, timeoutMs: INSTALL_MS, signal: o.signal })
     if (o.signal.aborted) return stopped
     if (i.code !== 0) return { kind: 'no_start', why: `installing its ${p.name} part failed (\`${how.cmd}\`)`, output: i.output.slice(-3000) }
   }
-  return { kind: 'ready', plan }
+  // Bug 509: what the installs ran may have replaced the checkout with a link, or left a program running there that could (one that started a session of
+  // its own outlives the run's process group on a Mac): HQ writes in the checkout next, and every use of it after this writes or reads there too
+  if (!plainFolder(wt)) return { kind: 'skipped', why: SWAPPED }
+  if (process.platform === 'darwin') await killUnder(fs.realpathSync(wt)).catch(() => [])
+  const data = await copy('data'); if (data.refused.length) return refused(data) // an app that needs its .env or its data to start gets a copy, never the user's own
+  copied.push(...data.copied)
+  if (o.signal.aborted) return stopped
+  const placed = await placePorts(wt, plan0, copied).catch((e) => ({ skip: `HQ couldn't check the app's ports (${(e as Error).message.split('\n')[0]})` }))
+  if ('skip' in placed) return { kind: 'skipped', why: placed.skip }
+  return o.signal.aborted ? stopped : { kind: 'ready', plan: placed.plan }
 }
+/** Bug 509: why HQ stopped using a test checkout that is no longer the folder it made. */
+const SWAPPED = "HQ's test copy of the app is no longer a plain folder (something run in it replaced the folder with a link), so HQ did nothing more there"
 /** Why an app didn't start. When HQ moved a port for this run (Bug 374) that may be the reason (a part that listens on its old port whatever it is told is
  *  refused it), so the words are about the port: who has it, what HQ tried, and what frees it (smokerules.ts movedNoStart). */
 export const startWhy = (why: string, plan: LookPlan): string => plan.moved?.length ? movedNoStart(why, plan.moved) : why
@@ -122,21 +140,21 @@ export const appSpec = (wt: string, plan: LookPlan) => ({ parts: plan.recipe.par
 /** `PLAYWRIGHT_BROWSERS_PATH=… ` in front of a sandboxed command, when HQ's browser isn't in Playwright's usual folder. */
 export const browsersPrefix = (): string => Object.entries(browsersEnv()).map(([k, v]) => `${k}=${shq(v)} `).join('')
 /** Starts the app in `wt` (a throwaway checkout of the commit to look at) and opens its pages. `run`: the sandboxed runner (testrun.ts runSandboxed): the app,
- *  and the browser with it, run with localhost only and none of the user's credentials. `stopped`: the signal ended it (auto mode went off): nothing follows. */
+ *  and the browser with it, run with localhost only and none of the user's credentials. `stopped`: the signal ended it (auto mode went off): nothing follows.
+ *  What the runner saw comes as a signed line on its own stdout (resultline.mjs), never a file in the checkout, which the app can write (Bug 501). */
 export async function lookIn(wt: string, plan0: LookPlan, o: { signal: AbortSignal; run: Run }): Promise<Seen | { kind: 'stopped' }> {
   const stopped = { kind: 'stopped' } as const
   const got = await prepareApp(wt, plan0, o); if (got.kind !== 'ready') return got
   const plan = got.plan // as it runs here: on other ports, when its own were in use (Bug 374)
-  const out = path.join(wt, '.hq-look.json'); fs.rmSync(out, { force: true }) // in the checkout: the one folder this and the sandboxed run both reach; it goes with it
-  const spec = { ...appSpec(wt, plan), out, pageMs: PAGE_MS, maxPages: MAX_PAGES, depth: DEPTH }
+  const spec = { ...appSpec(wt, plan), pageMs: PAGE_MS, maxPages: MAX_PAGES, depth: DEPTH }, key = newKey(), said0 = resultReader(key)
   const r = await o.run(wt, `${browsersPrefix()}${shq(process.execPath)} ${shq(STAND_IN ?? RUNNER)} ${shq(JSON.stringify(spec))}`,
-    { network: false, timeoutMs: LOOK_MS, signal: o.signal, block: blocked(plan) })
+    { network: false, timeoutMs: LOOK_MS, signal: o.signal, block: blocked(plan), input: key, onStdout: said0.feed })
   if (o.signal.aborted) return stopped
-  try {
-    const seen = JSON.parse(fs.readFileSync(out, 'utf8')) as Seen
+  const seen = seenOf(said0.last('look'))
+  if (seen) {
     if (!plan.moved?.length) return seen
     return seen.kind === 'skipped' ? seen : { ...seen, moved: plan.moved } // a start that failed too: the verdict's words are about the port then (judge)
-  } catch { /* it never wrote one */ }
-  const said = r.output.split('\n').map((l) => l.trim()).filter(Boolean).at(-1)?.slice(0, 200)
+  }
+  const said = lastWords(r.output)?.slice(0, 200)
   return { kind: 'skipped', why: r.timedOut ? `HQ's look at the app took over ${Math.round(LOOK_MS / 60_000)} minutes` : `HQ's look at the app ended with no result${said ? ` (${said})` : ''}` }
 }

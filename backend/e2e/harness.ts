@@ -125,7 +125,7 @@ export async function startHq(o: { env?: NodeJS.ProcessEnv; ports?: Partial<Reco
   const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'hq-e2e-')))
   const tmuxDir = fs.mkdtempSync(path.join(process.env.HQ_SHORT_TMPDIR ?? '/tmp', 'hq-e2e-')) // unix socket paths must stay short
   const home = path.join(root, 'home'), hqHome = path.join(root, 'hq'); fs.mkdirSync(home)
-  fs.writeFileSync(path.join(home, '.claude.json'), '{ "projects": {} }') // HQ marks workspaces trusted in it
+  fs.writeFileSync(path.join(home, '.claude.json'), '{ "projects": {} }') // no trust records: HQ writes none (Bug 519), and the fake asks as Claude Code does
   // Its ports: a block of its own (claimPorts). `o.ports` puts one of its three elsewhere for the first try (a test of a taken port)
   let block = await claimPorts(Object.values(o.ports ?? {}))
   const own = () => ({ ui: block.own[0], hooks: block.own[1], mcp: block.own[2] })
@@ -134,10 +134,12 @@ export async function startHq(o: { env?: NodeJS.ProcessEnv; ports?: Partial<Reco
   const env: NodeJS.ProcessEnv = { ...process.env, HQ_FAKE_SCREEN_DIR: screens, HOME: home, HQ_HOME: hqHome, HQ_CLAUDE_BIN: FAKE, TMUX_TMPDIR: tmuxDir,
     HQ_AGENT_TMP: path.join(tmuxDir, 'a-'), // agents' own temp folders go with the run (Bug 81)
     HQ_FAKE_VERSION: CHECKED_VERSION, HQ_INSTALLED_CLAUDE: '', // the fake is the version HQ was checked on, and this machine's own Claude Code isn't looked at (Bug 97)
+    HQ_AGENT_ENV: 'HQ_FAKE_*', // Bug 494: agents start with a clean environment; the fake Claude Code reads its own settings from these
     GIT_AUTHOR_NAME: 'HQ e2e', GIT_AUTHOR_EMAIL: 'e2e@hq.test', GIT_COMMITTER_NAME: 'HQ e2e', GIT_COMMITTER_EMAIL: 'e2e@hq.test', GIT_CONFIG_NOSYSTEM: '1', ...o.env }
   const usePorts = () => { Object.assign(env, { HQ_UI_PORT: String(ports.ui), HQ_HOOKS_PORT: String(ports.hooks), HQ_MCP_PORT: String(ports.mcp), HQ_PREVIEW_PORTS: block.range }) }
   usePorts()
   delete env.TMUX; delete env.TMUX_PANE // inside tmux these would point every tmux call at the live server
+  for (const k of ['HQ_GITHUB_ACCOUNT', 'HQ_GH_CONFIG_DIR']) if (!o.env?.[k]) delete env[k] // Bug 492: a test sets its GitHub account itself, never the shell's
   // This run's own tmux server, named in every call the harness makes. With its folder gone, a bare `tmux` falls back to the default server, which is
   // the user's own: live HQ, its agents and their sessions. On 2026-11-07 a second stop() killed it that way. A server that isn't running has no socket.
   const sock = path.join(tmuxDir, `tmux-${process.getuid?.() ?? 0}`, 'default')
@@ -305,13 +307,15 @@ export async function startHq(o: { env?: NodeJS.ProcessEnv; ports?: Partial<Reco
       return first
     },
     hookOnce,
-    /** The mod's long-poll for the next message batch (what register.js asks; modhost.ts runs the real one). `{}` means nothing to deliver. */
+    /** The mod's long-poll for the next message batch (what register.js asks; modhost.ts runs the real one), its token in the header (Bug 510).
+     *  `{}` means nothing to deliver. */
     async modNext(agentId: string, wait = 0, signal?: AbortSignal): Promise<any> {
-      const r = await fetch(`http://127.0.0.1:${ports.hooks}/mod/${agentToken(agentId)}/next?wait=${wait}`, { signal }); return r.json()
+      const r = await fetch(`http://127.0.0.1:${ports.hooks}/mod/next?wait=${wait}`, { headers: { 'x-hq-token': agentToken(agentId) }, signal }); return r.json()
     },
     /** One mod event as the agent (batch_received, batch_submitted, batch_submit_failed, …). */
     async modEvent(agentId: string, body: Record<string, unknown>): Promise<any> {
-      const r = await fetch(`http://127.0.0.1:${ports.hooks}/mod/${agentToken(agentId)}/event`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }); return r.json()
+      const r = await fetch(`http://127.0.0.1:${ports.hooks}/mod/event`,
+        { method: 'POST', headers: { 'content-type': 'application/json', 'x-hq-token': agentToken(agentId) }, body: JSON.stringify(body) }); return r.json()
     },
     /** Calls one hq MCP tool as the agent. */
     async mcp(agentId: string, tool: string, args: Record<string, unknown> = {}): Promise<{ text: string; isError: boolean }> {

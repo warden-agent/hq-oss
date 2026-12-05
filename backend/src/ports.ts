@@ -1,12 +1,15 @@
 // Bug 118: HQ never runs half-started. If another program holds one of HQ's ports, HQ stops at start-up and says which port and
 // who holds it, instead of running on with no MCP or hooks server (agents' tools and hooks then reach the other program or nothing).
 // Bug 434: the same for a port browsers and fetch refuse (badports.ts): the page there never opens, and fetch never reaches hooks or MCP there.
+// Bug 491: a program on HQ's port on another address counts too. On a Mac one on all addresses (0.0.0.0 or ::) can listen beside HQ's 127.0.0.1;
+// it gets nothing while HQ is up and everything sent to HQ while it is down (a restart): the page's login and agents' tokens. One on ::1 gets what
+// is sent to localhost. So HQ listens on ::1 too, won't start beside a program on any of these addresses, and on a Mac looks for one every minute.
 import fs from 'node:fs'
 import net from 'node:net'
 import type http from 'node:http'
 import { badPort } from './badports.ts'
 import { BIND, PORTS } from './config.ts'
-import { portHolder } from './procs.ts'
+import { portHolders } from './procs.ts'
 
 export type PortName = keyof typeof PORTS
 const ROLE: Record<PortName, string> = { ui: 'the page and its API', hooks: "agents' hooks", mcp: "agents' tools (MCP)" }
@@ -23,18 +26,35 @@ export function cantListen(port: number, host = BIND): Promise<string | null> {
     s.listen(port, host, () => s.close(() => resolve(null)))
   })
 }
-/** HQ's ports that can't be listened on now, with why. */
-export async function takenPorts(ports: Record<PortName, number> = PORTS): Promise<{ name: PortName; port: number; code: string }[]> {
-  const out = []
-  for (const name of Object.keys(ports) as PortName[]) { const code = await cantListen(ports[name]); if (code) out.push({ name, port: ports[name], code }) }
+/** Bug 491: HQ listens on 127.0.0.1 (BIND) and on ::1 (`alsoOnV6`). A program on any of these addresses on HQ's port gets what is sent to HQ: on ::1 what
+ *  goes to localhost, on all addresses (0.0.0.0, ::) everything while HQ is down. BIND comes first: what the message names for a port is its first.
+ *  :: before 0.0.0.0: a program on :: also keeps a listen on 0.0.0.0 off, and one on 0.0.0.0 doesn't keep :: off, so each is named by its own address. */
+export const ADDRESSES = [BIND, '::1', '::', '0.0.0.0'] as const
+/** A machine without IPv6 (some Linux containers): there is no ::1 or :: to listen on, so nobody else can either. */
+const NO_SUCH_ADDRESS = new Set(['EADDRNOTAVAIL', 'EAFNOSUPPORT', 'EPROTONOSUPPORT'])
+export type Taken = { name: PortName; port: number; code: string; host?: string }
+/** HQ's ports that can't be listened on now, with why, one each: on 127.0.0.1 for any reason, on another address only when a program holds it there
+ *  (`host` says which address). */
+export async function takenPorts(ports: Record<PortName, number> = PORTS, hosts: readonly string[] = ADDRESSES): Promise<Taken[]> {
+  const out: Taken[] = []
+  for (const name of Object.keys(ports) as PortName[]) {
+    for (const host of hosts) {
+      const code = await cantListen(ports[name], host)
+      if (code && (host === BIND || code === 'EADDRINUSE')) { out.push({ name, port: ports[name], code, ...(host === BIND ? {} : { host }) }); break }
+    }
+  }
   return out
 }
+/** The address in words. */
+const WHERE: Record<string, string> = { '::1': 'on ::1 (localhost on IPv6)', '0.0.0.0': 'on all IPv4 addresses (0.0.0.0)', '::': 'on all addresses (::)' }
 /** What the user reads, one line per port. `holder` is lsof's answer ("node (pid 123)") or null. */
-export function takenMessage(taken: { name: PortName; port: number; code: string; holder: string | null }[]): string {
-  const lines = taken.map(({ name, port, code, holder }) => code === 'EADDRINUSE'
-    ? `  port ${port} (${ROLE[name]}, ${ENV[name]}) is in use by ${holder ?? 'another program (lsof could not say which)'}`
+export function takenMessage(taken: (Taken & { holder: string | null })[]): string {
+  const lines = taken.map(({ name, port, code, holder, host }) => code === 'EADDRINUSE'
+    ? `  port ${port} (${ROLE[name]}, ${ENV[name]}) is in use ${host ? `${WHERE[host] ?? `on ${host}`} ` : ''}by ${holder ?? 'another program (lsof could not say which)'}`
     : `  port ${port} (${ROLE[name]}, ${ENV[name]}) can't be used: ${code}`)
-  return [`HQ can't start: ${taken.length === 1 ? 'one of its ports is' : 'its ports are'} not free.`, ...lines,
+  const elsewhere = taken.some((t) => t.host) ? ['HQ itself listens on 127.0.0.1 and ::1. A program on its port on another address gets what is sent to HQ while',
+    'HQ is down (agents\' tokens and the page\'s login among it), or what is sent to localhost, so HQ won\'t start beside it.'] : []
+  return [`HQ can't start: ${taken.length === 1 ? 'one of its ports is' : 'its ports are'} not free.`, ...lines, ...elsewhere,
     'If that is another HQ backend, this HQ is already running. Otherwise stop that program and start HQ again,',
     'or start HQ with the variable above set to a free port (agents that are already running keep the old port until they restart).'].join('\n')
 }
@@ -52,8 +72,9 @@ export function refusedMessage(refused: { name: PortName; port: number }[]): str
     'Refused ports include 6000, 6665–6669 and 10080 (the Fetch standard\'s list of bad ports).'].join('\n')
 }
 /** Says why and ends the process. A sync write: the backend's output goes through `| tee`, and `process.exit` drops async writes. */
-async function stop(taken: { name: PortName; port: number; code: string }[]): Promise<never> {
-  const withHolder = await Promise.all(taken.map(async (t) => ({ ...t, holder: t.code === 'EADDRINUSE' ? await portHolder(t.port).catch(() => null) : null })))
+async function stop(taken: Taken[]): Promise<never> {
+  const holder = async (port: number) => { const h = (await portHolders(port)).find((x) => x.pid !== process.pid); return h ? `${h.cmd} (pid ${h.pid})` : null } // not HQ's own 127.0.0.1
+  const withHolder = await Promise.all(taken.map(async (t) => ({ ...t, holder: t.code === 'EADDRINUSE' ? await holder(t.port).catch(() => null) : null })))
   fs.writeSync(2, takenMessage(withHolder) + '\n')
   process.exit(PORT_TAKEN_EXIT)
 }
@@ -63,13 +84,62 @@ export async function stopIfPortsTaken(): Promise<void> {
   const refused = refusedPorts(); if (refused.length) { fs.writeSync(2, refusedMessage(refused) + '\n'); process.exit(PORT_TAKEN_EXIT) } // Bug 434
   const taken = await takenPorts(); if (taken.length) await stop(taken)
 }
-/** Waits until each server listens. A port taken since `stopIfPortsTaken` ends HQ the same way, before any loop starts. */
+/** Bug 491: the same server on ::1 as well, so no other program can listen there and get what is sent to localhost: each connection made there is handed to
+ *  `srv` as its own (requests and WebSocket upgrades alike). On a machine without IPv6 its listen fails, and `listening` takes that as fine. */
+export function alsoOnV6(srv: http.Server, port: number): net.Server {
+  const v6 = net.createServer((sock) => { srv.emit('connection', sock) }); v6.listen(port, '::1'); return v6
+}
+/** Resolves once `srv` listens (null), or with why it can't. On another address than 127.0.0.1 (`host`), no such address here counts as fine. */
+const listening = (srv: net.Server, name: PortName, port: number, host?: string): Promise<Taken | null> => new Promise((resolve) => {
+  if (srv.listening) return resolve(null)
+  const onError = (e: NodeJS.ErrnoException) => {
+    srv.off('listening', onListening)
+    resolve(host && NO_SUCH_ADDRESS.has(e.code ?? '') ? null : { name, port, code: e.code ?? String(e), ...(host ? { host } : {}) })
+  }
+  const onListening = () => { srv.off('error', onError); resolve(null) }
+  srv.once('error', onError); srv.once('listening', onListening)
+})
+/** Waits until each server listens, on 127.0.0.1 and (Bug 491) on ::1. A port taken since `stopIfPortsTaken` ends HQ the same way, before any loop starts. */
 export async function listeningOrStop(servers: Record<PortName, http.Server>): Promise<void> {
-  const results = await Promise.all((Object.keys(servers) as PortName[]).map((name) => new Promise<{ name: PortName; port: number; code: string } | null>((resolve) => {
-    const srv = servers[name]; if (srv.listening) return resolve(null)
-    const onError = (e: NodeJS.ErrnoException) => { srv.off('listening', onListening); resolve({ name, port: PORTS[name], code: e.code ?? String(e) }) }
-    const onListening = () => { srv.off('error', onError); resolve(null) }
-    srv.once('error', onError); srv.once('listening', onListening)
-  })))
+  const names = Object.keys(servers) as PortName[]
+  const results = await Promise.all(names.flatMap((name) => [listening(servers[name], name, PORTS[name]),
+    listening(alsoOnV6(servers[name], PORTS[name]), name, PORTS[name], '::1')]))
   const taken = results.filter((r) => r !== null); if (taken.length) await stop(taken)
+}
+/** Bug 491: on a Mac a program can start listening on HQ's port on all addresses (0.0.0.0 or ::) while HQ runs: it gets nothing until HQ is next down,
+ *  then everything. Who does, now, by port: a quick listen on each of those addresses, which HQ's own listeners (127.0.0.1, ::1) don't block there
+ *  (measured on macOS 15). Not on Linux: there a listener on 127.0.0.1 keeps every other program off 0.0.0.0 and :: on that port. */
+export async function othersOnPorts(ports: Record<PortName, number> = PORTS, platform = process.platform): Promise<Taken[]> {
+  if (platform !== 'darwin') return []
+  const out: Taken[] = []
+  for (const name of Object.keys(ports) as PortName[]) {
+    for (const host of ['::', '0.0.0.0']) { if (await cantListen(ports[name], host) === 'EADDRINUSE') { out.push({ name, port: ports[name], code: 'EADDRINUSE', host }); break } }
+  }
+  return out
+}
+/** What the user reads when `othersOnPorts` finds some: one notice, each program once with its ports. `holder` as in takenMessage. */
+export function othersMessage(found: (Taken & { holder: string | null })[]): string {
+  const groups = new Map<string, { who: string; where: string; ports: number[] }>()
+  for (const t of found) {
+    const who = t.holder ?? 'a program lsof could not name', where = WHERE[t.host ?? ''] ?? '', g = groups.get(`${who}|${where}`)
+    if (g) g.ports.push(t.port); else groups.set(`${who}|${where}`, { who, where, ports: [t.port] })
+  }
+  const each = [...groups.values()].map((g) => `${g.who} on ${g.ports.length === 1 ? 'port' : 'ports'} ${g.ports.join(', ')}, ${g.where}`)
+  return `Another program listens on HQ's ${found.length === 1 ? 'port' : 'ports'}: ${each.join('; ')}. While HQ runs it gets nothing, but while HQ is down `
+    + '(a restart) it would get what is sent to HQ, agents\' tokens among it. Stop that program before HQ next restarts; HQ won\'t start while it is there.'
+}
+/** Bug 491: looks every `everyMs` (and once now) for `othersOnPorts`: `found` is told what to say when there are some and it changed (a notice the user
+ *  ticked off doesn't come back every minute), `gone` when there are none any more. Ends with HQ (the timer doesn't hold it open), or with `stop`. */
+export function watchOtherAddresses(found: (message: string) => void, gone: () => void, everyMs = 60_000, ports: Record<PortName, number> = PORTS) {
+  let busy = false, said: string | null = null, looks = 0
+  const look = async () => {
+    if (busy) return; busy = true
+    try {
+      const now = await othersOnPorts(ports); if (!now.length) { said = null; return gone() }
+      const holder = async (port: number) => { const h = (await portHolders(port, 'listening').catch(() => [])).find((x) => x.pid !== process.pid); return h ? `${h.cmd} (pid ${h.pid})` : null }
+      const words = othersMessage(await Promise.all(now.map(async (t) => ({ ...t, holder: await holder(t.port) })))); if (words !== said) { said = words; found(words) }
+    } finally { busy = false; looks++ }
+  }
+  void look().catch(() => {}); const timer = setInterval(() => { void look().catch(() => {}) }, everyMs); timer.unref()
+  return { stop: () => clearInterval(timer), looks: () => looks } // looks: how many have ended (for tests)
 }

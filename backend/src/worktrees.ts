@@ -6,6 +6,7 @@ import path from 'node:path'
 import { execFile } from 'node:child_process'
 import { branchMerged, git } from './reposync.ts'
 import { packageManager } from './apprun.ts'
+import { ownChild } from './names.ts'
 
 export type Worktree = { path: string; branch: string | null; locked: string | null }
 /** The repo's linked worktrees (`git worktree list --porcelain`, main checkout left out). `locked` is the lock's reason. */
@@ -45,7 +46,8 @@ export async function unlockStale(repoPath: string, running = claudeRunning): Pr
  *  files (ignored ones such as node_modules/ don't count), and no live session holds it. The branch is kept. */
 export async function removeMerged(repoPath: string, wtPath: string, branch: string, into: string, running = claudeRunning): Promise<{ removed: boolean; why?: string }> {
   const w = (await listWorktrees(repoPath)).find((x) => x.path === wtPath)
-  if (!w || !ticketWorktree(repoPath, wtPath)) return { removed: false, why: 'not a ticket worktree of this repo' }
+  // Bug 515: and a plain folder right in .claude/worktrees with no link on the way, whatever path the ticket saved
+  if (!w || !ticketWorktree(repoPath, wtPath) || !ownChild(path.join(repoPath, '.claude', 'worktrees'), wtPath)) return { removed: false, why: 'not a ticket worktree of this repo' }
   if (w.branch !== branch) return { removed: false, why: `it is on ${w.branch ?? 'a detached HEAD'}, not ${branch}` }
   if (!(await branchMerged(repoPath, branch, `refs/heads/${into}`))) return { removed: false, why: `${branch} is not in ${into}` }
   if (await git(wtPath, ['status', '--porcelain']).catch(() => 'unreadable')) return { removed: false, why: 'it has uncommitted changes or untracked files' }
@@ -70,7 +72,7 @@ export async function seedPackages(repoPath: string, wtPath: string): Promise<st
   for (const rel of ['.', ...subs]) {
     const from = path.join(repoPath, rel, 'node_modules'), to = path.join(wtPath, rel, 'node_modules')
     if (!fs.existsSync(path.join(wtPath, rel, 'package.json')) || !fs.existsSync(from) || fs.existsSync(to)) continue
-    if (!(await git(wtPath, ['check-ignore', '-q', path.join(rel, 'node_modules') + '/']).then(() => true, () => false))) continue
+    if (!(await git(wtPath, ['check-ignore', '-q', '--', path.join(rel, 'node_modules') + '/']).then(() => true, () => false))) continue
     if (await copyPackages(repoPath, rel, to)) done.push(rel)
   }
   return done
@@ -113,8 +115,9 @@ export async function copyTree(from: string, to: string): Promise<void> {
   try { await cp(['-cRp', from, to]) } catch { fs.rmSync(to, { recursive: true, force: true }); await cp(['-Rp', from, to]) }
 }
 
-/** HQ's own folders (plans, worktrees) never show up as changes in the repo: listed in its .git/info/exclude. */
-export const excludeHqFolders = (repoPath: string): Promise<void> => excludeLines(repoPath, ['.hq-plans/', '.claude/worktrees/'])
+/** HQ's own folders (plans, worktrees, the UI tester's host's: Bug 486) never show up as changes in the repo, so they aren't committed with `git add -A`:
+ *  listed in its .git/info/exclude. (One committed anyway is cleared before HQ uses it: uitester.ts hostFolder.) */
+export const excludeHqFolders = (repoPath: string): Promise<void> => excludeLines(repoPath, ['.hq-plans/', '.claude/worktrees/', '.hq-uitest/'])
 /** Adds the lines its .git/info/exclude lacks (one file for the main checkout and all its worktrees: git keeps it in the shared folder). */
 async function excludeLines(checkout: string, lines: string[]): Promise<void> {
   if (!lines.length) return
@@ -132,7 +135,7 @@ export async function excludeLeftovers(checkout: string, rels: string[]): Promis
   if (!rels.length) return []
   const prefix = await git(checkout, ['rev-parse', '--show-prefix']), add: string[] = [] // a part's folder below the repo's top: anchored there
   for (const f of rels) {
-    if (await git(checkout, ['check-ignore', '-q', f]).then(() => true, () => false)) continue
+    if (await git(checkout, ['check-ignore', '-q', '--', f]).then(() => true, () => false)) continue
     if (await git(checkout, ['ls-files', '--', f]) !== '') continue
     add.push(`/${prefix}${f}`)
   }

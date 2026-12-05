@@ -9,9 +9,9 @@ import { j } from './util.ts'
 import { resolveAttention, type Attention } from './attention.ts'
 import { getRepo, liveTpm, repoOfAgent, type Repo } from './records.ts'
 import { sendMessage } from './delivery.ts'
-import { certIn, hostProblem, normalHost, ownHosts, refusedHosts } from './downloads.ts'
-import { PACKAGE_REGISTRIES } from './roles.ts'
+import { certIn, hostProblem, normalHost, ownHosts, refusedHosts, usableHosts, withRegistry } from './downloads.ts'
 import type { Agent } from './agents.ts'
+import { addressProblem, type Lookup } from './hostaddr.ts'
 
 /** How many extra hosts one project may have: enough for a project's odd downloads, not a way to switch the list off. */
 export const MAX_HOSTS = 30
@@ -20,23 +20,36 @@ export class HostRefused extends Error {}
 /** The project's extra hosts as HQ uses them: ones saved some other way that break the rules are left out (roles.ts filters the same way). */
 export const projectHosts = (repo: Pick<Repo, 'network_allowlist'> | undefined): string[] => ownHosts(repo?.network_allowlist)
 
-/** Allow `host` for the project's agents (`allow` false: take it off). Twice is once. Returns the project's list as it is now. */
+/** Allow `host` for the project's agents (`allow` false: take it off). Twice is once. Returns the project's list as it is now. Bug 503: a change
+ *  saves the list as HQ uses it (usableHosts), so entries saved before a rule existed that break it now leave the database too, and don't
+ *  count towards MAX_HOSTS. */
 export function setAllowedHost(repoId: string, host0: string, allow: boolean): { hosts: string[] } {
   const repo = getRepo(repoId); if (!repo) throw new HostRefused('That project is no longer in HQ.')
-  const host = normalHost(host0), cur = j<unknown[]>(repo.network_allowlist, []).filter((h): h is string => typeof h === 'string')
+  const host = normalHost(host0), saved = j<unknown>(repo.network_allowlist, []), cur = usableHosts(saved)
+  // Bug 494: a package registry goes with its other host (Go's mirror with its checksum database), on and off: a project whose files don't call for it
+  // gets it this way (a ticket adding the project's first go.mod)
+  const group = withRegistry(host)
   if (allow) {
     const bad = hostProblem(host); if (bad) throw new HostRefused(bad)
-    if (PACKAGE_REGISTRIES.includes(host)) throw new HostRefused(`${host} is already allowed for every project.`)
-    if (!cur.includes(host) && cur.length >= MAX_HOSTS) throw new HostRefused(`A project can have ${MAX_HOSTS} extra hosts at most: remove one first.`)
+    if (!cur.includes(host) && new Set([...cur, ...group]).size > MAX_HOSTS) throw new HostRefused(`A project can have ${MAX_HOSTS} extra hosts at most: remove one first.`)
   }
-  const next = allow ? [...new Set([...cur, host])].sort() : cur.filter((h) => h !== host)
-  if (next.length === cur.length) return { hosts: projectHosts(repo) } // already so (a double click, a second tab)
+  const changed = allow !== cur.includes(host), next = allow ? [...new Set([...cur, ...group])].sort() : cur.filter((h) => !group.includes(h))
   const value = JSON.stringify(next)
+  if (!changed && value === JSON.stringify(saved)) return { hosts: cur } // already so (a double click, a second tab)
   run('UPDATE repos SET network_allowlist = ? WHERE id = ?', value, repoId)
   patch('repo', repoId, { network_allowlist: value })
+  if (!changed) return { hosts: next } // only entries that break the rules went
   emit({ agentId: null, source: 'ui', kind: allow ? 'repo.host_allowed' : 'repo.host_removed', payload: { repo: repoId, host } })
   if (allow) { const asked = refusals(repoId).filter((a) => refusedHosts(a.detail).includes(host)); settleRepo(repoId); tellTpm(repoId, host, asked) }
-  return { hosts: projectHosts({ network_allowlist: value }) }
+  return { hosts: next }
+}
+
+/** The page's way in (POST /api/repos/:id/allowed-hosts: + Project → Downloads, and Allow on a refusal notice): Bug 535, a host is also looked up
+ *  first, and one that points at this computer or the user's own network is refused (hostaddr.ts). The list is read again after the lookup. */
+export async function allowHost(repoId: string, host0: string, allow: boolean, lookup?: Lookup): Promise<{ hosts: string[] }> {
+  const host = normalHost(host0)
+  if (allow && !hostProblem(host)) { const bad = await addressProblem(host, lookup); if (bad) throw new HostRefused(bad) }
+  return setAllowedHost(repoId, host0, allow)
 }
 
 /** Open refusal notices about agents of this project. */

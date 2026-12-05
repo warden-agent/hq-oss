@@ -1,13 +1,13 @@
-// GitHub plumbing as the HQ account (warden-agent): push a ticket branch, open, find and merge its PR, build the "Create PR" link
+// GitHub plumbing as the account the user chose for HQ (ghaccount.ts): push a ticket branch, open, find and merge its PR, build the "Create PR" link
 // (the fallback when opening fails), check push access. Same credential setup as reposync (gh's credential helper with the HQ account's GH_CONFIG_DIR). No DB access here.
 import { execFile } from 'node:child_process'
-import { git, explain, type SyncOpts } from './reposync.ts'
+import { git, explain, ghDir, type SyncOpts } from './reposync.ts'
 
 /** `mergeable`: GitHub's word on an open PR (CONFLICTING, MERGEABLE, or UNKNOWN while it works it out). */
 export type Pr = { number: number; url: string; state: 'OPEN' | 'MERGED' | 'CLOSED'; mergeable?: string }
 
 function gh(args: string[], o: SyncOpts): Promise<string> {
-  return new Promise((resolve, reject) => execFile('gh', args, { env: { ...process.env, GH_CONFIG_DIR: o.ghConfigDir, GH_PROMPT_DISABLED: '1' }, timeout: o.timeoutMs ?? 30_000 }, (err, out, errOut) =>
+  return new Promise((resolve, reject) => execFile('gh', args, { env: { ...process.env, ...ghDir(o), GH_PROMPT_DISABLED: '1' }, timeout: o.timeoutMs ?? 30_000 }, (err, out, errOut) =>
     err ? reject(new Error(String(errOut || err.message).trim().split('\n')[0])) : resolve(String(out).trim())))
 }
 
@@ -94,7 +94,7 @@ export async function githubLogin(o: SyncOpts): Promise<string | null> {
 /** New project: a private, empty repo `name` under the HQ account. A name already taken there is refused before asking GitHub
  *  to make it (GitHub's own answer is just "creation failed"). */
 export async function createGithubRepo(name: string, o: SyncOpts): Promise<{ slug: string; ownerId: number }> {
-  if ((await githubLogin(o)) !== o.account) throw new Error(`HQ isn't logged in to GitHub as ${o.account}, so it can't make the repo`)
+  if ((await githubLogin(o))?.toLowerCase() !== o.account.toLowerCase()) throw new Error(`HQ isn't logged in to GitHub as ${o.account}, so it can't make the repo`)
   const taken = await gh(['api', `repos/${o.account}/${name}`, '--jq', '.full_name'], o).then(() => true, (e: Error) => /HTTP 404/.test(e.message) ? false : Promise.reject(e))
     .catch((e: Error) => { throw new Error(`couldn't ask GitHub whether ${o.account}/${name} exists: ${e.message.replace(/^gh: /, '')}`) })
   if (taken) throw new Error(`${o.account} already has a GitHub repo called ${name}: pick another name`)

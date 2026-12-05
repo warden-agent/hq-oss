@@ -19,6 +19,7 @@ const { writeProjectMd, tpmWorkspace } = await import('./projectmd.ts')
 const { starting } = await import('./scheduler.ts')
 const { PATHS } = await import('./config.ts')
 const { autoGen } = await import('./testrun.ts')
+const { projectCache } = await import('./cachedirs.ts')
 
 const sh = (cwd: string, ...args: string[]): string =>
   execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', '-c', 'core.hooksPath=/dev/null', ...args], { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim()
@@ -58,6 +59,7 @@ test('Bug 66: Remove forgets the project, leaves its folder exactly as it was, a
   board('r1', 'f1', 't1', 'a1', { worktree: wt, branch: 'hq/list/T1-api' }); board('r2', 'f2', 't2', 'a2')
   writeProjectMd('r1'); fs.mkdirSync(path.join(PATHS.agents, 'a1'), { recursive: true }); fs.mkdirSync(path.join(PATHS.projects, 'r1'), { recursive: true })
   const before = folder(dir), half = fs.readFileSync(path.join(wt, 'app.js'), 'utf8'), wtStatus = sh(wt, 'status', '--porcelain')
+  const caches = [projectCache(dir), projectCache(dir, 'off'), projectCache(other)]; for (const c of caches) fs.writeFileSync(path.join(c, 'kept'), '') // Bug 517
   const gen = autoGen(dir), r = await removeRepo('r1')
   assert.equal(getRepo('r1'), undefined); assert.equal(autoGen(dir), gen + 1, "auto mode's test runs in it were stopped (Bug 152)")
   for (const [table, where, arg] of [['features', 'repo_id = ?', 'r1'], ['tickets', 'id = ?', 't1'], ['agents', 'repo_id = ?', 'r1'], ['messages', 'repo_id = ?', 'r1'],
@@ -73,6 +75,9 @@ test('Bug 66: Remove forgets the project, leaves its folder exactly as it was, a
   assert.equal(count('needs_attention', 'kind = ?', 'auto_stopped:r2'), 1); assert.equal(count('docs', 'scope = ?', 'repo:r2'), 1); assert.equal(count('auto_runs', 'repo_id = ?', 'r2'), 1);
   assert.ok(row('r2'))
   assert.ok(fs.existsSync(other)); assert.equal(count('tickets', 'go_ahead = 1 AND id = ?', 't2'), 1)
+  // Bug 517: its package caches go too, in the background; the other project's stay
+  for (let t0 = Date.now(); caches.slice(0, 2).some((c) => fs.existsSync(c));) { assert.ok(Date.now() - t0 < 10_000, 'its caches'); await new Promise((res) => setTimeout(res, 20)) }
+  assert.ok(fs.existsSync(path.join(caches[2]!, 'kept')))
   const notice = q<{ detail: string }>("SELECT detail FROM needs_attention WHERE kind = 'project_removed' AND resolved_at IS NULL")
   assert.equal(notice.length, 1); assert.match(notice[0]!.detail, /Removed demo from HQ\. Its folder wasn't touched/)
 })

@@ -1,0 +1,10 @@
+{
+  // Bug 496: the published package runs plain JS (Node refuses to strip types under node_modules). Same rules as tsconfig.json; src/ only,
+  // tests left out, into dist/ beside src/ so every path the code finds from its own folder (../../frontend/dist, ../roles, ../../plugin) holds.
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "noEmit": false, "outDir": "dist", "rootDir": "src", "rewriteRelativeImportExtensions": true, "removeComments": false, "sourceMap": false
+  },
+  "include": ["src"],
+  "exclude": ["src/**/*.test.ts", "src/testdata"]
+}

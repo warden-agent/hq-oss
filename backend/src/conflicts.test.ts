@@ -102,11 +102,11 @@ test('fixTestsText (Bug 82): what failed early is kept with the end of the outpu
   const t = getTicket('shop')!, passing = Array.from({ length: 300 }, (_, i) => `  ✔ case ${i} passes (1ms)`).join('\n')
   const failed = { kind: 'fail' as const, test: 'npm test', output: `${passing}\nℹ fail 1`, earlier: "Error: Cannot find module 'jsdom'" }
   const text = fixTestsText({ t, base: 'main', failed })
-  assert.match(text, /fails its tests, so HQ didn't merge it/); assert.match(text, /Error: Cannot find module 'jsdom'/); assert.match(text, /ℹ fail 1\n\nFix it now/)
+  assert.match(text, /fails its tests, so HQ didn't merge it/); assert.match(text, /Error: Cannot find module 'jsdom'/); assert.match(text, /ℹ fail 1\n```\n\nFix it now/)
   assert.match(text, /Run `npm test` and fix what fails/); assert.ok(text.length < 5500, String(text.length))
   const hung = fixTestsText({ t, base: 'main', failed: { ...failed, earlier: '', hung: true } })
   assert.match(hung, /never finished its tests: HQ stopped `npm test` after 15 minutes/); assert.doesNotMatch(hung, /fails its tests/)
-  assert.match(hung, /find what never finishes and fix it/); assert.match(hung, /ℹ fail 1\n\nFix it now/)
+  assert.match(hung, /find what never finishes and fix it/); assert.match(hung, /ℹ fail 1\n```\n\nFix it now/)
 })
 
 test('Bug 405: the engineer hears the failure is its ticket\'s only when HQ saw main pass without it; otherwise another ticket may be to blame', () => {
@@ -132,7 +132,7 @@ test('"Have HQ test this": a failure the user sent back says so, never that HQ d
   for (const f of kinds) { const text = fixTestsText({ t, base: 'main', failed: f }); assert.match(text, /so the user sent it back to you/); assert.doesNotMatch(text, /HQ didn't merge/) }
   const tester = fixTestsText({ t, base: 'main', failed: { ...failed, look: true, tester: true, output: "HQ's UI tester used the app…" } })
   assert.match(tester, /HQ's UI tester found problems when it used the app in a browser/); assert.match(tester, /A real browser can't start in your session/)
-  assert.doesNotMatch(fixTestsText({ t, base: 'main', failed: { ...failed, review: true } }), /this read happens once/) // nobody merges it by itself with auto off
+  assert.doesNotMatch(fixTestsText({ t, base: 'main', failed: { ...failed, review: true } }), /reads your next open_pr/) // nobody merges it by itself with auto off
   keepTestsFailed(t, { ...failed, look: true, tester: true }) // an engineer taking over gets it too
   assert.deepEqual(testsFailed(t, null), { ...failed, hung: false, look: true, tester: true })
   run("DELETE FROM docs WHERE scope = ? AND key = 'tests_failed'", `ticket:${t.id}`) // the next test starts with nothing kept
@@ -219,7 +219,8 @@ test('a ticket sent back for what a fresh reader of its changes found: its own w
   const failed = { kind: 'fail' as const, test: 'npm test', output: found, earlier: '', review: true }, text = fixTestsText({ t, base: 'main', failed })
   assert.match(text, /^HQ: b\/INV merged with main passes its tests, but a fresh reader of your changes found problems, so HQ didn't merge it\. The reader saw only the ticket's/)
   assert.match(text, /what the tests printed\.\n\nWhat the reader found:\n- A1: add\(\) subtracts\.\n- bug: add\.js: add\("2", 3\) gives "23"\.\n\nFix it now/)
-  assert.match(text, /2\. Fix what the reader found, .* If a finding is wrong, say why in your handoff instead of changing the code: this read happens once, .* Then run the tests\.\n3\. Commit\./)
+  assert.match(text, /2\. Fix what the reader found, .* If a finding is wrong, say why in your handoff instead of changing the code: the reader reads your next /)
+  assert.match(text, /open_pr's commit once more, and if it still finds problems the user decides\. Then run the tests\.\n3\. Commit\./) // Bug 495: not "merged on its tests"
   assert.doesNotMatch(text, /fails its tests|never finished|opens it|Lines that named a failure/)
   keepTestsFailed(t, failed); assert.equal(testsFailed(t, 'npm test').review, true); assert.equal(testsFailed(t, 'npm test').look, undefined)
   assert.equal(testsFailed({ ...t, id: 'nothing-kept-2', fixing: 'review' }, 'npm test').review, true)

@@ -63,3 +63,14 @@ test('Bug 283: a fence inside a list item loses the item\'s indent', () => {
   assert.deepEqual(mdBlocks('- a\n\ntext\n    ```\nx'), [line('- a'), line(''), line('text'), line('    ```'), line('x')], 'out of the list, four in is not a fence')
   assert.deepEqual(mdBlocks('- a\n      ```\n      x'), [line('- a'), line('      ```'), line('      x')], 'four past the item\'s text is not a fence')
 })
+
+test('Bug 526: a long line that holds the marks mdInline tries first is read as fast as a plain one, and read right', () => {
+  let marks = ''; for (let c = 0xe000; c <= 0xffff; c++) marks += String.fromCharCode(c) // every mark it tries before it finds a free one
+  const hostile = `**a** \`x\` ${'y'.repeat(3_000_000)}${marks}`, plain = `**a** \`x\` ${'y'.repeat(3_000_000 + marks.length)}`
+  const ms = (l: string) => { const t = performance.now(); const parts = mdInline(l); return { ms: performance.now() - t, parts } }
+  const p = ms(plain), h = ms(hostile)
+  assert.deepEqual(h.parts.slice(0, 3), [{ kind: 'bold', text: 'a' }, { kind: 'text', text: ' ' }, { kind: 'code', text: 'x' }])
+  assert.deepEqual(p.parts.slice(0, 3), h.parts.slice(0, 3)) // what it must not change
+  // A ratio, not a time: each mark tried read the whole line (about 200 times the plain line's time here); now both build one set of the line
+  assert.ok(h.ms < p.ms * 5 + 100, `hostile ${Math.round(h.ms)} ms, plain ${Math.round(p.ms)} ms`)
+})

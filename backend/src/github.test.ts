@@ -27,10 +27,10 @@ test('fitBody: bodies that fit are untouched; long ones are cut under the cap wi
 })
 
 test('openOrLink: an opened PR is returned; a refusal falls back to the pre-filled link and the reason', async () => {
-  const o = { ghConfigDir: '/nonexistent', account: 'warden-agent' }
+  const o = { ghConfigDir: '/nonexistent', account: 'hq-e2e-bot' }
   const ok = await openOrLink('o/r', 'main', 'hq/f/T-1-x', 'T-1: x', 'body', o, async () => ({ number: 7, url: 'https://github.com/o/r/pull/7', state: 'OPEN' }))
   assert.deepEqual(ok, { pr: { number: 7, url: 'https://github.com/o/r/pull/7', state: 'OPEN' } })
-  const no = await openOrLink('o/r', 'main', 'hq/f/T-1-x', 'T-1: x', 'body', o, async () => { throw new Error("warden-agent can't open PRs on o/r: give it Write access") })
+  const no = await openOrLink('o/r', 'main', 'hq/f/T-1-x', 'T-1: x', 'body', o, async () => { throw new Error("hq-e2e-bot can't open PRs on o/r: give it Write access") })
   assert.ok('link' in no && no.link.startsWith('https://github.com/o/r/compare/main...hq/f/T-1-x?expand=1&title=T-1%3A%20x&body=body'))
   assert.ok('error' in no && /can't open PRs/.test(no.error))
 })
@@ -51,7 +51,7 @@ test('pushBranch pushes the ticket branch and never overwrites a different one',
   sh(root, 'init', '--bare', '-b', 'main', bare); sh(root, 'init', '-b', 'main', repo)
   fs.writeFileSync(path.join(repo, 'a'), '1'); sh(repo, 'add', '.'); sh(repo, 'commit', '-m', 'one'); sh(repo, 'checkout', '-b', 'hq/f/T-1-x')
   fs.writeFileSync(path.join(repo, 'a'), '2'); sh(repo, 'commit', '-am', 'two')
-  const o = { ghConfigDir: '/nonexistent', account: 'warden-agent', pushUrl: bare }
+  const o = { ghConfigDir: '/nonexistent', account: 'hq-e2e-bot', pushUrl: bare }
   await pushBranch(repo, 'o/r', 'hq/f/T-1-x', o)
   assert.equal(sh(bare, 'rev-parse', 'refs/heads/hq/f/T-1-x'), sh(repo, 'rev-parse', 'HEAD'))
   sh(repo, 'commit', '--amend', '-m', 'rewritten')

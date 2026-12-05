@@ -97,3 +97,91 @@ test('Bug 433: an app hard-wired to a port browsers refuse (6000, 6665–6669) s
     assert.deepEqual(started.rec.ports(), [Number(new URL(started.rec.url).port), port]) // what scenariorun.mjs lets its Chromium open
   } finally { await started.rec.stop() }
 })
+
+test('Bug 484: a link in the state paths is no data of the app\'s: snapshots and the seed hold plain files only, and a reset puts back no link', async () => {
+  const { root, out } = project(), dummy = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'hq-b484-rec-')), 'secret.json')
+  fs.writeFileSync(dummy, '[{"id":"k","name":"SECRET-b484"}]')
+  const linked = `mkdir -p data && printf '[{"id":"s1","name":"rice"}]' > data/items.json && ln -s ${JSON.stringify(dummy)} data/keys.json`
+  const started = await startRecording({ ...spec(root, out), seed: linked }); assert.ok(started.rec, JSON.stringify(started))
+  try {
+    assert.deepEqual(fs.readdirSync(path.join(out, 'snapshots', '0000', 'data')), ['items.json']); assert.deepEqual(fs.readdirSync(path.join(out, 'seed', 'data')), ['items.json'])
+    fs.writeFileSync(dummy, '[]'); await started.rec.settleAndSnapshot('the dummy changed') // what a link points at is not the app's state: no new snapshot
+    assert.deepEqual(jsonl(path.join(out, 'snaps.jsonl')).map((x) => x.changed), [true, false])
+    await started.rec.reset(); assert.deepEqual(fs.readdirSync(path.join(root, 'data')), ['items.json'])
+  } finally { await started.rec.stop() }
+  assert.equal(fs.readFileSync(dummy, 'utf8'), '[]', 'the dummy is as the test left it')
+})
+
+test('Bug 505: no secret is written down: a URL keeps its path and names, the app\'s .env values go wherever it prints them, and the timeline still reads', async () => {
+  // Made up: a .env as HQ copies the user's in, and an app that prints its values and is called with tokens in its URLs
+  const SALT = 'Zk3j9sLq8Xw2Pm4Rt7Yv', KEY = 'made-up-key-b505', URLTOKEN = 'MADEUP-url-505', PEM = '-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBg505'
+  const { root, out } = project()
+  fs.writeFileSync(path.join(root, '.env'), `PORT_HINT=3000\nAPI_KEY=${KEY}\nSESSION_SALT=${SALT}\n`)
+  fs.writeFileSync(path.join(root, 'server.js'), `${APP.replace("console.log('app up, '+items.length+' items');",
+    `console.log('app up, '+items.length+' items, salt ${SALT}, key ${KEY}');console.error('Error: login failed for Bearer abcdefghijklmnop1234');`
+    + `console.log(${JSON.stringify(PEM)});`)}`)
+  const started = await startRecording(spec(root, out)); assert.ok(started.rec, JSON.stringify(started))
+  const { rec } = started
+  try {
+    const post = (q: string) => fetch(`${rec.url}/add?token=${q}&list=a`, { method: 'POST', body: JSON.stringify({ id: 'b', name: 'beans' }) })
+    await rec.action(`open /items?token=${URLTOKEN}`, async () => { await fetch(`${rec.url}/items?token=${URLTOKEN}&q=dune`) })
+    await rec.action('add with two tokens', async () => { await post('AAA-505'); await post('BBB-505') }) // two tokens: two different calls
+    await rec.action('add with one token twice', async () => { await post('CCC-505'); await post('CCC-505') }) // the same call twice: a duplicate still
+    rec.seen({ kind: 'failed_request', method: 'GET', path: `/x?api_key=${URLTOKEN}`, text: 'ERR_FAILED' })
+    rec.seen({ kind: 'console', text: `token=${URLTOKEN} rejected` })
+  } finally { await rec.stop() }
+  const files = ['api.jsonl', 'browser.jsonl', 'actions.jsonl', 'server.log', 'snaps.jsonl'].map((f) => fs.readFileSync(path.join(out, f), 'utf8')).join('\n')
+  for (const s of [SALT, KEY, URLTOKEN, 'AAA-505', 'CCC-505', 'abcdefghijklmnop1234', 'MIIEvQIBADANBg505']) assert.ok(!files.includes(s), `${s} was written down`)
+  const api = jsonl(path.join(out, 'api.jsonl'))
+  assert.deepEqual(api.map((r) => r.path), ['/items?token=[hidden]&q=dune', ...Array(4).fill('/add?token=[hidden]&list=a')])
+  assert.ok(api.every((r) => /^[0-9a-f]{16}$/.test(r.pathKey)), 'each call whose path changed keeps a key to tell it by')
+  assert.notEqual(api[1].pathKey, api[2].pathKey); assert.equal(api[3].pathKey, api[4].pathKey)
+  const log = fs.readFileSync(path.join(out, 'server.log'), 'utf8')
+  assert.match(log, /app up, 1 items, salt \[hidden\], key \[hidden\]/); assert.match(log, /Error: login failed for Bearer \[hidden\]/)
+  // The timeline reads the redacted recording as it read the whole one: endpoints by method and path, the duplicate only where it was, errors from the log
+  const { buildTimeline } = await import('./timeline.ts')
+  const t = buildTimeline(out, { endpoints: [{ method: 'POST', path: '/add', kind: 'instant' }], name: 'b505' })
+  assert.deepEqual(t.flags.map((f) => [f.kind, f.method, f.path]), [['duplicate', 'POST', '/add'], ['failed_request', 'GET', '/x'], ['console', undefined, undefined]])
+  assert.equal(t.flags.at(-1)!.why, 'token=[hidden] rejected')
+  const md = fs.readFileSync(path.join(out, 'timeline.md'), 'utf8')
+  assert.match(md, /\| tester \| open \/items\?token=\[hidden\] \|/); assert.match(md, /\| api \| POST \/add\?token=\[hidden\]&list=a → 201 \(\d+ms\) ⚠ 2x \|/)
+  assert.match(md, /\| server \| app: Error: login failed for Bearer \[hidden\] \|/); assert.match(md, /GET \/x\?api_key=\[hidden\] failed \(ERR_FAILED\) ⚠/)
+  for (const s of [SALT, KEY, URLTOKEN, 'CCC-505']) assert.ok(!md.includes(s), `${s} is in timeline.md`)
+})
+
+test('Bug 505: server.log hides a key printed over several lines, per part and per stream, and an unfinished key or a mention never blanks what follows', async () => {
+  // @ts-expect-error plain JS module, no types
+  const { serverLines } = await import('./recorder.mjs')
+  // @ts-expect-error plain JS module, no types
+  const { lineSplitter } = await import('./appstart.mjs')
+  const run = (feed: (on: (part: string, line: string, at: number, stream?: string) => void) => void, known = {}) => {
+    const out: string[] = []; feed(serverLines((t: string) => out.push(t.split('\t').slice(1).join(' ').trimEnd()), known)); return out
+  }
+  const BODY = ['MIIEowIBAAKCAQEA1234567890abcdefABCDEF0123456789+/abcdefghijklmnopq', 'AbCdEf0123456789+/xyzAbCdEf0123456789+/xyzAbCdEf0123456789+/xy==']
+  // a whole key: hidden line by line, its END line kept, and the line after it is ordinary
+  assert.deepEqual(run((on) => { for (const l of ['-----BEGIN RSA PRIVATE KEY-----', ...BODY, '-----END RSA PRIVATE KEY-----', 'listening on 3000']) on('app', l, 1, 'stdout') }),
+    ['app -----BEGIN RSA PRIVATE KEY-----', 'app [hidden]', 'app [hidden]', 'app -----END RSA PRIVATE KEY-----', 'app listening on 3000'])
+  // a key that never ends: the first line that isn't key material ends it, and is kept (redacted by the usual rules)
+  assert.deepEqual(run((on) => { for (const l of ['-----BEGIN PRIVATE KEY-----', BODY[0]!, 'Error: login failed for Bearer abcdefghijklmnop1234', 'ready']) on('app', l, 1, 'stdout') }),
+    ['app -----BEGIN PRIVATE KEY-----', 'app [hidden]', 'app Error: login failed for Bearer [hidden]', 'app ready'])
+  // a line that only names the marker
+  assert.deepEqual(run((on) => { on('app', 'Error: no -----BEGIN PRIVATE KEY----- line in cert.pem', 1, 'stderr'); on('app', 'retrying in 5s', 2, 'stderr') }),
+    ['app Error: no -----BEGIN PRIVATE KEY----- line in cert.pem', 'app retrying in 5s'])
+  // stdout and stderr interleaved, in both orders: the key is on stdout, the error on stderr is never swallowed
+  for (const order of [['out', 'err', 'body'], ['err', 'out', 'body'], ['out', 'body', 'err']]) {
+    const LINE = { out: ['-----BEGIN PRIVATE KEY-----', 'stdout'], body: [BODY[0]!, 'stdout'], err: ['Error: login failed', 'stderr'] } as const
+    const got = run((on) => { for (const x of order) on('app', LINE[x as keyof typeof LINE][0], 1, LINE[x as keyof typeof LINE][1]) })
+    assert.ok(got.includes('app Error: login failed') && got.includes('app [hidden]') && !got.some((l) => l.includes('MIIE')), `${order}: ${got}`)
+  }
+  assert.deepEqual(run((on) => { on('api', '-----BEGIN PRIVATE KEY-----', 1, 'stdout'); on('web', BODY[0]!, 1, 'stdout') }).at(-1), `web ${BODY[0]}`, 'another part is another stream')
+  // no more than KEY_LINES lines are hidden for one BEGIN
+  const many = run((on) => { on('app', '-----BEGIN PRIVATE KEY-----', 1, 'stdout'); for (let i = 0; i < 130; i++) on('app', BODY[0]!, 1, 'stdout') })
+  assert.equal(many.filter((l) => l === 'app [hidden]').length, 120)
+  // chunks: a key and a known secret split across reads redact as when they come whole; a half line on stdout is never joined to stderr's
+  const chunks = run((on) => {
+    const out = lineSplitter((l: string, at: number) => on('app', l, at, 'stdout')), err = lineSplitter((l: string, at: number) => on('app', l, at, 'stderr'))
+    out.take('-----BEGIN PRIVATE KEY-----\nMIIEowIBAAKCAQEA1234'); err.take('Error: key Zk3j9s'); out.take('567890abcdefABCDEF\n-----END PRIVATE KEY-----\nusing salt Zk3j')
+    err.take('Lq8Xw2 now\n'); out.take('9sLq8Xw2'); out.end(); err.end()
+  }, { values: ['Zk3j9sLq8Xw2'] })
+  assert.deepEqual(chunks, ['app -----BEGIN PRIVATE KEY-----', 'app [hidden]', 'app -----END PRIVATE KEY-----', 'app Error: key [hidden] now', 'app using salt [hidden]'])
+})

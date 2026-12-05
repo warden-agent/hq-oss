@@ -7,7 +7,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { attention, openAttention, resolveAttention } from './attention.ts'
 import { PATHS } from './config.ts'
-import { call, PLAIN } from './checker.ts'
+import { call, STREAMED, toolCalls } from './checker.ts'
 import { mergeBase } from './conflicts.ts'
 import { one, run, now } from './db.ts'
 import { emit } from './events.ts'
@@ -17,10 +17,12 @@ import { row as previewRow, runnableRecipe } from './preview.ts'
 import { getRepo, notClearing } from './records.ts'
 import { git } from './repos.ts'
 import { lookHow, prepareApp, startWhy, type LookPlan } from './smoke.ts'
-import { serverCommand, testerModel } from './tester.ts'
+import { browseOutcome, notStarted, serverCommand, testerModel } from './tester.ts'
 import { inCheckout, ownTmp, runSandboxed } from './testrun.ts'
+import { readPlain } from './safefs.mjs'
 
-const RULES = path.join(import.meta.dirname, 'featuremap.ts')
+// Bug 496: beside this file, as this file is: featuremap.ts in a checkout, featuremap.js in the published package's build (dist/)
+const RULES = path.join(import.meta.dirname, `featuremap${path.extname(import.meta.filename)}`)
 /** Actions the session gets (each open, click or type), how much of a page it reads at once, and how long it may take in all. */
 export const MAP_ACTIONS = Number(process.env.HQ_MAP_ACTIONS) || 40
 const PAGE_MAX = 6000, TIMEOUT_MS = (Number(process.env.HQ_MAP_TIMEOUT_S) || 900) * 1000
@@ -101,18 +103,20 @@ async function writeFirst(repoId: string, p: LookPlan, stop: AbortSignal): Promi
     const got = await prepareApp(wt, p, { signal, run: runSandboxed })
     if (got.kind === 'stopped' || signal.aborted) return 'stopped'
     if (got.kind !== 'ready') return { ok: false, why: got.kind === 'no_start' ? `the app couldn't be started (${got.why})` : got.why }
-    const out = path.join(wt, '.hq-tester.json'), own = ownTmp()
+    const out = path.join(wt, '.hq-tester.json'), own = ownTmp(), said = toolCalls()
     try {
       const more = { mode: 'map', rules: RULES, cap: MAP_ACTIONS, pageMax: PAGE_MAX }
       const servers = { mcpServers: { browse: { type: 'stdio', ...serverCommand(wt, got.plan, out, own.tmp, more) } } }
-      const c = await call({ args: ['--model', testerModel(repoId), '--tools', '', '--strict-mcp-config', '--mcp-config', JSON.stringify(servers), '--allowedTools', TOOLS, ...PLAIN,
-        '--system-prompt', MAPPER_SYSTEM], prompt: mapperPrompt(MAP_ACTIONS, new Date().toISOString().slice(0, 10)), signal, timeoutMs: TIMEOUT_MS, env: { HQ_TESTER_OUT: out } })
+      const c = await call({ args: ['--model', testerModel(repoId), '--tools', '', '--strict-mcp-config', '--mcp-config', JSON.stringify(servers), '--allowedTools', TOOLS, ...STREAMED,
+        '--system-prompt', MAPPER_SYSTEM], prompt: mapperPrompt(MAP_ACTIONS, new Date().toISOString().slice(0, 10)), signal, timeoutMs: TIMEOUT_MS, onEvent: said.onEvent })
       if (c.kind === 'stopped' || stop.aborted) return 'stopped'
-      let seen: Out | null = null; try { seen = JSON.parse(fs.readFileSync(out, 'utf8')) as Out } catch { /* the server never wrote one */ }
+      // The map is what the session gave the tools and they took, as Claude Code told HQ; the tools' own file only explains a session that gave none (Bug 501)
+      let seen: Out | null = null; try { seen = JSON.parse(readPlain(out)) as Out } catch { /* the server never wrote one, or not as a plain file (Bug 484) */ }
       keep(repoId, seen, c)
-      if (seen?.started === false) return { ok: false, why: startWhy(seen.why ?? 'the app couldn\'t be started', got.plan) }
-      const text = seen?.report?.map
-      const none = seen ? `the session ended without a map it could save${seen.refused ? ` (HQ refused ${seen.refused})` : ''}` : 'its browser tools never started'
+      const calls = said.calls(), sent = browseOutcome(calls, 'write_map').report?.map, text = typeof sent === 'string' ? sent : null
+      const refused = calls.filter((x) => x.name === 'mcp__browse__write_map' && x.ok === false).length, down = notStarted(seen)
+      if (!text && down) return { ok: false, why: startWhy(down, got.plan) }
+      const none = seen || calls.length ? `the session ended without a map it could save${refused ? ` (HQ refused ${refused})` : ''}` : 'its browser tools never started'
       if (!text) return { ok: false, why: c.kind === 'error' ? `the session couldn't be asked (${c.why})` : none }
       const map = taken(text); if (typeof map === 'string') return { ok: false, why: map }
       if (!getRepo(repoId)) return 'stopped' // removed meanwhile

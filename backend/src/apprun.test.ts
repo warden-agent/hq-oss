@@ -167,6 +167,8 @@ test('printed ports: loopback URLs only, colours stripped, each once', () => {
   assert.deepEqual(printedPorts('  VITE ready\n  ➜  Local:   \x1b[36mhttp://localhost:\x1b[1m5173\x1b[22m/\x1b[39m\n  ➜  Network: http://192.168.1.4:5173/'), [5173])
   assert.deepEqual(printedPorts('Demo listening on http://localhost:3090\napi at http://127.0.0.1:4000/api and http://localhost:3090/'), [3090, 4000])
   assert.deepEqual(printedPorts('docs: https://example.com:8443/'), [])
+  // Bug 526: never HQ's own ports, whatever the app prints; its own still count
+  assert.deepEqual(printedPorts('HQ at http://127.0.0.1:4780/ and hooks http://localhost:4781\n  Local: http://localhost:5173/', [4780, 4781, 4782]), [5173])
 })
 
 test('framing: X-Frame-Options and CSP frame-ancestors', () => {

@@ -6,16 +6,16 @@ import { depsProblem, launchBlocker, readyTickets, unmergedDeps } from './readin
 import { canLaunch, starting } from './scheduler.ts'
 import { one, q, run, now, tx } from './db.ts'
 import { emit, patch } from './events.ts'
-import { id, j } from './util.ts'
+import { id, j, sleep } from './util.ts'
 import type { TicketStatus } from './readiness.ts'
 import { beingStopped, getAgent, launchAgent, liveAgents, stopAgent, type Agent } from './agents.ts'
 import { pendingFor, sendMessage } from './delivery.ts'
 import { modelFor } from './roles.ts'
-import { autoGoing, closedWhy, features, getFeature, getRepo, getTicket, liveTpm, notClearing, setTicket, sweepNotices, ticketInRepo, tickets, type Feature, type Fixing, type Repo,
+import { autoGoing, closedWhy, features, getFeature, getRepo, getTicket, liveTpm, notClearing, setTicket, sweepNotices, tickets, type Feature, type Fixing, type Repo,
   type Ticket } from './records.ts'
 import { ensureFresh, git } from './repos.ts'
 import { nextWorkerSlot, releaseSlot } from './slots.ts'
-import { portsNote } from './slotports.ts'
+import { blockPorts, portsNote } from './slotports.ts'
 import { mergedPart, tellTpm } from './mergewatch.ts'
 import { engineerResumePrompt, type LateCommits } from './handover.ts'
 import { replanDue } from './replan.ts'
@@ -33,6 +33,8 @@ import type { Failed } from './testrun.ts'
 import { sweepNow } from './leftovers.ts'
 import { actionOf, closeAsks, openAsks } from './asks.ts'
 import { criteriaBlock, criteriaOf, type Criterion } from './criteria.ts'
+import { keyProblem, ownChild, worktreeName } from './names.ts'
+import { leaveTry } from './preview.ts'
 
 export const slugify = (s: string): string => s.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 40) || 'item'
 
@@ -76,14 +78,22 @@ export const testCmdNote = (cmd: string, from?: { key: string; base: string }): 
     + `into your branch (git merge --no-edit ${from.base}; merge, never rebase). If the run then fails only because something from ${from.key} is missing, `
     + `${from.key} hasn't merged yet: say so under "Deviations from approved plan" and call open_pr anyway. The command` : '')
   + `: ${cmd}`
+/** Bug 515: the project's ticket whose key is `key` in any capitals (the one spelt the same first): on a Mac's disk T-1 and t-1 are one worktree folder. */
+const keyTaken = (repoId: string, key: string): Ticket | undefined => one<Ticket>(`SELECT t.* FROM tickets t JOIN features f ON f.id = t.feature_id
+  WHERE f.repo_id = ? AND t.key = ? COLLATE NOCASE ORDER BY t.key = ? DESC`, repoId, key, key)
 export function createTicket(featureId: string, t: { key?: string; title: string; size: string; spec: string; expected_files?: string[]; depends_on?: string[]; repairs_main?: string
   repairs_cmd?: string; criteria?: Criterion[] }): Ticket {
   const f = getFeature(featureId); if (!f) throw new Error('unknown feature')
   if (f.status === 'cancelled') throw new Error(`${f.handle ?? f.title} is cancelled; start a new feature for this`)
   notClearing(f.repo_id)
   let n = getRepo(f.repo_id)!.next_ticket, key = t.key?.trim()
-  if (key && ticketInRepo(f.repo_id, key)) throw new Error(`ticket ${key} exists`)
-  while (!key || ticketInRepo(f.repo_id, key)) { key = `T-${String(n).padStart(2, '0')}`; if (ticketInRepo(f.repo_id, key)) { key = undefined; n++ } else n++ }
+  const bad = key ? keyProblem(key) : null; if (bad) throw new Error(`${bad} Leave the key out and HQ names it. Nothing was created.`) // Bug 515: a folder and a branch
+  const same = key ? keyTaken(f.repo_id, key) : undefined
+  if (same) {
+    throw new Error(same.key === key ? `ticket ${key} exists` : `ticket ${same.key} exists, and ${key} differs from it only in capitals: on this computer's disk the two`
+      + ' would share one folder. Pick another key. Nothing was created.')
+  }
+  while (!key || keyTaken(f.repo_id, key)) { key = `T-${String(n).padStart(2, '0')}`; if (keyTaken(f.repo_id, key)) { key = undefined; n++ } else n++ }
   run('UPDATE repos SET next_ticket = MAX(next_ticket, ?) WHERE id = ?', n, f.repo_id)
   const ts = now()
   const row: Ticket = {
@@ -140,13 +150,18 @@ export async function launchEngineer(ticketId: string, opts: { synced?: boolean;
 type Resume = { prompt: (worktree: string) => Promise<string>; mode: 'plan' | 'acceptEdits'; status: TicketStatus; noted: boolean } // noted: a handoff note was left
 /** A ticket's branch and worktree, as its first engineer gets them. */
 const branchOf = (t: Ticket, f: Feature): string => t.branch ?? `hq/${f.slug}/${t.key}-${t.slug}`
-const worktreeOf = (t: Ticket, repo: Repo): string => path.join(repo.path, '.claude', 'worktrees', t.key)
+const worktreesOf = (repo: Repo): string => path.join(repo.path, '.claude', 'worktrees')
+/** Bug 515: throws with words for a key that can't be a folder name (one saved before the check), so nothing is made or removed for it. */
+const worktreeOf = (t: Ticket, repo: Repo): string => path.join(worktreesOf(repo), worktreeName(t.key))
 /** `quiet`: the caller tells the TPM itself (fillSlots, Bug 127: one notice for all the engineers one click started). `back` (Bug 373): why HQ's check sent
  *  the ticket back and who sent it, in HQ's words (conflicts.ts backWords, backBy): the TPM is told that, not only "to fix its tests". */
 async function startEngineer(t: Ticket, opts: { synced?: boolean; quiet?: boolean; fix?: (worktree: string) => string; fixing?: Fixing; back?: string; resume?: Resume }): Promise<Agent> {
   const f = getFeature(t.feature_id)!; notClearing(f.repo_id); const repo = opts.synced ? getRepo(f.repo_id)! : await ensureFresh(f.repo_id)
-  const branch = branchOf(t, f), wtName = t.key, wtPath = worktreeOf(t, repo)
-  if (fs.existsSync(wtPath)) {
+  const wtPath = worktreeOf(t, repo), wtName = path.basename(wtPath), branch = branchOf(t, f)
+  const existed = fs.existsSync(wtPath)
+  if (existed) {
+    // Bug 515: only a folder of HQ's right in the worktrees folder, with no link on the way, is ever replaced
+    if (!ownChild(worktreesOf(repo), wtPath)) throw new Error(`${wtPath} isn't a plain folder in ${worktreesOf(repo)} (a link?), so HQ won't use or replace it; move it away by hand`)
     const cur = await git(wtPath, 'rev-parse', '--abbrev-ref', 'HEAD').catch(() => '')
     if (cur !== branch) {
       const dirty = await git(wtPath, 'status', '--porcelain').catch(() => 'unknown')
@@ -162,6 +177,12 @@ async function startEngineer(t: Ticket, opts: { synced?: boolean; quiet?: boolea
     if (exists) await git(repo.path, 'worktree', 'add', wtPath, branch); else await git(repo.path, 'worktree', 'add', '-b', branch, wtPath, base)
   }
   await excludeHqFolders(repo.path)
+  // Bug 518: Try it's copy of the user's settings and data leaves the worktree before an engineer works there, and no try starts until it runs
+  const tryDone = await leaveTry(t, existed ? wtPath : null, `${t.key} went back to an engineer`)
+  try { return await launchIn(t, f, repo, wtPath, wtName, branch, opts) } finally { tryDone() }
+}
+async function launchIn(t: Ticket, f: Feature, repo: Repo, wtPath: string, wtName: string, branch: string,
+  opts: { quiet?: boolean; fix?: (worktree: string) => string; fixing?: Fixing; back?: string; resume?: Resume }): Promise<Agent> {
   // Installed packages come from the main checkout, so the engineer can run the tests straight away (never blocks the launch)
   await seedPackages(repo.path, wtPath).then((dirs) => { if (dirs.length) emit({ agentId: null, source: 'system', kind: 'worktree.packages', payload: { path: wtPath, dirs } }) },
     (e) => emit({ agentId: null, source: 'system', kind: 'worktree.packages_failed', payload: { path: wtPath, error: String(e) } }))
@@ -175,7 +196,7 @@ async function startEngineer(t: Ticket, opts: { synced?: boolean; quiet?: boolea
   const ports = `\n\n${portsNote(slot.env)}` // Bug 259: its own, not another HQ's
   const a = await launchAgent({
     role: 'engineer', repoId: f.repo_id, featureId: f.id, ticketId: t.id, model: modelFor('engineer', f.repo_id, opts.fix || (opts.resume && sentBack(t)) ? 'S' : t.size), cwd: repo.path, displayName: `eng ${t.key}`, launchPrompt: prompt + tests + ports,
-    worktreeName: wtName, size: t.size, repoAllowlist: j<string[]>(repo.network_allowlist, []), editOverrides: j<string[]>(t.edit_overrides, []), extraEnv: slot.env,
+    worktreeName: wtName, size: t.size, repoAllowlist: j<string[]>(repo.network_allowlist, []), editOverrides: j<string[]>(t.edit_overrides, []), extraEnv: slot.env, localPorts: blockPorts(slot.env),
     permissionMode: opts.fix ? 'acceptEdits' : opts.resume?.mode ?? 'plan',
   }).catch((e) => { releaseSlot(`pending-${t.id}`); throw e })
   run('UPDATE worker_slots SET agent_id = ? WHERE idx = ?', a.id, slot.idx)
@@ -324,6 +345,17 @@ export function stopFinished(): string[] {
   }
   return out
 }
+/** Bug 518: may the ticket be tried now (preview.ts tryGate, set by listeners.ts)? Try it puts a copy of the user's settings and data in its worktree, where no agent may be.
+ *  An engineer still there that stopFinished would stop in a moment anyway (the ticket finished, it idle with nothing on its way) is stopped now, once
+ *  its last answer's grace is over; any other live engineer of the ticket keeps it from being tried. */
+export async function stopForTry(ticketId: string): Promise<boolean> {
+  const t = getTicket(ticketId); if (!t) return false
+  await leaving.get(t.id)
+  const live = liveEngineerOf(t), a = live ? getAgent(live) : undefined; if (!a) return true
+  const wait = FINISHED_STOP_MS - (now() - (a.last_event_at ?? 0)); if (wait > 0) await sleep(Math.min(wait, FINISHED_STOP_MS))
+  stopFinished(); await leaving.get(t.id)
+  return !liveEngineerOf(getTicket(t.id) ?? t)
+}
 /** The ticket `agentId` finished, when that's why nobody reads its messages any more: HQ stopped it (or is stopping it now) because
  *  the ticket is finished, merged or cancelled (Bug 465: those two stop their engineer too). Its `status` says which. */
 export function finishedAndStopped(agentId: string): Ticket | undefined {
@@ -337,8 +369,11 @@ export function finishedAndStopped(agentId: string): Ticket | undefined {
 async function sendBack(t: Ticket, featureId: string, live: Agent | undefined, text: (launch?: { worktree: string }) => string, why: Fixing,
   back?: string): Promise<{ via: 'message' | 'launch'; engineer: string }> {
   if (live) {
-    setTicket(t.id, { status: 'resolving', prior_status: null, fixing: why })
-    sendMessage({ featureId, channel: 'dm', from: 'hq', to: live.id, reason: 'fyi', body: text() }); return { via: 'message', engineer: live.id }
+    const tryDone = await leaveTry(t, t.worktree_path, `${t.key} went back to its engineer`) // Bug 518: a live engineer never meets a try's copy
+    try {
+      setTicket(t.id, { status: 'resolving', prior_status: null, fixing: why })
+      sendMessage({ featureId, channel: 'dm', from: 'hq', to: live.id, reason: 'fyi', body: text() }); return { via: 'message', engineer: live.id }
+    } finally { tryDone() }
   }
   starting.add(t.id)
   try {

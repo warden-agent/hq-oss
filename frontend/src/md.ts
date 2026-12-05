@@ -55,7 +55,8 @@ function codeSpans(line: string): { code: boolean; text: string }[] {
 /** Code spans first, as in CommonMark (`**` inside one is code); then **bold** around the text and code that's left. Only what the
  *  patterns matched is marked: a part that merely starts and ends with ` (a stray "```") stays text. */
 export function mdInline(line: string): MdPart[] {
-  const spans = codeSpans(line); let s = 0xe000; while (line.includes(String.fromCharCode(s))) s++
+  // Bug 526: the mark is a character the line doesn't have, looked up in a set: `line.includes` for each one tried read the whole line each time
+  const spans = codeSpans(line), used = new Set(line); let s = 0xe000; while (used.has(String.fromCharCode(s))) s++
   const slot = String.fromCharCode(s), codes = spans.filter((p) => p.code).map((p) => p.text); let k = 0
   const masked = spans.map((p) => p.code ? slot : p.text).join('') // each code span as one mark that is not a *
   const back = (t: string, bold: boolean): MdPart[] => t.split(slot).flatMap((x, i): MdPart[] => [

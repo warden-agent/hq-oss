@@ -7,7 +7,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { changedSince, checkProof } from './proof.ts'
-import type { Criterion, ProofEntry } from './criteria.ts'
+import { changedLines, type Criterion, type ProofEntry } from './criteria.ts'
 
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hq-proof-'))
 const sh = (...a: string[]) => execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.invalid', ...a], { cwd: dir, encoding: 'utf8' })
@@ -38,7 +38,12 @@ test('what a branch changed since it left main: its own changes only, with a mov
 })
 test('a map whose tests are on the branch is kept, with what git flagged', async () => {
   const r = await check(); assert.ok('proof' in r, JSON.stringify(r))
-  assert.deepEqual(r.proof, { at: 5, tests: T, flags: { tests_deleted: ['test/old.test.js'], tests_cut: [{ file: 'test/items.test.js', removed: 1 }], outside: ['src/db.js'] } })
+  assert.deepEqual(r.proof, { at: 5, tests: T, flags: { tests_deleted: ['test/old.test.js'], tests_cut: [{ file: 'test/items.test.js', removed: 1 }], outside: ['src/db.js'] },
+    lines: 8 }) // Bug 495: the lines it added and took out, for the diff check's "a lot for a size S ticket"
+})
+test('Bug 495: the changed lines a ticket counts leave lockfiles out, wherever they are', () => {
+  assert.equal(changedLines([{ path: 'a.js', status: 'M', added: 3, removed: 1 }, { path: 'web/package-lock.json', status: 'M', added: 900, removed: 40 },
+    { path: 'Cargo.lock', status: 'M', added: 50, removed: 0 }, { path: 'go.sum', status: 'A', added: 20, removed: 0 }, { path: 'lockfile.js', status: 'A', added: 2, removed: 0 }]), 6)
 })
 test('open_pr is refused, with what to do, for a map git can\'t back up', async () => {
   assert.match(await problem({ tests: null }), /has acceptance criteria \(A1, A2; get_ticket lists them\), so open_pr needs `tests`/)

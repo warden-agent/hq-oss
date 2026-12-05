@@ -1,7 +1,7 @@
 // Bug 107: telling "Claude Code refused the project's test command" from everything that looks like it.
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { afterTestCmd, commands, isRefusal, ranTestCmd, refusedTestCmd, testCmdParts } from './refused.ts'
+import { afterTestCmd, commands, isRefusal, ranPart, ranTestCmd, refusedTestCmd, testCmdParts } from './refused.ts'
 
 const WT = '/Users/me/my app/.claude/worktrees/T-01'
 // The hook's `error` for `node --test $(git ls-files test)` on Claude Code 2.1.322, and for `node --test $(ls test/*.test.js)` on 2.1.300
@@ -103,4 +103,25 @@ test('Bug 404: a split command needs each folder\'s tests, a plain one too; a bu
   assert.equal(ranTestCmd('(cd web && npm run build && npm test)', '(cd web && npm run build && npm test)', WT), true)
   assert.equal(ranTestCmd('(cd web && npm test)', '(cd web && npm run build && npm test)', WT), false, 'in a folder: each part counts')
   assert.equal(ranTestCmd(SECOND, TWO_PART, WT), true, 'at the top: the build may be left out, as before')
+})
+
+test('Bug 502: a helper\'s line never counts for a part whose folder HQ would put in no command; an ordinary folder\'s as before', () => {
+  const H = '/scratch/repo/.claude/worktrees/teststeps-x'
+  for (const dir of ['$(touch M)', '`x`', 'a\u0001b', '-P']) assert.equal(ranPart(`(cd ${JSON.stringify(dir)} && npm test)`, dir, 'npm test', H), false, JSON.stringify(dir))
+  for (const dir of ['my app', 'café', 'web-ui']) assert.equal(ranPart(`(cd ${JSON.stringify(dir)} && npm test)`, dir, 'npm test', H), true, dir)
+})
+test('Bug 499: a test steps helper ran a part when its line runs that command, in that folder or alone; a mention of it is no run', () => {
+  const H = '/scratch/repo/.claude/worktrees/teststeps-x', ran = (line: string, dir = 'backend', cmd = 'uv run pytest -v') => ranPart(line, dir, cmd, H)
+  for (const line of ['uv run pytest -v', 'uv run pytest -v\n', '  uv   run pytest   -v ', 'cd backend && uv run pytest -v', 'cd "backend" && uv run pytest -v 2>&1 | tail -30',
+    '(cd backend && uv run pytest -v)', `cd ${H}/backend && uv run pytest -v`, 'uv run pytest -v --tb=short', 'cd backend\nuv run pytest -v', 'CI=1 uv run pytest -v'])
+    assert.equal(ran(line), true, line)
+  // real helpers' lines (2026-12-03): other commands around the part, or its session already in the folder
+  for (const line of ['cd backend && uv venv .venv -q && uv pip install -q -r requirements.txt --python .venv/bin/python && .venv/bin/python -m pytest -v 2>&1 | tail -8; git status --short',
+    'cd backend 2>/dev/null; (uv venv .venv && uv pip install -p .venv -r requirements.txt && .venv/bin/python -m pytest -v) 2>&1 | tail -20',
+    'python3 scripts/fetch_fixtures.py && .venv/bin/python -m pytest -v 2>&1 | tail -5'])
+    assert.equal(ran(line, 'backend', '.venv/bin/python -m pytest -v'), true, line)
+  assert.equal(ran('npm test', '.', 'npm test'), true); assert.equal(ran('npm test 2>&1 | tail -5', '.', 'npm test'), true)
+  for (const line of ['echo "uv run pytest -v"', '# uv run pytest -v', 'git commit -m "uv run pytest -v"', 'uv run pytest', 'cd /elsewhere && uv run pytest -v',
+    'cd frontend && uv run pytest -v', 'uv run pytest -vx', 'cat <<EOF\nuv run pytest -v\nEOF', 'uv run pytest -v $(git ls-files)'])
+    assert.equal(ran(line), false, line)
 })

@@ -5,7 +5,7 @@ import { names } from './localmerge.ts'
 import { git } from './reposync.ts'
 import { DEFAULTS } from './config.ts'
 import { getSetting, now, one, q, run } from './db.ts'
-import { exitedAnyway, failedLine, failReport, type Failed } from './testrun.ts'
+import { exitedAnyway, failedLine, failReport, printed, type Failed } from './testrun.ts'
 import { countWords } from './testcounts.ts'
 import { j } from './util.ts'
 import { getTicket, setTicket, usesGithub, type Fixing, type Repo, type Ticket } from './records.ts'
@@ -171,7 +171,7 @@ export function fixTestsText(o: { t: Ticket; base: string; failed: Failed; launc
     : `${t.branch} merged with ${base} fails its tests, ${didnt}. ${sure(r, base)}${exit0Words(r)} \`${r.test}\` said:`
   const steps = [`git merge --no-edit ${base} (merge, never rebase, never push).`, r.review
     ? `Fix what the reader found, keeping your ticket's work and what is on ${base}. If a finding is wrong, say why in your handoff instead of changing the code`
-      + `${r.asked ? '' : ': this read happens once, and your next open_pr is merged on its tests'}. Then run the tests.`
+      + `${r.asked ? '' : ': the reader reads your next open_pr\'s commit once more, and if it still finds problems the user decides'}. Then run the tests.`
     : r.look
     ? `Fix what the report above shows, keeping your ticket's work and what is on ${base}. A real browser can't start in your session: go by the report, by what the`
       + ' app prints when you start it, and by what its server answers (curl). Then run the tests.'
@@ -188,7 +188,7 @@ export function fixTestsText(o: { t: Ticket; base: string; failed: Failed; launc
     + `1. Leave your code and your tests as they are. Don't move these tests, and don't wrap them in or call them from another test runner to get them seen.\n`
     + `2. Call report_blocked and say which folder HQ's test command doesn't run. Then end your turn. HQ tells you when its test command has changed: run it `
     + `then, and call open_pr again with the same title and body${again(t)}`
-  return `${intro}HQ: ${what}\n\n${r.unproven || r.look || r.review ? r.output : failReport(r, 4000)}\n\n`
+  return `${intro}HQ: ${what}\n\n${r.unproven || r.look || r.review ? r.output : printed(failReport(r, 4000))}\n\n`
     + `Fix it now, in your worktree:\n${steps.map((x, i) => `${i + 1}. ${x}`).join('\n')}\nIf you can't fix it from this ticket, call report_blocked and say why.`
 }
 

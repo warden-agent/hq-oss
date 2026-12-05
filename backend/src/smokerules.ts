@@ -12,6 +12,39 @@ export type PageSeen = { path: string; title: string; text: number; things: numb
  *  couldn't look at all (a port the app always uses is taken, the browser didn't start): nothing about the code. */
 export type Seen = { kind: 'looked'; pages: PageSeen[]; ms: number; moved?: MovedPort[] } | { kind: 'no_start'; why: string; output: string; moved?: MovedPort[] }
   | { kind: 'skipped'; why: string }
+/** What HQ's look runner said it saw (smokerun.mjs, over its own stdout: resultline.mjs), as HQ takes it, or null when it isn't a look's result. Checked here
+ *  all the same, as it is put into words for the user and a ticket's engineer (Bug 501): every word cut to the runner's own limits, every number whole and
+ *  not negative, at most the runner's own number of each list, and nothing else kept. */
+export function seenOf(v: unknown): Seen | null {
+  const o = v && typeof v === 'object' && !Array.isArray(v) ? v as Record<string, unknown> : null; if (!o) return null
+  const str = (x: unknown, n: number): string | null => typeof x === 'string' ? x.slice(0, n) : null
+  const num = (x: unknown): number | null => Number.isSafeInteger(x) && (x as number) >= 0 ? x as number : null
+  const list = <T>(x: unknown, n: number, f: (y: unknown) => T | null): T[] | null => {
+    if (!Array.isArray(x)) return null; const out = x.slice(0, n).map(f); return out.every((y) => y !== null) ? out as T[] : null
+  }
+  const rec = (x: unknown): Record<string, unknown> => x && typeof x === 'object' && !Array.isArray(x) ? x as Record<string, unknown> : {}
+  if (o.kind === 'skipped' || o.kind === 'no_start') {
+    const why = str(o.why, 300); if (!why) return null
+    if (o.kind === 'skipped') return { kind: 'skipped', why }
+    const output = o.output == null ? '' : str(o.output, 3000); return output === null ? null : { kind: 'no_start', why, output }
+  }
+  if (o.kind !== 'looked') return null
+  const words = (x: unknown) => str(x, 300)
+  const page = (x: unknown): PageSeen | null => {
+    const p = rec(x), path = str(p.path, 300), title = str(p.title, 100), text = num(p.text), things = num(p.things)
+    const logged = list(p.console, 10, words), errors = list(p.errors, 10, words), outside = list(p.outside, 10, words)
+    const failed = list(p.failed, 10, (y) => { const f = rec(y), url = str(f.url, 300), why = str(f.why, 200); return url !== null && why !== null ? { url, why } : null })
+    const bad = list(p.bad, 10, (y) => {
+      const b = rec(y), url = str(b.url, 300), method = typeof b.method === 'string' && /^[A-Z]{1,12}$/.test(b.method) ? b.method : null
+      return Number.isInteger(b.status) && (b.status as number) >= 100 && (b.status as number) <= 599 && method && url !== null ? { status: b.status as number, method, url } : null
+    })
+    const load = p.load === undefined ? undefined : str(p.load, 300)
+    if (path === null || title === null || text === null || things === null || !logged || !errors || !outside || !failed || !bad || load === null) return null
+    return { path, title, text, things, console: logged, errors, failed, bad, outside, ...(load !== undefined ? { load } : {}) }
+  }
+  const pages = list(o.pages, 50, page), ms = num(o.ms)
+  return pages && ms !== null ? { kind: 'looked', pages, ms } : null
+}
 /** Bug 374: a port the project hard-wires that was in use when HQ tested, so HQ ran its own copy of the app on another (testports.ts). `by`: who had it;
  *  `fix`: what the user can do to free it. */
 export type MovedPort = { part: string; from: number; to: number; by: string; fix?: string }

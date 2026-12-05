@@ -8,6 +8,7 @@
 // its simple commands, and each has to be one of the test command's own or a plain one that Claude Code has no reason to refuse.
 // Pure, so it's unit-tested (refused.test.ts); auto.ts sawTestCmd acts on it.
 import path from 'node:path'
+import { oddName, partCmd } from './cmdfolder.ts'
 
 /** Claude Code's words when it won't run a command in a worktree session: the hook's `error` starts with them on 2.1.300 and on 2.1.322
  *  (all 101 in the live log on 2026-11-15, and a spike on 2.1.322). A command that ran and failed says "Exit code N" instead. */
@@ -53,13 +54,13 @@ function plain(c: string, worktree: string | null): boolean {
   return cd ? !!worktree && path.resolve(cd[1] ?? cd[2] ?? cd[3]!) === path.resolve(worktree) : SAFE.test(rest)
 }
 /** Is `c` the test command's own command `p`, give or take what engineers add: plain options (`--test-force-exit`, `--test-timeout=120000`),
- *  plain settings in front (`CI=1`), and `timeout 540`? */
+ *  plain settings in front (`CI=1`), and `timeout 540`? Bug 500: and the `--` before options for an npm script (`npm test -- --reporter=dot`). */
 export function same(c: string[], p: string[]): boolean {
   let i = 0
   for (let k = 0; k < c.length; k++) {
     if (i < p.length && c[k] === p[i]) i++
     else if (c[k] === 'timeout' && /^\d+[smh]?$/.test(c[k + 1] ?? '')) k++
-    else if (!OPTION.test(c[k]!) && !SETS.test(c[k]!)) return false
+    else if (c[k] !== '--' && !OPTION.test(c[k]!) && !SETS.test(c[k]!)) return false
   }
   return i === p.length
 }
@@ -94,14 +95,17 @@ function placed(line: string, worktree: string | null, known: Set<string> | null
  *    (in a project split into folders, each folder's tests).
  *  Bug 404: a command counts only in the folder it runs in in the test command, and a `cd` is no command of it: `cd "web"` runs no tests, and
  *  Claude Code doesn't refuse a `cd` into the worktree's own folders. So `(cd "web" && echo hi)` is none of `(cd "web" && npm test)`. */
-export function testCmdParts(line: string, testCmd: string, worktree: string | null):
+export function testCmdParts(line: string, testCmd: string, worktree: string | null, ran = false):
   { whole: boolean; hard: number; hardInCmd: number; need: number; needInCmd: number } | null {
   const all = placed(testCmd, worktree, null), parts = all.filter((p) => !p.cd), known = new Set(all.filter((p) => p.cd).map((p) => cdBare(p.c)))
   const hard = parts.map((p) => !plain(p.c, worktree)), need = parts.map((p, i) => hard[i]! || p.dir !== ''), seen = new Set<number>()
+  // Bug 499 (`ran`): the line ran whole, so what else is in it doesn't matter, nor does a `cd` HQ can't place (what follows it is in no folder of the
+  // command's); but a here-document's lines aren't commands, and they would look like some here
+  if (ran && /<</.test(line)) return null
   for (const x of placed(line, worktree, known)) {
-    if (x.cd) { if (x.dir === null) return null; continue }
+    if (x.cd) { if (x.dir === null && !ran) return null; continue }
     const i = parts.findIndex((p) => p.dir === x.dir && same(x.c.split(' '), p.c.split(' ')))
-    if (i >= 0) seen.add(i); else if (!plain(x.c, worktree)) return null
+    if (i >= 0) seen.add(i); else if (!ran && !plain(x.c, worktree)) return null
   }
   if (!seen.size) return null
   const count = (of: boolean[]): number => [...seen].filter((i) => of[i]).length
@@ -117,6 +121,16 @@ export const refusedTestCmd = (line: string, testCmd: string, worktree: string |
  *  ran at all was let through whole; a build before the tests may be left out). */
 export const ranTestCmd = (line: string, testCmd: string, worktree: string | null): boolean => {
   const m = testCmdParts(line, testCmd, worktree); return !!m && (m.whole || (m.needInCmd > 0 && m.need === m.needInCmd))
+}
+/** Bug 499: did a test steps helper's Bash `line` (one that ran: Claude Code let all of it through) run the part `test` of the folder `dir`, so an
+ *  engineer's session can too? Read as an engineer's run of the test command is (testCmdParts): the part as HQ runs it, `(cd "dir" && test)`, or the command
+ *  alone, as a helper runs it once its session is in that folder; spacing, a line break, `2>&1 | tail`, options it adds and other commands in the line
+ *  aside (real helpers' lines, 2026-12-03: `cd backend && uv venv … && .venv/bin/python -m pytest -v 2>&1 | tail -8; git status --short`). Not a mention
+ *  of it (`echo "npm test"`, a commit message, a here-document): it was a substring match. A `cd` by the worktree's full path counts as one from its top. */
+export function ranPart(line: string, dir: string, test: string, worktree: string): boolean {
+  if (dir !== '.' && oddName(dir)) return false // Bug 502: a folder HQ puts in no command (cmdfolder.ts) has no part to run
+  const own = line.split(`${worktree}/`).join(''), part = partCmd(dir, test)
+  return [part, test].some((cmd) => !!testCmdParts(own, cmd, worktree, true)?.whole)
 }
 /** Bug 213: the commands of a Bash line that come after its last command of the test command's (as `commands` splits it, pipes included), so
  *  `npm test && sed -i … && git commit` gives the sed and the commit. Empty: the line ends with the test command, or HQ can't place it.

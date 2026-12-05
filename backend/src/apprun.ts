@@ -479,10 +479,11 @@ export function runScript(o: { cwd: string; node: string; supervisor: string; sp
     `exec ${shq(o.node)} ${shq(o.supervisor)} ${shq(o.spec)}`].join('\n') + '\n'
 }
 
-/** Loopback ports the app printed (`http://localhost:5173/`), for apps such as Vite that pick their own port. */
-export function printedPorts(text: string): number[] {
+/** Loopback ports the app printed (`http://localhost:5173/`), for apps such as Vite that pick their own port. Bug 526: never one of `hq`'s (HQ's own
+ *  servers: an app that prints HQ's address isn't serving its page there). */
+export function printedPorts(text: string, hq: number[] = []): number[] {
   const ports = [...text.replace(/\x1b\[[0-9;?]*[a-zA-Z]/g, '').matchAll(/https?:\/\/(?:localhost|127\.0\.0\.1|\[::1\]):(\d{2,5})/g)].map((m) => Number(m[1]))
-  return [...new Set(ports)].filter((p) => p > 0 && p < 65536)
+  return [...new Set(ports)].filter((p) => p > 0 && p < 65536 && !hq.includes(p))
 }
 
 /** The reply's headers (a getter, names in lower case) when something answers HTTP at http://localhost:`port`/ within `ms`, else null. node:http, not

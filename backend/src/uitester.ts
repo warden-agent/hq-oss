@@ -36,7 +36,10 @@ import {
   type Scenario, type ScenarioResult, type Step, type UiTest,
 } from './uitesterrules.ts'
 import type { Criterion } from './criteria.ts'
-import { shq } from './util.ts'
+import { asObject, asPort, isPort, shq } from './util.ts'
+import { copyPlain, ownFolder, plainUnder, readPlain, writePlain } from './safefs.mjs'
+import { scrub, scrubDeep } from './secrets.ts'
+import { CONTROL_HEADER, newKey, resultReader, type ResultReader } from './resultline.mjs'
 
 const HOST = path.join(import.meta.dirname, 'uitesthost.mjs'), TOOLS = path.join(import.meta.dirname, 'uitestmcp.mjs'), RELAY = path.join(import.meta.dirname, 'uitestbrowser.mjs')
 /** The browser relay's socket, in the browser's own folder (short: a socket's path may be 104 bytes at most). The scenario tools ask on it. */
@@ -45,13 +48,19 @@ const require = createRequire(import.meta.url)
 const MCP_CLI = (): string => path.join(path.dirname(require.resolve('@playwright/mcp/package.json')), 'cli.js')
 const sdk = (): string => { const p = require.resolve('@modelcontextprotocol/sdk/server/mcp.js'), at = '@modelcontextprotocol/sdk'; return p.slice(0, p.indexOf(at) + at.length) }
 const zod = (): string => path.dirname(require.resolve('zod'))
-/** HQ's scenario tools as Claude Code starts them (uitestmcp.mjs): where HQ's own packages are, the host's port, and the browser relay's socket. */
-const toolsArgs = (o: { ctrl: number; ask?: string; askMs?: number }): string[] => [TOOLS, JSON.stringify({ sdk: sdk(), zod: zod(), ...o })]
+/** HQ's scenario tools as Claude Code starts them (uitestmcp.mjs): where HQ's own packages are, the host's port, the file with the run's control token in it
+ *  (Bug 516: its path, never the token: sandboxed code can read another process's command line), the session's scenarios, and the browser relay's socket. */
+const toolsArgs = (o: { ctrl: number; header: string; ids?: string[]; ask?: string; askMs?: number }): string[] =>
+  [TOOLS, JSON.stringify({ sdk: sdk(), zod: zod(), ...o, ctrl: asPort(o.ctrl, 'the tester\'s host') })]
 /** A session's time limit, and the whole run's (the host and the app go with it). */
 const SESSION_MS = (Number(process.env.HQ_UITEST_SESSION_S) || 900) * 1000, HOST_START_MS = 120_000, SEED_MS = 120_000, BUILD_MS = 10 * 60_000
 /** The browser's own folder: short, because the browser's sockets go in it and a socket's path may be 104 bytes at most. Named by the backend's pid, so a
  *  later backend can sweep a dead one's (sweepUiTmp). */
 const TMP_ROOT = '/private/tmp', TMP_PREFIX = 'hq-ut-'
+/** Bug 538: a run's browser folders, made new for each run: the owner's only (mkdtemp, 0700), and in no folder a sandboxed test run may write (Bug 498).
+ *  So the browser's config file (browserServer) is HQ's alone until the browser tools read it, once, as they start: a file there may set what no flag
+ *  does (an init script, a server port), while a flag beats the file on what both set (checked on Playwright MCP 0.0.86). */
+const browserRoot = (): string => fs.mkdtempSync(path.join(TMP_ROOT, `${TMP_PREFIX}${process.pid}-`))
 
 export type RunInput = { repoPath: string; repoId: string; runId: string; sha: string; plan: LookPlan; gen: Owner;
   tickets: { key: string; title: string; criteria: Criterion[] }[]; retry?: Retry[]
@@ -120,17 +129,18 @@ export async function runUiTest(o: RunInput): Promise<UiTest | 'stopped'> {
     fs.writeFileSync(path.join(dir, 'plan.json'), JSON.stringify(scenarios, null, 1))
 
     // 2–4. The app, and the scenarios in batches
-    const out = path.join(wt, '.hq-uitest'), hostStop = new AbortController(), stop = () => hostStop.abort(); signal.addEventListener('abort', stop)
-    const rec = recordingFor(o.repoId, wt, plan) // the project's test setup: with one, the app runs under HQ's recorder
-    const spec = { ...appSpec(wt, plan), out, budget: BUDGET, looks: LOOK_TOOLS, shots: ['take_screenshot'], onElement: ON_ELEMENT, ...('record' in rec ? { record: rec.record } : {}) }
+    const out = hostFolder(wt), hostStop = new AbortController(), stop = () => hostStop.abort(); signal.addEventListener('abort', stop)
+    const rec = recordingFor(o.repoId, wt, plan, o.ticketId) // the project's test setup (a ticket's check: with its change): with one, the app runs under HQ's recorder
+    const spec = { ...appSpec(wt, plan), out, ids: scenarios.map((s) => s.id), budget: BUDGET, looks: LOOK_TOOLS, shots: ['take_screenshot'], onElement: ON_ELEMENT,
+      ...('record' in rec ? { record: rec.record } : {}) }
     const sessions = Math.ceil(scenarios.length / PER_SESSION) // the host's time limit: every session's, and the app's start
     // Under the recorder the start is the setup's: its seed command first, and a production build when it has one (the recorder's own limits for each)
     const startMs = HOST_START_MS + ('record' in rec ? SEED_MS + (rec.record.parts.some((x) => x.build) ? BUILD_MS : 0) : 0)
-    const host = runSandboxed(wt, `exec ${shq(process.execPath)} ${shq(HOST)} ${shq(JSON.stringify(spec))}`,
-      { network: false, timeoutMs: SESSION_MS * sessions + startMs, signal: hostStop.signal, block: blocked(plan) })
-    const tmp = fs.mkdtempSync(path.join(TMP_ROOT, `${TMP_PREFIX}${process.pid}-`))
+    const said = hostWords(), header = controlHeader(dir, said.token), host = runSandboxed(wt, `exec ${shq(process.execPath)} ${shq(HOST)} ${shq(JSON.stringify(spec))}`,
+      { network: false, timeoutMs: SESSION_MS * sessions + startMs, signal: hostStop.signal, block: blocked(plan), input: said.input, onStdout: said.take })
+    const tmp = browserRoot()
     try {
-      const up = await hostUp(out, signal, startMs)
+      const up = await hostUp(said, signal, startMs)
       if (up === 'stopped') return 'stopped'
       if (!up.started) return paid(startWhy(up.why ?? 'the app didn\'t start', plan))
       const origin = `http://localhost:${up.port}`, results: ScenarioResult[] = []
@@ -139,21 +149,22 @@ export async function runUiTest(o: RunInput): Promise<UiTest | 'stopped'> {
       for (let i = 0, n = 0; i < scenarios.length; i += PER_SESSION, n++) {
         const batch = scenarios.slice(i, i + PER_SESSION), b = path.join(tmp, `b${n}`)
         for (const d of ['empty', 'home', 'out']) fs.mkdirSync(path.join(b, d), { recursive: true })
-        const scenarioTools = { type: 'stdio', command: process.execPath, args: toolsArgs({ ctrl: up.ctrl, ask: askSocket(b) }) }
+        const scenarioTools = { type: 'stdio', command: process.execPath, args: toolsArgs({ ctrl: up.ctrl, header, ids: batch.map((s) => s.id), ask: askSocket(b) }) }
         const mcp = { browser: browserServer(b, up.port, o.repoPath, exe), uitest: scenarioTools }
-        const c = await call({ args: [...testerFlags({ model, mcp, ctrl: up.ctrl }), ...PLAIN, '--system-prompt', TESTER_SYSTEM], cwd: path.join(b, 'empty'),
+        const c = await call({ args: [...testerFlags({ model, mcp, ctrl: up.ctrl, header }), ...PLAIN, '--system-prompt', TESTER_SYSTEM], cwd: path.join(b, 'empty'),
           prompt: testerPrompt({ map, news: news.lines, scenarios: batch, budget: BUDGET, onlyNew }), signal, timeoutMs: SESSION_MS })
         if (c.kind === 'stopped' || signal.aborted) return 'stopped'
         // A session that ended mid-scenario (its time limit, an API error, or it simply stopped) leaves it open: it's written as it stands, and the next
         // session's first scenario can begin
-        await fetch(`http://127.0.0.1:${up.ctrl}/close`, { method: 'POST', body: '{}', signal: AbortSignal.timeout(10_000) }).catch(() => {})
+        await closeSession(up.ctrl, said, signal)
+        if (signal.aborted) return 'stopped'
         if (c.kind === 'result') { tokens += c.tokens; cost += c.r.total_cost_usd ?? 0 }
         // The host couldn't reset the app for a scenario and told the tester to stop: that's why the rest weren't run, not the session's end (Bug 170)
-        const reset = resetFailed(out)
+        const reset = resetFailed(said)
         for (const s of batch) {
-          const res = resultOf(s, out, origin, news.ids, reset ? `HQ couldn't reset the app: ${reset}`
+          const res = resultOf(s, said, origin, news.ids, reset ? `HQ couldn't reset the app: ${reset}`
             : c.kind === 'error' ? `the session ended early (${c.why})` : 'the session ended before it')
-          if (setup && res.outcome !== 'not_run' && keepRecording(path.join(out, 'rec', s.id), path.join(dir, `${s.id}.rec`), path.join(b, 'out'), setup, s, ranOf(s, out, origin))) {
+          if (setup && res.outcome !== 'not_run' && keepRecording(path.join(out, 'rec', s.id), path.join(dir, `${s.id}.rec`), path.join(b, 'out'), setup, s, ranOf(s, said, origin), wt)) {
             res.recording = recordingId(o.runId, s.id)
           }
           results.push(res); fs.writeFileSync(path.join(dir, `${s.id}.json`), JSON.stringify(res, null, 1))
@@ -167,7 +178,7 @@ export async function runUiTest(o: RunInput): Promise<UiTest | 'stopped'> {
           ...(x.scenario.criteria?.length ? { criteria: x.scenario.criteria } : {}) })) }
     } finally {
       signal.removeEventListener('abort', stop); stop(); await host
-      fs.rmSync(tmp, { recursive: true, force: true })
+      fs.rmSync(tmp, { recursive: true, force: true }); fs.rmSync(header, { force: true })
     }
   })
   return r
@@ -178,8 +189,10 @@ export async function runUiTest(o: RunInput): Promise<UiTest | 'stopped'> {
  *  its own (`b`), told the app's address as the one origin it may ask for. Its Chromium may open that port even when it's one browsers refuse (6000, Bug
  *  433): a flag Playwright MCP takes only from a config file, written in `b`. */
 function browserServer(b: string, port: number, project: string, exe: string): { type: 'stdio'; command: string; args: string[] } {
+  asPort(port, 'the app') // Bug 486: it goes into the browser's flags and config, and its sandbox profile (browserProfile checks it there too)
   const env = { HOME: path.join(b, 'home'), TMPDIR: b, PATH: process.env.PATH ?? '/usr/bin:/bin', LANG: process.env.LANG ?? 'en_US.UTF-8' }
-  const config = path.join(b, 'browser.json'); fs.writeFileSync(config, JSON.stringify({ browser: { launchOptions: { args: [`--explicitly-allowed-ports=${port}`] } } }))
+  // Bug 498: `b` is in a folder HQ just made that no sandboxed run may write (testrun.ts runWrites); never through a link all the same
+  const config = path.join(b, 'browser.json'); writePlain(config, JSON.stringify({ browser: { launchOptions: { args: [`--explicitly-allowed-ports=${port}`] } } }))
   const flags = ['--headless', '--isolated', '--browser', 'chromium', '--executable-path', exe, '--no-sandbox', '--output-dir', path.join(b, 'out'), '--config', config,
     '--viewport-size', '1280x800', '--allowed-origins', `http://localhost:${port}`, '--block-service-workers', '--image-responses', 'allow']
   const run = `cd ${shq(path.join(b, 'empty'))} && exec ${[process.execPath, RELAY, askSocket(b), process.execPath, MCP_CLI(), ...flags].map(shq).join(' ')}`
@@ -190,41 +203,41 @@ function browserServer(b: string, port: number, project: string, exe: string): {
 
 type Up = { started: boolean; why?: string; ctrl: number; port: number; recorded?: boolean; unrecorded?: string }
 /** Keeps a scenario's recording in HQ's folder: the recorder's logs as the host left them (`from`, in the checkout, which goes), the page's console errors
- *  from the browser tools' own log (`browserOut`), and the timeline built from them. False when there is nothing to keep. */
-function keepRecording(from: string, to: string, browserOut: string, setup: TestSetup, s: Scenario, ran: Map<number, string> = new Map()): boolean {
+ *  from the browser tools' own log (`browserOut`), and the timeline built from them. False when there is nothing to keep. Sandboxed code wrote `from`: only
+ *  its plain files and folders are kept, and only when no folder between `under` (the checkout) and it is a link (Bug 484). */
+function keepRecording(from: string, to: string, browserOut: string, setup: TestSetup, s: Scenario, ran: Map<number, string> = new Map(), under = from): boolean {
   try {
-    if (!fs.existsSync(path.join(from, 'actions.jsonl'))) return false
-    fs.rmSync(to, { recursive: true, force: true }); fs.cpSync(from, to, { recursive: true })
+    if (!plainUnder(under, path.join(from, 'actions.jsonl'))) return false
+    fs.rmSync(to, { recursive: true, force: true }); copyPlain(from, to, { under })
     // Each action under the name of what the browser ran for it ("click button Add"), which the host couldn't know when it stamped the action's start
     if (ran.size) {
-      const marks = fs.readFileSync(path.join(to, 'actions.jsonl'), 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l) as { label: string; action: number })
-      fs.writeFileSync(path.join(to, 'actions.jsonl'), marks.map((m) => `${JSON.stringify(m.label === 'reset' ? m : { ...m, label: ran.get(m.action) ?? m.label })}\n`).join(''))
+      const marks = readPlain(path.join(to, 'actions.jsonl')).split('\n').filter(Boolean).map((l) => JSON.parse(l) as { label: string; action: number })
+      writePlain(path.join(to, 'actions.jsonl'), marks.map((m) => `${JSON.stringify(m.label === 'reset' ? m : { ...m, label: scrub(ran.get(m.action) ?? m.label) })}\n`).join('')) // Bug 505
     }
     const seen = consoleErrors(path.join(to, 'console-refs.jsonl'), browserOut)
-    if (seen.length) fs.appendFileSync(path.join(to, 'browser.jsonl'), seen.map((x) => `${JSON.stringify(x)}\n`).join(''))
+    if (seen.length) writePlain(path.join(to, 'browser.jsonl'), seen.map((x) => `${JSON.stringify(scrubDeep(x))}\n`).join(''), { append: true })
     buildTimeline(to, { endpoints: setup.endpoints, limits: setup.limits, name: `${s.id} ${s.title}` })
     return true
   } catch { return false }
 }
 /** What the browser ran for each recorded action of a scenario, by the action's number, in a few words: from the host's log, where each step has the
  *  recorder's number for it and the browser tool's answer with the code it ran. */
-function ranOf(s: Scenario, out: string, origin: string): Map<number, string> {
-  const ran = new Map<number, string>()
-  try {
-    const k = JSON.parse(fs.readFileSync(path.join(out, `${s.id}.json`), 'utf8')) as { log: (Logged & { action?: number })[] }
-    for (const e of k.log) { const steps = e.ok && e.action ? stepsOf(e.answer, origin) : []; if (steps.length) ran.set(e.action!, steps.map(stepWords).join(', then ').slice(0, 200)) }
-  } catch { /* never begun */ }
+function ranOf(s: Scenario, said: Said, origin: string): Map<number, string> {
+  const ran = new Map<number, string>(), k = keptOf(said.reader.last(`scenario/${s.id}`))
+  for (const e of k?.log ?? []) { const steps = e.ok && e.action ? stepsOf(e.answer, origin) : []; if (steps.length) ran.set(e.action!, steps.map(stepWords).join(', then ').slice(0, 200)) }
   return ran
 }
 /** The console errors the browser tools wrote down for a scenario. The host noted which lines of the tools' console log each step added (uitesthost.mjs);
- *  the log itself is in the browser's own folder, which only HQ reads. Its lines, as Playwright MCP 0.0.84 writes them (looked at for real, 2026-11-17):
+ *  the log itself is in the browser's own folder, which only HQ reads: a file named there by anything but its own name (`../x`) is not read
+ *  (Bug 484). Its lines, as Playwright MCP 0.0.84 writes them (looked at for real, 2026-11-17):
  *  `[  1234ms] [ERROR] text @ http://…:12` for console.error, `[  1240ms] TypeError: …` for an uncaught error. */
 function consoleErrors(refs: string, browserOut: string): { at: number; kind: 'console'; text: string; action: number | null }[] {
   let lines: { at: number; file: string; from: number; to: number; action: number | null }[] = []
-  try { lines = fs.readFileSync(refs, 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l)) } catch { return [] }
+  try { lines = readPlain(refs).split('\n').filter(Boolean).map((l) => JSON.parse(l)) } catch { return [] }
   const out: { at: number; kind: 'console'; text: string; action: number | null }[] = [], logs = new Map<string, string[]>()
   for (const r of lines) {
-    if (!logs.has(r.file)) { try { logs.set(r.file, fs.readFileSync(path.join(browserOut, r.file), 'utf8').split('\n')) } catch { logs.set(r.file, []) } }
+    if (typeof r.file !== 'string' || !r.file || path.basename(r.file) !== r.file || r.file === '..') continue
+    if (!logs.has(r.file)) { try { logs.set(r.file, readPlain(path.join(browserOut, r.file)).split('\n')) } catch { logs.set(r.file, []) } }
     for (const l of logs.get(r.file)!.slice(r.from - 1, r.to)) {
       // console.error says [ERROR]; an uncaught error has no level, and its stack follows on lines of their own. A failed request is the API row's to tell
       const m = /^\[\s*\d+ms\] (?:\[([A-Z]+)\] )?(.*)$/.exec(l); if (!m || (m[1] && m[1] !== 'ERROR') || /^Failed to load resource/.test(m[2]!)) continue
@@ -233,28 +246,78 @@ function consoleErrors(refs: string, browserOut: string): { at: number; kind: 'c
   }
   return out
 }
+/** The host's folder in the checkout `wt`, emptied before the host starts (Bug 486): what is there now came from the commit under test or its installs, never
+ *  from this run's host. A link there is removed, not followed (rmSync doesn't follow links); the host makes its own. */
+function hostFolder(wt: string): string {
+  const out = path.join(wt, '.hq-uitest'); fs.rmSync(out, { recursive: true, force: true }); return out
+}
+/** What the host tells HQ (uitesthost.mjs `tell`): signed lines of its own stdout (resultline.mjs), which nothing it starts can write to, with a key it reads
+ *  on its stdin. Never a file in the checkout, which the commit under test, its installs and the app can all write (Bugs 486, 501). `input`: for its stdin,
+ *  the key and the run's control token (Bug 516: what every call to the host shows, which the app beside it never sees); `take` gets its stdout as it
+ *  comes; `first` is its first word ('up'); `reader` has the rest: each scenario as it ended, a reset that failed. */
+type Said = { key: string; token: string; input: string; take: (s: string) => void; first: () => unknown; reader: ResultReader }
+function hostWords(): Said {
+  const key = newKey(), token = newKey(), reader = resultReader(key)
+  return { key, token, input: `${key}\n${token}\n`, take: reader.feed, first: () => reader.last('up'), reader }
+}
+/** Bug 516: the run's control token, as the header line its callers outside the sandbox send (the tester's hooks with `curl -H @<file>`, its scenario tools),
+ *  in a file of the owner's only in `dir`, HQ's own folder for the run, which no sandboxed run or browser of HQ's can read (testrun.ts hiddenPaths: all of
+ *  HQ's home). Not on a command line nor in an environment, which sandboxed code can read of another process. Removed as the run ends. */
+function controlHeader(dir: string, token: string): string {
+  const f = path.join(dir, 'control-header'); fs.rmSync(f, { force: true }); fs.writeFileSync(f, `${CONTROL_HEADER}: ${token}\n`, { mode: 0o600, flag: 'wx' }); return f
+}
+/** A session is over: the host tells HQ a scenario it left open (POST /close), answering how many lines it has said, and HQ reads that many before it reads
+ *  what the session left. Stdout and the answer come on two channels, either first. A host that doesn't answer, or says less, is waited for no longer. */
+async function closeSession(ctrl: number, said: Said, signal: AbortSignal): Promise<void> {
+  const r = await fetch(`http://127.0.0.1:${asPort(ctrl, 'the tester\'s host')}/close`, { method: 'POST', body: '{}', headers: { [CONTROL_HEADER]: said.token },
+    signal: AbortSignal.timeout(10_000) })
+    .then((x) => x.json() as Promise<unknown>).catch(() => null)
+  const n = asObject(r).said; if (!Number.isSafeInteger(n)) return
+  for (const t0 = Date.now(); said.reader.count() < (n as number) && Date.now() - t0 < 10_000 && !signal.aborted;) await new Promise((x) => setTimeout(x, 20))
+}
 /** Waits for the host to say the app is up (or why not). */
-async function hostUp(out: string, signal: AbortSignal, limit: number): Promise<Up | 'stopped'> {
+async function hostUp(said: { first: () => unknown }, signal: AbortSignal, limit: number): Promise<Up | 'stopped'> {
   for (const t0 = Date.now(); Date.now() - t0 < limit;) {
     if (signal.aborted) return 'stopped'
-    try { return JSON.parse(fs.readFileSync(path.join(out, 'host.json'), 'utf8')) as Up } catch { /* not yet */ }
+    if (said.first() !== undefined) return upOf(said.first())
     await new Promise((r) => setTimeout(r, 200))
   }
   return { started: false, why: `the app wasn't up within ${Math.round(limit / 1000)} s`, ctrl: 0, port: 0 }
 }
-
-/** Why the host's last reset failed in a session (uitesthost.mjs), if one did; read once, so the next session starts with none. */
-function resetFailed(out: string): string | null {
-  const f = path.join(out, 'reset-failed.json')
-  try { return String((JSON.parse(fs.readFileSync(f, 'utf8')) as { why?: unknown }).why ?? 'no reason given') } catch { return null } finally { fs.rmSync(f, { force: true }) }
+/** What the host said, as HQ takes it, checked all the same where it is used: the two ports must be whole numbers in range, or the start counts as failed,
+ *  and the words are kept as words (Bug 486). The host itself always gives both. */
+function upOf(said: unknown): Up {
+  const o = asObject(said), words = (v: unknown): string | undefined => (typeof v === 'string' && v ? v.slice(0, 500) : undefined)
+  if (o.started !== true) return { started: false, why: words(o.why), ctrl: 0, port: 0 }
+  if (!isPort(o.ctrl) || !isPort(o.port)) return { started: false, why: 'the tester\'s host gave HQ an address it can\'t use', ctrl: 0, port: 0 }
+  const unrecorded = words(o.unrecorded)
+  return { started: true, ctrl: o.ctrl, port: o.port, recorded: o.recorded === true, ...(unrecorded ? { unrecorded } : {}) }
 }
 
-type Logged = { at: number; ms: number; tool: string; input: unknown; ok: boolean; answer: string }
-type Kept = { id: string; log: Logged[]; report: unknown }
+/** Why the host's last reset failed in a session (uitesthost.mjs), if one did; taken once, so the next session starts with none. */
+function resetFailed(said: Said): string | null {
+  const r = said.reader.pop('reset-failed'); if (r === undefined) return null
+  const why = asObject(r).why; return typeof why === 'string' && why ? why.slice(0, 300) : 'no reason given'
+}
+
+type Logged = { at: number; ms: number; tool: string; ok: boolean; answer: string; action?: number }
+type Kept = { log: Logged[]; report: unknown }
+/** A scenario as the host told it (uitesthost.mjs `write`), as HQ takes it, or null when it isn't one: each step's time, tool, outcome and the browser's answer
+ *  of the right kinds and lengths (Bug 501: they are put into words and steps), and the tester's report, which keepReport checks. Nothing else is kept. */
+function keptOf(v: unknown): Kept | null {
+  const o = asObject(v); if (!Array.isArray(o.log) || o.log.length > 500) return null
+  const whole = (x: unknown): x is number => Number.isSafeInteger(x) && (x as number) >= 0
+  const log = o.log.map((y): Logged | null => {
+    const e = asObject(y)
+    if (!whole(e.at) || !whole(e.ms) || typeof e.tool !== 'string' || typeof e.ok !== 'boolean' || typeof e.answer !== 'string') return null
+    return { at: e.at, ms: e.ms, tool: e.tool.slice(0, 60), ok: e.ok, answer: e.answer.slice(0, 12_000), ...(whole(e.action) && e.action > 0 ? { action: e.action } : {}) }
+  })
+  return log.every((e) => e) ? { log: log as Logged[], report: o.report ?? null } : null
+}
 /** A scenario as the host recorded it: its steps from the code the browser ran, its log, and what of the tester's report HQ keeps. `notRun`: why, when the
  *  host has nothing for it. */
-function resultOf(s: Scenario, out: string, origin: string, ids: string[], notRun: string): ScenarioResult {
-  let k: Kept | null = null; try { k = JSON.parse(fs.readFileSync(path.join(out, `${s.id}.json`), 'utf8')) as Kept } catch { /* never begun */ }
+function resultOf(s: Scenario, said: Said, origin: string, ids: string[], notRun: string): ScenarioResult {
+  const k = keptOf(said.reader.last(`scenario/${s.id}`))
   if (!k) return { scenario: s, outcome: 'not_run', why: notRun, steps: [], log: [], findings: [], notes: [], recording: null }
   const per = k.log.map((e) => (e.ok ? stepsOf(e.answer, origin) : []))
   const acts: Step[][] = [], pages: { after: number; text: string }[] = []
@@ -275,8 +338,10 @@ export function sweepUiTmp(): string[] {
   for (const d of fs.readdirSync(TMP_ROOT)) {
     const pid = Number(new RegExp(`^${TMP_PREFIX}(\\d+)-`).exec(d)?.[1]); if (!pid || pid === process.pid) continue
     try { process.kill(pid, 0); continue } catch (e) { if ((e as NodeJS.ErrnoException).code === 'EPERM') continue }
+    if (!ownFolder(path.join(TMP_ROOT, d))) continue // Bug 526: /tmp is everyone's
     try { fs.rmSync(path.join(TMP_ROOT, d), { recursive: true, force: true }); gone.push(d) } catch { /* next start */ }
   }
   return gone
 }
-export const _forTests = { resultOf, browserServer, consoleErrors, keepRecording, ranOf, resetFailed, askSocket, toolsArgs }
+export const _forTests = { resultOf, browserServer, browserRoot, consoleErrors, keepRecording, ranOf, resetFailed, askSocket, toolsArgs, hostFolder, hostWords, hostUp, closeSession, keptOf,
+  controlHeader }

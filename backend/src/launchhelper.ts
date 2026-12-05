@@ -7,6 +7,7 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import { emit } from './events.ts'
+import { scrub } from './secrets.ts'
 import { attention, resolveKind } from './attention.ts'
 import { getFeature, getRepo, getTicket, notClearing, type Repo, type Ticket } from './records.ts'
 import { tryable } from './trydata.ts'
@@ -26,6 +27,7 @@ import { readSetup } from './testsetupstore.ts'
 import { readSteps } from './teststepsstore.ts'
 import { j, sleep } from './util.ts'
 import * as tmux from './tmux.ts'
+import { HQ_FOLDERS } from './names.ts'
 
 /** Saves a helper gets before HQ gives up (a save that fails the recipe check doesn't count). */
 export const MAX_SAVES = 4
@@ -104,7 +106,7 @@ const picking = new Set<number>()
 async function withPorts(repo: Repo, why: 'first' | 'fix', cur: ReturnType<typeof row>, output: string, tk: (Ticket & { worktree_path: string }) | undefined,
   reason: Refusal | null, ports: number[]): Promise<ReturnType<typeof previewView>> {
   const repoId = repo.id
-  const name = `launch-${Date.now().toString(36)}`, wt = path.join(repo.path, '.claude', 'worktrees', name)
+  const name = `${HQ_FOLDERS.launch}${Date.now().toString(36)}`, wt = path.join(repo.path, '.claude', 'worktrees', name)
   await git(repo.path, ['worktree', 'add', '-q', '-b', `hq-launch/${name}`, wt, tk?.branch ?? mergeBase(repo).name])
   await excludeHqFolders(repo.path)
   await seedPackages(repo.path, wt).catch(() => []) // installed npm packages, as engineers get them
@@ -113,7 +115,7 @@ async function withPorts(repo: Repo, why: 'first' | 'fix', cur: ReturnType<typeo
   try {
     a = await launchAgent({ role: 'launcher', repoId, model: modelFor('launcher', repoId), cwd: repo.path, displayName: `launch ${repo.name}`, worktreeName: name,
       launchPrompt: prompt(repo, why, parse(cur?.recipe ?? null) ?? (cur?.command ? commandRecipe(cur.command, repo.path) : null), output, ports, tk, reason),
-      repoAllowlist: j<string[]>(repo.network_allowlist, []), extraEnv: { PORT: String(ports[0]), HQ_TRY_PORTS: ports.join(' ') } })
+      repoAllowlist: j<string[]>(repo.network_allowlist, []), extraEnv: { PORT: String(ports[0]), HQ_TRY_PORTS: ports.join(' ') }, localPorts: ports })
   } catch (e) { await removeWorktree(repo.path, wt); throw e }
   const note = reason ? `HQ didn't run the start steps you OK'd: they ${refusedWords(reason.lock)}.` : null // Bugs 156, 238
   save(repoId, { helper_agent_id: a.id, helper_worktree: wt, helper_state: 'working', helper_note: note, helper_saves: 0, draft_recipe: null, helper_ticket_id: tk?.id ?? null,
@@ -330,7 +332,7 @@ export function launchOk(agent: Agent): Result {
   const p = row(repoId)!
   if (p.helper_state === 'needs_ok' || p.draft_recipe) return { ok: false, text: 'Your last steps are still waiting for the user\'s OK. End your turn and wait.' }
   // Bug 332: the page answered and HQ told the helper so, then a Stop ended that run: the user's Stop isn't the steps failing
-  const a = answered(agent.id), stopped = !!a && a.recipe === p.recipe && stoppedByStop(repoId, a.since)
+  const a = answered(agent.id), stopped = !!a && !!a.recipe && !!p.recipe && scrub(a.recipe) === scrub(p.recipe) && stoppedByStop(repoId, a.since)
   if (!p.recipe || (p.status !== 'running' && !stopped)) return { ok: false, text: 'HQ has no working run of your steps yet. Save them with save_launch and wait for HQ\'s message.' }
   setTimeout(() => { void finish(repoId, null, null) }, 1500) // let this answer reach the session first
   return { ok: true, text: `Done.${p.status !== 'running' ? ' The user stopped the app after it answered; HQ keeps your steps.' : ''} HQ ends this session now; do nothing else.` }
@@ -395,7 +397,7 @@ export async function sweepStrays(repo: Repo): Promise<void> {
     await stopAgent(a.id, 'stray launch helper').catch(() => {})
   }
   for (const w of await listWorktrees(repo.path).catch(() => [])) {
-    const helperDir = path.dirname(w.path) === path.join(repo.path, '.claude', 'worktrees') && path.basename(w.path).startsWith('launch-')
+    const helperDir = path.dirname(w.path) === path.join(repo.path, '.claude', 'worktrees') && path.basename(w.path).startsWith(HQ_FOLDERS.launch)
     if (helperDir && w.path !== p?.helper_worktree) await removeWorktree(repo.path, w.path)
   }
 }

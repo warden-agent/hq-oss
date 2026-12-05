@@ -8,6 +8,7 @@ import { spawn, type ChildProcess } from 'node:child_process'
 import { DEFAULTS } from './config.ts'
 import { getSetting, one, q, run, now } from './db.ts'
 import { emit, patch } from './events.ts'
+import { scrub } from './secrets.ts'
 import { id, j } from './util.ts'
 import { getAgent, stopAgent, type Agent } from './agents.ts'
 import { actionOf, openAsks } from './asks.ts'
@@ -22,32 +23,36 @@ import { resumeRepo, switchNotes } from './freshstart.ts'
 import { AUTO_OFF_WORDS, autoOnWords } from './handover.ts'
 import { checkPlan, planChecks, planLine, stopPlanChecks } from './plancheck.ts'
 import { inMergeQueue, mergeNow } from './mergewatch.ts'
-import { autoRetries, features, getFeature, getRepo, getTicket, liveTpm, notClearing, repoOfAgent, setTicket, ticketForAgent, tickets, usesGithub, type Feature, type Repo,
-  type MergeTest, type Ticket } from './records.ts'
-import { isRefusal, ranTestCmd, refusedTestCmd } from './refused.ts'
+import { ProtectedRefused } from './protectedpaths.ts'
+import { autoGoing, autoRetries, features, getFeature, getRepo, getTicket, liveTpm, notClearing, repoOfAgent, repos, setTicket, ticketForAgent, tickets, usesGithub,
+  type Feature, type Repo, type MergeTest, type Ticket } from './records.ts'
+import { isRefusal, ranPart, ranTestCmd, refusedTestCmd, testCmdParts } from './refused.ts'
+import { cmdWhy, proposalWhy } from './stepsok.ts'
 import { readyTickets } from './readiness.ts'
 import { ensureFresh, ghOpts, git, syncRepo } from './repos.ts'
 import { canLaunch } from './scheduler.ts'
-import { autoGen, autoWork, detectTests, exitedAnyway, failedLine, failReport, lookAtBase, sandboxProblem, showing, stopAutoTests, testBase, testCombined, type Failed } from './testrun.ts'
+import { autoGen, autoWork, detectTests, exitedAnyway, failedLine, failReport, lookAtBase, printed, sandboxProblem, showing, stopAutoTests, testBase, testCombined,
+  type Failed } from './testrun.ts'
 import { notRunWords } from './testcensus.ts'
+import { oddWords } from './cmdfolder.ts'
 import { readSteps, savedCmd, stepsOf } from './teststepsstore.ts'
-import { stepsForInstall, stepsGap, stepsHelperOf, stepsReady } from './teststeps.ts'
+import { stepsAsking, stepsForInstall, stepsGap, stepsHelperOf, stepsReady } from './teststeps.ts'
 import { suiteCmd } from './suiteran.ts'
 import { combinedCommit } from './localmerge.ts'
 export { failedLine } // it lives with the runs now (testrun.ts): conflicts.ts words a send-back with it too (Bug 373)
-import { countWords, took } from './testcounts.ts'
+import { countWords, took, type Counts } from './testcounts.ts'
 import { addFeature, cancelTicket, createTicket, fillSlots, finishedAndStopped, fixConflicts, fixTests, resumeEngineer, testCmdNote } from './tickets.ts'
 import { restartTpm, tpmStarting } from './tpm.ts'
 import { dialogGone } from './presence.ts'
 import { idleTooLong } from './bgruns.ts'
 import { saveTestCmds } from './heavy.ts'
 import { confirm, lookLines, outsideParts, proofOf, unproven, watchFor } from './criteria.ts'
-import { row as previewRow, runnableRecipe } from './preview.ts'
+import { holdForAutoMerge, releaseHold, row as previewRow, runnableRecipe } from './preview.ts'
 import { lookHow, type LookPlan } from './smoke.ts'
 import { keepProposed, LEFT_OUT_ASK, leftOutLines, saysNothing } from './leftout.ts'
 import { judge, lookReport, lookWords, needsBase, type Look, type Seen } from './smokerules.ts'
-import { readAgain, readDiff, readReport, whyRead } from './diffcheck.ts'
-import { diffCheckLine, diffCheckOf } from './checks.ts'
+import { notReadWhy, readAgain, readDiff, readReport, whyRead } from './diffcheck.ts'
+import { diffCheckLine, diffCheckOf, readNote, type DiffCheck, type Finding } from './checks.ts'
 import { criteriaOf, criteriaSummary } from './criteria.ts'
 import { undoMapChanges } from './mapstore.ts'
 import { triedLines, triedOf } from './testerrules.ts'
@@ -65,6 +70,8 @@ const TICK_MS = Number(process.env.HQ_AUTO_TICK_MS ?? 60_000)
 const SOON_MS = Number(process.env.HQ_AUTO_SOON_MS ?? 3_000), TPM_GONE_MS = 90_000
 /** Bug 411: a helper is working out the project's test steps (teststeps.ts). Tickets are still built; a test waits for the steps. */
 const STEPS_WAIT = 'Claude is working out how to test this project (once, a few minutes). Tickets are still built; nothing is tested or merged until the test steps are there.'
+/** Bug 499: the helper's last save waits for the user's OK (teststeps.ts answerSteps): the user acts next, in auto mode too. */
+const STEPS_ASK = 'Claude\'s test steps for this project wait for your OK in the Auto box. Tickets are still built; nothing is tested or merged until you answer.'
 const NO_TESTS = "No tests HQ can run, so finished tickets aren't merged. Add a test command, or ask the TPM for a ticket that adds tests."
 const RESUMABLE = ['planning', 'implementing', 'awaiting_answer', 'resolving']
 const FINISHED_NOT_MERGED = ['pr_ready', 'pr_open']
@@ -100,6 +107,7 @@ function setRepo(repo: Repo, fields0: RepoFields): void {
   run(`UPDATE repos SET ${keys.map((k) => `${k} = ?`).join(', ')} WHERE id = ?`, ...keys.map((k) => fields[k] ?? null), repo.id)
   patch('repo', repo.id, fields as Record<string, unknown>)
   if (fields.test_cmd_refused === null && cur.test_cmd_refused) resolveKind(REFUSED(repo.id), null) // its ⚠ goes with it
+  if ('test_cmd' in fields && fields.test_cmd !== cur.test_cmd) resolveKind(`test_cmd_unasked:${repo.id}`, null) // Bug 500: about the old command
   if ('test_cmd' in fields) saveTestCmds() // Bug 112: what the engineers' Bash hook goes by while HQ is down
 }
 /** Bug 107: the saved test command Claude Code refused in an engineer's session: its words, whose engineer ran it, and the repair ticket HQ opened for it. */
@@ -134,6 +142,8 @@ export function stopProject(repo: Repo, why: string): void {
   tellTpm(repo.id, `HQ: auto mode stopped: ${why} Nothing new starts or merges until the user resumes it.`)
 }
 /** One more go at a ticket, or parks it. `act` does the go. */
+/** A reader's first finding, for a park's or retry's reason: "A1: add() subtracts." */
+const firstFinding = (fs0: Finding[]): string => fs0[0] ? `${fs0[0].about}: ${fs0[0].problem}` : ''
 async function retry(t: Ticket, why: string, act: () => Promise<unknown>): Promise<void> {
   if (t.auto_tries >= MAX_TRIES) return park(t, why)
   setTicket(t.id, { auto_tries: t.auto_tries + 1 })
@@ -185,7 +195,8 @@ async function lostEngineers(all: Ticket[]): Promise<void> {
   const lost = (x: Ticket | undefined): x is Ticket => !!x && RESUMABLE.includes(x.status) && !!x.assignee_agent_id && !x.parked_at && !x.auto_parked_why
   for (const t0 of all.filter(lost)) {
     const t = getTicket(t0.id); if (!lost(t)) continue // read after the last one's wait (Bug 355)
-    const a = getAgent(t.assignee_agent_id!); if (!a || a.status !== 'exited' || a.fresh_start_at) continue
+    // Bug 481: nor one whose fresh start is starting its new session (a second start was refused as "already starting", and the ticket parked)
+    const a = getAgent(t.assignee_agent_id!); if (!a || a.status !== 'exited' || a.fresh_start_at || a.fresh_next_at) continue
     await retry(t, `Its engineer stopped working on it (${a.id}).`, () => resumeEngineer(t.id, { replace: true }))
   }
 }
@@ -222,9 +233,13 @@ const moving = (repo: Repo, all: Ticket[]): Ticket[] => {
   return all.filter((t) => !DONE.includes(t.status) && !t.auto_parked_why && !behind.has(t.id) && !(noTests && FINISHED_NOT_MERGED.includes(t.status)))
 }
 
-/** Why the tests failed, for the user and the TPM. A run that froze has no failed line worth naming: whatever came first is misleading. */
-const whyFailed = (r: Failed): string => r.hung
-  ? `The tests froze and were stopped after ${getSetting('test_timeout_min', DEFAULTS.test_timeout_min)} minutes.` : `Failed: ${failedLine(`${r.earlier}\n${r.output}`)}${exitedAnyway(r)}`
+/** Why the tests failed, for the user and the TPM. A run that froze has no failed line worth naming: whatever came first is misleading. Bug 500: the line
+ *  is the run's output, so it is quoted as such, never part of HQ's sentence. */
+const whyFailed = (r: Failed): string => {
+  if (r.hung) return `The tests froze and were stopped after ${getSetting('test_timeout_min', DEFAULTS.test_timeout_min)} minutes.`
+  const line = failedLine(`${r.earlier}\n${r.output}`).replace(/`/g, "'")
+  return `${line ? `Failed: \`${line}\`` : 'Failed.'}${exitedAnyway(r)}`
+}
 const mergingNow = new Set<string>() // repos with a test and merge under way: tests can take minutes, so ticks don't wait for them
 const ref = (repo: Repo): Promise<string> => git(repo.path, 'rev-parse', '--verify', '--quiet', `${mergeBase(repo).ref}^{commit}`).catch(() => '')
 const noTestsAt = new Map<string, string>() // ticket → the main and ticket that had no tests: looked at again only when one of them moves
@@ -247,11 +262,9 @@ const repairNote = (repo: Repo, t: Ticket): string => `Fixing ${t.repairs_cmd ? 
 const repairSpec = (base: string, r: Failed): string => `## What
 ${base}'s own tests fail, without any ticket on it, so nothing can merge. HQ opened this ticket by itself. ${whyFailed(r)}
 
-HQ runs \`${r.test}\` in its test sandbox, in a fresh checkout of ${base}, and said:
+HQ runs \`${r.test}\` in its test sandbox, in a fresh checkout of ${base}.
 
-\`\`\`
-${failReport(r, 8000)}
-\`\`\`
+${printed(failReport(r, 8000))}
 
 ## What HQ's test sandbox can't do
 - Reach the internet: only localhost. A test that needs a real website, or a library that calls one, fails or hangs there.
@@ -502,21 +515,35 @@ async function testAndMerge(repo0: Repo, t0: Ticket): Promise<void> {
       }
     }
     // A fresh reader of its changes (diffcheck.ts), last, once everything that costs nothing has passed, and only for a ticket worth one: by its size, or by
-    // what git and the plan check flagged. Once per commit open_pr names (Bug 185): one it sent back merges on its next pass without another read.
-    const read = diffCheckOf(getTicket(t.id) ?? t), why = readAgain(read, head) ? whyRead(t, proofOf(getTicket(t.id) ?? t), planChecks(t.id)) : []
-    if (why.length && getSetting('diff_check', DEFAULTS.diff_check) !== 'off') {
+    // what git and the plan check flagged. Once per commit open_pr names (Bug 185). Bug 495: the fix that comes back after its one send-back is read too;
+    // found wanting again, or handed back as the same commit, it waits for the user instead of a second send-back. A ticket nobody reads says why on its record.
+    const read = diffCheckOf(getTicket(t.id) ?? t), off = getSetting('diff_check', DEFAULTS.diff_check) === 'off', due = readAgain(read, head)
+    const back = read?.state === 'sent_back' ? read.findings : read?.back // the findings of its one send-back, if it had it
+    const why = due && !off ? whyRead(t, proofOf(getTicket(t.id) ?? t), planChecks(t.id), read) : []
+    if (!off && read?.state === 'sent_back' && !due) { // its engineer handed back the very commit the reader sent back: nothing new to read
+      if (await branchMoved(repo, t, head) || !still()) return
+      setTicket(t.id, { diff_check: JSON.stringify({ state: 'parked', at: now(), why: read.why, findings: read.findings, unchanged: true, back, sha: head } satisfies DiffCheck) })
+      return park(t, `A fresh reader of its changes found problems and it went back once, but its engineer handed back the same commit. ${firstFinding(read.findings)}`)
+    }
+    if (why.length) {
       if (await branchMoved(repo, t, head) || !still()) return // Bug 208: a commit came during the test: none of this merges, so nothing is read
       const work = autoWork(repo.path, gen), page = showing({ repoId: repo.id, ticketId: t.id, what: 'review' })
       const d = await readDiff({ repoId: repo.id, repoPath: repo.path, base: base.ref, branch: head, criteria: criteriaOf(t), why, test: r.test, output: r.output, signal: work.signal })
         .finally(() => { work.done(); page.over() })
       if (d === 'stopped' || !still()) return
-      setTicket(t.id, { diff_check: JSON.stringify({ ...d, sha: head }) })
-      emit({ agentId: null, source: 'system', kind: 'auto.read', payload: { ticket: t.id, key: t.key, state: d.state, why, findings: d.state === 'sent_back' ? d.findings : [],
-        again: !!read && read.sha !== head } }) // a commit after the one last read
+      const again = back && d.state === 'sent_back' // its fix, read and found wanting: no second send-back
+      const rec: DiffCheck = again ? { state: 'parked', at: d.at, why: d.why, findings: d.findings, ms: d.ms, tokens: d.tokens, model: d.model, ...(d.cut ? { cut: d.cut } : {}) } : d
+      setTicket(t.id, { diff_check: JSON.stringify({ ...rec, sha: head, ...(back ? { back } : {}) }) })
+      emit({ agentId: null, source: 'system', kind: 'auto.read', payload: { ticket: t.id, key: t.key, state: rec.state, why, findings: d.state === 'sent_back' ? d.findings : [],
+        again: !!read && read.sha !== head, ...(back ? { fix: true } : {}) } }) // a commit after the one last read; the fix after a send-back
+      if (again) return park(t, `A fresh reader of its changes sent it back once, and still found problems in its fix. ${firstFinding(d.findings)}`)
       if (d.state === 'sent_back') {
         const failed: Failed = { kind: 'fail', test: r.test, review: true, earlier: '', output: readReport(d.findings) }
-        const first = `${d.findings[0]!.about}: ${d.findings[0]!.problem}`
-        return retry(t, `A fresh reader of its changes found problems, and its ${MAX_TRIES} fixes were used up already. ${first}`, () => fixTests(t.id, failed))
+        return retry(t, `A fresh reader of its changes found problems, and its ${MAX_TRIES} fixes were used up already. ${firstFinding(d.findings)}`, () => fixTests(t.id, failed))
+      }
+    } else if (due || off) { // nobody reads it: its record says so, for the board and the summary (a read of this very commit stands)
+      if (!read || read.sha !== head || read.state === 'skipped' || read.state === 'unchecked') {
+        setTicket(t.id, { diff_check: JSON.stringify({ state: 'skipped', at: now(), why: [notReadWhy(t, off)], sha: head, ...(back ? { back } : {}) } satisfies DiffCheck) })
       }
     }
     const fresh = await ensureFresh(repo.id).catch(() => repo)
@@ -524,7 +551,11 @@ async function testAndMerge(repo0: Repo, t0: Ticket): Promise<void> {
     if (await branchMoved(fresh, t, head)) return // Bug 143: the branch moved during the test (or the read)
     const tested = { ran: 'pass' as const, test: r.test, counts: r.counts, ms: r.ms, on: base.name, at: now(), output: r.output, look } // the run that let it merge (Bug 126)
     let m: Awaited<ReturnType<typeof mergeNow>>
-    try { m = await mergeNow(t.id, fresh, tested, head) } catch (e) {
+    await holdForAutoMerge(repo.id, t.key) // Bug 495: the preview stops first, so the merged code doesn't start on the user's machine by itself
+    if (!still()) { void releaseHold(repo.id, t.key); return } // auto went off or stopped while the app stopped: nothing merges
+    try { m = await mergeNow(t.id, fresh, tested, head, true) } catch (e) { // auto's own merge
+      void releaseHold(repo.id, t.key) // nothing merged: the app runs again as it was
+      if (e instanceof ProtectedRefused) return park(t, e.why) // Bug 487: the user decides on its protected files; the rest carries on
       if (getTicket(t.id)?.conflict_files != null) return // the next tick fixes it
       return stopProject(repo, (e as Error).message)
     }
@@ -588,7 +619,8 @@ const inRun = (r: AutoRun): Ticket[] => repoTickets(r.repo_id).filter((t) => t.s
 const testedNote = (t: Ticket): string => {
   const m = j<MergeTest | null>(t.merge_test, null); if (!m) return ''
   const app = m.ran === 'pass' && m.look?.ran === 'pass' ? `; ${lookWords(m.look)!.short}` : ''
-  return m.ran === 'pass' ? ` (tests passed${m.counts ? `: ${countWords(m.counts)}` : ''}, ${took(m.ms)}${app})` : ' (HQ did not test it as it merged)'
+  const read = readNote(diffCheckOf(t)), note = read ? `; ${read}` : '' // Bug 495: whether anyone read its changes, the same for every ticket
+  return m.ran === 'pass' ? ` (tests passed${m.counts ? `: ${countWords(m.counts)}` : ''}, ${took(m.ms)}${app}${note})` : ' (HQ did not test it as it merged)'
 }
 /** What to say in the summary about HQ's look at the app before a ticket merged: only when it couldn't look (and that isn't simply how the project is set
  *  up), or looked without being able to judge every page. A clean look says so on the ticket's own line. */
@@ -636,6 +668,7 @@ async function notTestedLines(repo: Repo, end: string): Promise<string[]> {
   const gap = await stepsGap(repo, end || 'HEAD').catch(() => null), f = readSteps(repo.id)
   const why = f.ended ? ` Claude couldn't work out test steps that run them: ${f.ended.note}` : ''
   return [...(gap?.gaps ?? []).map((g) => `- ${notRunWords(g)}: HQ's test command runs nothing there.${why}`),
+    ...(gap?.odd ?? []).map((x) => `- ${oddWords(x)}: HQ's test command runs nothing there.`), // Bug 502
     ...(repo.test_cmd?.trim() ? [] : f.steps?.left_out ?? []).map((l) => `- ${l.path}: left out of the test steps (${l.why})`)]
 }
 async function closeRun(repo: Repo, r: AutoRun, status: 'finished' | 'off'): Promise<void> {
@@ -664,7 +697,7 @@ export async function undoRun(runId: string): Promise<{ sha: string }> {
     const subject = `Undo auto mode run: back to ${r.start_sha!.slice(0, 7)}`
     let sha: string
     if (usesGithub(repo)) {
-      const slug = parseGithubRemote(repo.remote ?? '')!, o = ghOpts(), branch = `hq/undo-${r.id}`
+      const slug = parseGithubRemote(repo.remote ?? '')!, o = ghOpts('undo the run on GitHub'), branch = `hq/undo-${r.id}`
       sha = await git(repo.path, 'commit-tree', `${r.start_sha}^{tree}`, '-p', tip, '-m', subject)
       await git(repo.path, 'branch', '-f', branch, sha); await pushBranch(repo.path, slug, branch, o)
       const pr = await createPr(slug, repo.default_branch, branch, subject, `Puts ${repo.default_branch} back where the auto mode run started. The work stays on its branches.`, o)
@@ -704,7 +737,8 @@ async function tickRepo(repo0: Repo): Promise<void> {
     await keepTpm(repo, repoTickets(repo.id))
     const bad = refusedCmd(repo); if (bad && !bad.ticket && !openRepair(repo.id)) { await repairCommand(repo); repo = getRepo(repo.id)! } // Bug 107
     const cap = canLaunch(), repair = openRepair(repo.id)
-    const wait = !cap.ok && /usage/i.test(cap.why ?? '') ? `Waiting for usage: ${cap.why}` : repair ? repairNote(repo, repair) : stepsHelperOf(repo.id) ? STEPS_WAIT : null
+    const wait = !cap.ok && /usage/i.test(cap.why ?? '') ? `Waiting for usage: ${cap.why}` : repo.test_cmd_proposed ? PROPOSED_ASK : repair ? repairNote(repo, repair)
+      : stepsHelperOf(repo.id) ? (stepsAsking(repo.id) ? STEPS_ASK : STEPS_WAIT) : null
     if (repo.auto_waiting !== NO_TESTS) setRepo(repo, { auto_waiting: wait })
     if (tpmSettled(repo.id)) await startReady(repo)
     const opened = openRun(repo.id)
@@ -753,7 +787,10 @@ export const autoSettled = (): Promise<void> => (ticking ?? Promise.resolve()).c
 /** Something happened: a tick shortly, once, so a burst of events is one look. */
 export function autoSoon(): void { if (!timer) timer = setTimeout(() => { timer = null; void autoTick().catch(() => {}) }, SOON_MS) }
 /** The timer is what notices usage dropping: nothing else happens then. */
-export function startAutoLoop(): void { autoSoon(); setInterval(() => { void autoTick().catch(() => {}) }, TICK_MS).unref() }
+export function startAutoLoop(): void {
+  try { unaskedCmds() } catch (e) { emit({ agentId: null, source: 'system', kind: 'backend.error', payload: { server: 'auto', error: String(e) } }) } // Bug 500
+  autoSoon(); setInterval(() => { void autoTick().catch(() => {}) }, TICK_MS).unref()
+}
 
 let awake: ChildProcess | null = null
 /** While a run is open the computer stays up (a Mac's idle sleep is a minute). Tied to this process, so a dead backend holds nothing. A closed lid still sleeps it. */
@@ -861,12 +898,15 @@ export function sawTestCmd(agent: Agent, command: string, error?: string): void 
 const proposing = new Set<string>() // repair tickets whose test command HQ is trying now
 /** Bug 83: has Claude Code let an engineer on this ticket run `command`, by itself or inside a longer line (`… 2>&1 | tail`)? HQ's own try can't
  *  tell: it runs /bin/sh, and one project's saved command (`node --test … $(grep -rL …)`) was refused in every engineer's session. Read from the
- *  events (hooks.ts ranBash), so a restart, or a fresh engineer on the ticket, doesn't lose it. */
+ *  events (hooks.ts ranBash), so a restart, or a fresh engineer on the ticket, doesn't lose it. Bug 500: read with the shared shell reader (refused.ts
+ *  ranPart, as Bug 499 reads a helper's runs), not as a substring: `echo "npm test"` or a commit message naming it ran no tests. */
 export function ranByEngineer(ticketId: string, command: string): boolean {
-  const want = squash(command); if (!want) return false
+  const cmd = scrub(command); if (!squash(cmd)) return false // Bug 505: the event keeps the line with its secrets hidden, so both sides are compared hidden
+  const wt = getTicket(ticketId)?.worktree_path ?? null
+  const ran = (line: string): boolean => wt ? ranPart(scrub(line), '.', cmd, wt) : !!testCmdParts(scrub(line), cmd, null, true)?.whole
   return q<{ payload: string }>(`SELECT e.payload FROM events e JOIN agents a ON a.id = e.agent_id
     WHERE a.ticket_id = ? AND e.kind IN ('hook.PostToolUse:Bash', 'hook.PostToolUseFailure:Bash') AND e.payload LIKE '%"ran":%'`, ticketId)
-    .some((e) => squash(j<{ ran?: string }>(e.payload, {}).ran ?? '').includes(want))
+    .some((e) => ran(j<{ ran?: string }>(e.payload, {}).ran ?? ''))
 }
 const NOT_RUN = "HQ hasn't seen that command run in your session, so nothing changed. Run it with the Bash tool exactly as you propose it, then call this again. "
   + "Every engineer has to run it in a session like yours, and Claude Code refuses some commands that HQ's sandbox would run. "
@@ -877,15 +917,45 @@ const alreadyRuns = (base: string, leftOut: string): string => "That's already t
   + (saysNothing(leftOut) ? '' : "HQ kept what you said it leaves out: the run's summary lists it for the user. ") // Bug 142
   + `If your branch changes what it runs (a script in the repo, or a test), commit that and call open_pr: HQ runs the command on ${base} plus your branch, then merges it. `
   + `When you call open_pr, ${LEFT_OUT_ASK} If it can't pass in HQ's sandbox as it is, propose a different command, or call report_blocked.`
+/** Bug 500: auto mode's line while a repair's test command waits for the user's OK: the user acts next. */
+const PROPOSED_ASK = 'A repair\'s new test command waits for your OK: Use it, or Keep the old one, below. Nothing merges until the repair is in.'
+/** Bug 500: the tests the command HQ runs now counted the last time a ticket merged with it: what a repair's command is measured against. Null when no
+ *  ticket merged with that command and a count. */
+function lastCounts(repoId: string, cmd: string | null): Counts | null {
+  const ms = repoTickets(repoId).filter((t) => t.status === 'merged').map((t) => j<MergeTest | null>(t.merge_test, null))
+  const m = ms.filter((x): x is Extract<MergeTest, { ran: 'pass' }> => x?.ran === 'pass' && !!x.counts && sameCmd(x.test, cmd)).sort((a, b) => b.at - a.at)[0]
+  return m?.counts ?? null
+}
+/** A repair's test command becomes the project's on auto, by HQ or at the user's OK (Bug 500), as the run's one change: engineers at work hear of it, the
+ *  run records it, the TPM hears it. Then a repair whose branch has no commits is over (the command was the whole repair); one with code goes on to open_pr. */
+async function takeCommand(repoId: string, t: Ticket, change: TestChange, by: { agentId: string | null; user?: boolean }, tell: (body: string) => void): Promise<void> {
+  const cur = getRepo(repoId); if (!cur) return
+  if (cur.test_cmd_proposed) { setRepo(cur, { test_cmd_proposed: null }); resolveKind(`test_cmd_proposed:${repoId}`, null) } // an older question is over
+  if (!sameCmd(change.now, cur.test_cmd)) {
+    const open = openRun(repoId), had = testChange(open)
+    // the user may OK a second change in a run (auto stopped and resumed): both go in the summary, as one
+    const rec: TestChange = had ? { was: had.was, now: change.now, left_out: `${had.left_out}; then ${change.left_out}` } : change
+    setRepo(cur, { test_cmd: change.now, auto_waiting: null }); noTestsAt.clear(); tellEngineers(repoId, change.now)
+    if (open) { run('UPDATE auto_runs SET test_change = ? WHERE id = ?', JSON.stringify(rec), open.id); patch('auto_run', open.id, { test_change: JSON.stringify(rec) }) }
+    emit({ agentId: by.agentId, source: by.user ? 'ui' : 'system', kind: 'auto.test_changed', payload: { repo: repoId, ticket: t.key, ...change, ...(by.user ? { by: 'user' } : {}) } })
+    tellTpm(repoId, `HQ: ${t.key} changed the test command to \`${change.now}\`${by.user ? ', and the user OK\'d it' : ''}. It leaves out: ${change.left_out}. The summary will list it.`)
+  }
+  const ahead = t.branch ? await git(cur.path, 'rev-list', '--count', `${mergeBase(cur).ref}..refs/heads/${t.branch}`).catch(() => '0') : '0'
+  if (ahead !== '0') return tell(`HQ: your test command ${by.user ? 'has the user\'s OK' : 'passed'} and is saved. Commit anything left, then call open_pr.`)
+  await cancelTicket(t.id, { tell: false }); autoSoon() // a new command was the whole repair: there's no code to merge
+}
 /** A repair's proposal: a test command that can work in HQ's sandbox. The command HQ runs already isn't one (Bug 109): the saved one, or with
  *  none saved the one HQ finds in the engineer's files, as it will when it tests the ticket. The engineer has to have run it itself first
- *  (Bug 83). HQ tries it on main plus the repair's branch, so a repair that needs a fix and a new command can land. A pass on auto is taken at
- *  once and goes in the summary (the user's call: HQ can prove a command passes, not that it's a good test, and the summary is the check); off
- *  auto the user OKs it. A second change in a run stops and asks, so the tests can't be whittled down until they pass. */
+ *  (Bug 83). HQ tries it on main plus the repair's branch, so a repair that needs a fix and a new command can land. One that ran no tests is refused in
+ *  every mode. Bug 500: on auto, HQ takes one by itself only when it is a plain run that HQ counted tests in, and not far fewer than before
+ *  (stepsok.ts proposalWhy): a test command that passes whatever happens let every later ticket merge untested, and a repair's spec holds main's failing
+ *  output, which anyone can write. Otherwise, and with auto off or stopped, the user OKs it; auto waits meanwhile, saying so. A taken change goes in the
+ *  summary. A second change in a run stops and asks, so the tests can't be whittled down until they pass. */
 export function proposeTestCommand(agent: Agent, command: string, leftOut: string): string {
   const t = ticketForAgent(agent), repo = t ? getRepo(getFeature(t.feature_id)?.repo_id ?? '') : undefined
   if (!t?.repairs_main || !t.branch || !repo) throw new Error('Only a repair ticket can change the test command.')
-  if (sameCmd(command, savedCmd(repo.test_cmd, stepsOf(repo.id)) ?? (t.worktree_path ? detectTests(t.worktree_path)?.test : null))) {
+  const found = savedCmd(repo.test_cmd, stepsOf(repo.id)) ?? (t.worktree_path ? detectTests(t.worktree_path)?.test : null) ?? null
+  if (sameCmd(command, found)) {
     keepProposed(t.id, command, leftOut) // Bug 142: what it said it leaves out goes in the summary once the repair merges; not a change of the command
     throw new Error(alreadyRuns(mergeBase(repo).name, leftOut))
   }
@@ -898,43 +968,61 @@ export function proposeTestCommand(agent: Agent, command: string, leftOut: strin
     const r = await testCombined(repo.path, base.ref, `refs/heads/${t.branch}`, `${t.key}-cmd`, command, null, { repoId: repo.id, ticketId: t.id, what: 'command' },
       { steps: stepsOf(repo.id) }) // Bug 411: the saved steps' installs still run before a proposed command
     if (r.kind !== 'pass') {
-      const why = r.kind === 'fail' ? `${whyFailed(r)}\n\n${failReport(r, 3000)}` : r.kind === 'error' ? r.why : r.kind
+      const why = r.kind === 'fail' ? `${whyFailed(r)}\n\n${printed(failReport(r, 3000))}` : r.kind === 'error' ? r.why : r.kind
       return tell(`HQ: your test command didn't pass, so nothing changed. ${why}`)
     }
     // Read again: the try took minutes, and the user may have saved this very command meanwhile. Then there's nothing to ask, record or pass on.
     const cur = getRepo(repo.id)!, saved = sameCmd(command, cur.test_cmd), change: TestChange = { was: cur.test_cmd, now: command, left_out: leftOut }
-    if (!cur.auto_mode) {
+    // Bug 500: what HQ's run showed about the command (a command of the user's own is theirs: never judged)
+    const v = saved ? null : proposalWhy({ cmd: command, counts: r.counts, parts: r.parts, leftNothing: saysNothing(leftOut), before: lastCounts(repo.id, found) })
+    if (v && 'refuse' in v) return tell(`HQ: your test command passed, but ${v.refuse}, so nothing changed. Propose one that runs the project's tests, or call report_blocked.`)
+    const open = openRun(repo.id), going = autoGoing(cur)
+    if (going && !saved && testChange(open)) {
+      return stopProject(cur, `A repair wanted a second change to the test command in one run, leaving out: ${leftOut}. HQ won't cut the tests down further by itself.`)
+    }
+    if (!going || v) {
       if (saved) return tell('HQ: your test command passed, and the user saved the same one meanwhile. Call open_pr if you have code, or report_blocked if there\'s nothing left to do.')
-      setRepo(cur, { test_cmd_proposed: JSON.stringify(change) })
-      attention(`test_cmd_proposed:${repo.id}`, `${repo.name}: a repair wants to change the test command to: ${command}. It leaves out: ${leftOut}`)
-      return tell('HQ: your test command passed. Auto mode is off, so the user decides. Stop here; HQ tells you what they chose.')
+      const why = !cur.auto_mode ? null : !going ? 'auto mode is stopped' : v!.ask // with auto off there's no reason to give: the user decides every one
+      setRepo(cur, { test_cmd_proposed: JSON.stringify({ ...change, ...(why ? { why } : {}) }) })
+      attention(`test_cmd_proposed:${repo.id}`, `${repo.name}: a repair wants to change the test command to: ${command}. It leaves out: ${leftOut}`
+        + (why ? `. HQ didn't take it by itself: ${why}.` : ''))
+      if (going) autoSoon() // auto's line says the user is asked
+      return tell(`HQ: your test command passed. ${!cur.auto_mode ? 'Auto mode is off' : !going ? 'Auto mode is stopped' : `HQ doesn't take it by itself (${why})`}, `
+        + 'so the user decides. Stop here; HQ tells you what they chose.')
     }
-    const open = openRun(repo.id)
-    if (!saved && testChange(open)) return stopProject(cur, `A repair wanted a second change to the test command in one run, leaving out: ${leftOut}. HQ won't cut the tests down further by itself.`)
-    if (!saved) {
-      setRepo(cur, { test_cmd: command, auto_waiting: null }); noTestsAt.clear(); tellEngineers(repo.id, command)
-      if (open) run('UPDATE auto_runs SET test_change = ? WHERE id = ?', JSON.stringify(change), open.id)
-      if (open) patch('auto_run', open.id, { test_change: JSON.stringify(change) })
-      emit({ agentId: agent.id, source: 'system', kind: 'auto.test_changed', payload: { repo: repo.id, ticket: t.key, ...change } })
-      tellTpm(repo.id, `HQ: ${t.key} changed the test command to \`${command}\`. It leaves out: ${leftOut}. The summary will list it.`)
-    }
-    const ahead = await git(repo.path, 'rev-list', '--count', `${base.ref}..refs/heads/${t.branch}`).catch(() => '0')
-    if (ahead !== '0') return tell('HQ: your test command passed and is saved. Commit anything left, then call open_pr.')
-    await cancelTicket(t.id, { tell: false }); autoSoon() // a new command was the whole repair: there's no code to merge
+    await takeCommand(repo.id, t, change, { agentId: agent.id }, tell)
   }).catch((e) => tell(`HQ couldn't try your test command: ${(e as Error).message}`)).finally(() => { proposing.delete(t.id); autoSoon() })
   return 'HQ is trying it in its sandbox, which can take minutes. End your turn; its message will come.'
 }
-/** The user's answer to a proposal made while auto mode was off. */
+/** The user's answer to a repair's proposal that HQ didn't take by itself (auto off or stopped, or Bug 500's check). On auto it is taken as HQ takes one. */
 export async function answerTestCommand(repoId: string, use: boolean): Promise<{ cmd: string | null }> {
   const repo = getRepo(repoId); if (!repo) throw new Error('unknown repo')
   const change = j<TestChange | null>(repo.test_cmd_proposed, null); if (!change) throw new Error('Nothing is waiting for your OK.')
-  setRepo(repo, { test_cmd_proposed: null, ...(use ? { test_cmd: change.now } : {}) }); resolveKind(`test_cmd_proposed:${repoId}`, null)
   const t = repoTickets(repoId).find((x) => x.repairs_main && !DONE.includes(x.status)), e = t?.assignee_agent_id ? getAgent(t.assignee_agent_id) : undefined
-  if (e && e.status !== 'exited') sendMessage({ repoId, featureId: t!.feature_id, channel: 'dm', from: 'hq', to: e.id, reason: 'fyi',
-    body: use ? 'HQ: the user OK\'d your test command and it\'s saved. Call open_pr if you have code, or report_blocked if there\'s nothing left to do.'
-      : 'HQ: the user said no to that test command. Find another way, or call report_blocked.' })
+  const live = !!e && e.status !== 'exited'
+  const tell = (body: string): void => { if (live) sendMessage({ repoId, featureId: t!.feature_id, channel: 'dm', from: 'hq', to: e!.id, reason: 'fyi', body }) }
+  resolveKind(`test_cmd_proposed:${repoId}`, null)
+  const taken: TestChange = { was: change.was, now: change.now, left_out: change.left_out }
+  if (use && autoGoing(repo) && t) { setRepo(repo, { test_cmd_proposed: null }); await takeCommand(repoId, t, taken, { agentId: null, user: true }, tell); autoSoon(); return { cmd: change.now } }
+  setRepo(repo, { test_cmd_proposed: null, ...(use ? { test_cmd: change.now } : {}) })
+  tell(use ? 'HQ: the user OK\'d your test command and it\'s saved. Call open_pr if you have code, or report_blocked if there\'s nothing left to do.'
+    : 'HQ: the user said no to that test command. Find another way, or call report_blocked.')
   if (use && !sameCmd(change.now, repo.test_cmd)) tellEngineers(repoId, change.now) // already theirs: nothing to pass on
   autoSoon(); return { cmd: use ? change.now : repo.test_cmd }
+}
+/** Bug 500: a test command a repair made the project's on auto before HQ asked about commands like it, that HQ would ask about now (cmdWhy; what it would
+ *  count isn't known without a run). HQ goes on using it, and says so once per project and command, at start-up: the user keeps it or changes it in the
+ *  Auto box. A command the user typed is theirs and never said anything about: only one whose last change was a repair's, by HQ, is. */
+export function unaskedCmds(): void {
+  const changed = q<{ payload: string }>("SELECT payload FROM events WHERE kind = 'auto.test_changed' ORDER BY id DESC")
+    .map((e) => j<TestChange & { repo?: string; ticket?: string; by?: string }>(e.payload, { was: null, now: '', left_out: '' }))
+  for (const repo of repos()) {
+    const cmd = repo.test_cmd?.trim(), last = changed.find((c) => c.repo === repo.id); if (!cmd || !last || last.by === 'user' || !sameCmd(last.now, cmd)) continue
+    const why = cmdWhy(cmd), kind = `test_cmd_unasked:${repo.id}`
+    if (!why || one("SELECT 1 FROM needs_attention WHERE kind = ? AND instr(detail, ?) > 0", kind, `\`${cmd}\``)) continue
+    attention(kind, `${repo.name}: a repair (${last.ticket ?? 'HQ\'s'}) made \`${cmd}\` the test command on auto, before HQ asked you about commands like it: ${why}. `
+      + 'HQ goes on testing with it. Keep it, or change it in the Auto box: press Show.')
+  }
 }
 /** Another go for a parked ticket. */
 export function autoRetry(ticketId: string): { ok: true } {
@@ -947,18 +1035,20 @@ export function autoRetry(ticketId: string): { ok: true } {
 }
 /** What the Auto dialog shows: the user's test command, or the one HQ found in the checkout, and why this machine can't do it, if so. */
 export async function autoCheck(repoId: string): Promise<{ custom: string | null; found: string | null; sandbox: string | null; not_run: string[]; asks: boolean
-  stop: string | null; no_tool: string | null }> {
+  stop: string | null; no_tool: string | null; odd: number }> {
   const repo = getRepo(repoId); if (!repo) throw new Error('unknown repo')
   // Bug 411: what HQ runs without a command of the user's own (the saved test steps, else what its rules find), and the tests that runs nothing of, for the
   // user to see before HQ tests with it. `asks`: a helper will be asked to work the steps out at the next test (nobody has looked at this gap yet)
   const base = await git(repo.path, 'rev-parse', '--verify', '--quiet', `${mergeBase(repo).ref}^{commit}`).catch(() => 'HEAD')
-  const gap = await stepsGap(repo, base || 'HEAD', { own: false }), f = readSteps(repo.id)
+  const gap = await stepsGap(repo, base || 'HEAD', { own: false }), f = readSteps(repo.id), odd = (gap.odd ?? []).slice(0, 3)
   // Bug 403: what would stop HQ's first test, said up front: the project's tool isn't installed. `stop` (its packages can't be installed) holds for a command
   // of the user's own too; `no_tool` (HQ can't run the command it found) only without one. Not with saved test steps: they say how to install and test
   const rules = f.steps ? null : detectTests(repo.path, 'HQ can test it')
   return { custom: repo.test_cmd, found: gap.runs, sandbox: await sandboxProblem(), not_run: [...gap.gaps.slice(0, 6).map(notRunWords),
+    ...odd.map(oddWords), // Bug 502: left out for its name (`odd`: how many: no helper is offered for those, its steps couldn't name them either)
     ...gap.shaky.map((d) => `${d === '.' ? 'the top folder' : `${d}/`} (a Python project whose setup HQ's rules can only guess)`)],
-    asks: !!gap.key && !f.job && !f.looked.some((l) => l.gap === gap.key), stop: rules?.stop ?? null, no_tool: rules?.noTool ?? null }
+    asks: !!gap.key && !f.job && !f.looked.some((l) => l.gap === gap.key), stop: rules?.stop ?? null, no_tool: rules?.noTool ?? null,
+    odd: odd.length }
 }
 export function setTestCmd(repoId: string, cmd: string): { cmd: string | null } {
   const repo = getRepo(repoId); if (!repo) throw new Error('unknown repo')

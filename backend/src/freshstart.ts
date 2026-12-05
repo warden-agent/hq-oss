@@ -154,10 +154,10 @@ const finishing = new Set<string>()
 export async function completeFreshStart(agentId: string, by: 'note' | 'fallback', why = ''): Promise<void> {
   const a = getAgent(agentId); if (!a?.fresh_start_at || finishing.has(agentId)) return
   finishing.add(agentId)
-  let then = thenOf(a), next = false
+  let then = thenOf(a), next = !!a.fresh_next_at
   /** Bug 476: from the old session's end until the new one runs (or doesn't), its box says a new session is starting, not "no engineer running"
-   *  with a Resume that answers "already starting". Only in memory (ui.ts extras): a restart meanwhile starts nothing, so the box shows the truth. */
-  const starting = (on: boolean): void => { if (on !== next) { next = on; patch('agent', a.id, { fresh_next_at: on ? now() : null }) } }
+   *  with a Resume that answers "already starting". Bug 481: kept on the agent, so a restart meanwhile starts it at start-up (finishFreshNexts). */
+  const starting = (on: boolean): void => { if (on !== next) { next = on; update(a.id, { fresh_next_at: on ? now() : null }) } }
   try {
     const kept = then === 'clear' && agentNote(noteScope(a) ?? '') // a Clear archives a real note from before rather than HQ's (Bug 73), not HQ's old one (Bug 196)
     if (by === 'fallback' && !kept) saveNote(a, fallbackNote(a, why))
@@ -175,20 +175,46 @@ export async function completeFreshStart(agentId: string, by: 'note' | 'fallback
     emit({ agentId: a.id, source: 'system', kind: 'fresh_start.done', payload: { by, then, why, role: a.role } })
     if (then === 'clear') { const repoId = repoOfAgent(a); if (repoId) void maybeFinishClear(repoId).catch(() => {}); return }
     if (then === 'park' || then === 'switch') return park(a)
-    const repoId = repoOfAgent(a) ?? '', before = moves.get(repoId)?.n // Bug 339: a switch away while the new session starts parks it after all
-    try {
-      const took = a.role === 'tpm' ? await restartTpm(a.repo_id!, { why: 'fresh_start' }) : await resumeEngineer(a.ticket_id!, { replace: true })
-      starting(false) // its box shows the new session now
-      const m = moves.get(repoId)
-      if (m?.away && m.n !== before) {
-        await parkStarted(took).catch((e) => emit({ agentId: took.id, source: 'system', kind: 'backend.error', payload: { server: 'park', error: String(e) } }))
-      }
-    } catch (e) {
-      park(a)
-      attention('fresh_start_failed', `${name(a)} saved its note, but the new session didn't start: ${(e as Error).message} Press Resume to try again.`,
-        { agentId: a.id, ticketId: a.ticket_id })
-    }
+    try { await takeOver(a, () => starting(false)) } catch (e) { notStarted(a, e) }
   } finally { finishing.delete(agentId); starting(false) }
+}
+/** The new session of a fresh start that continues takes over from `a`'s note; `started`: it runs (its box shows it now). Bug 339: a switch away from
+ *  the project while it starts parks it after all. Throws only if it didn't start. */
+async function takeOver(a: Agent, started: () => void): Promise<void> {
+  const repoId = repoOfAgent(a) ?? '', before = moves.get(repoId)?.n
+  const took = a.role === 'tpm' ? await restartTpm(a.repo_id!, { why: 'fresh_start' }) : await resumeEngineer(a.ticket_id!, { replace: true })
+  started()
+  const m = moves.get(repoId)
+  if (m?.away && m.n !== before) {
+    await parkStarted(took).catch((e) => emit({ agentId: took.id, source: 'system', kind: 'backend.error', payload: { server: 'park', error: String(e) } }))
+  }
+}
+function notStarted(a: Agent, e: unknown): void {
+  park(a)
+  attention('fresh_start_failed', `${name(a)} saved its note, but the new session didn't start: ${(e as Error).message} Press Resume to try again.`,
+    { agentId: a.id, ticketId: a.ticket_id })
+}
+/** Bug 481: whether `a` is still the one its ticket (or its project's TPM) waits on, with nothing parked: nobody else has taken over since. */
+function stillWaits(a: Agent): boolean {
+  if (a.role === 'tpm') { const r = a.repo_id ? getRepo(a.repo_id) : undefined; return !!r && r.tpm_agent_id === a.id && !r.tpm_parked_at }
+  const t = a.ticket_id ? getTicket(a.ticket_id) : undefined; return !!t && t.assignee_agent_id === a.id && !t.parked_at
+}
+/** Bug 481: at start-up, each fresh start that continues whose new session the last backend was starting when it went down (`fresh_next_at`, its note in
+ *  and the old session ended): the new session starts now, from that note, as completeFreshStart would have started it. Not when someone took over
+ *  already (the new session was recorded; the mark just wasn't cleared yet), nor in a project being cleared (the Clear archives the work and starts its
+ *  own TPM). A switch away asked last (finishMoves runs it again) parks the work instead, as Bug 339 does: the user's coming back starts it. One whose
+ *  old session hadn't ended yet is still a fresh start (`fresh_start_at`): the sweep finishes it and marks it again. Before the auto loop, which would
+ *  otherwise replace the engineer as one that stopped (lostEngineers). Called once the servers listen: the new session's hooks need HQ. */
+export function finishFreshNexts(): void {
+  for (const a of q<Agent>('SELECT * FROM agents WHERE fresh_next_at IS NOT NULL')) {
+    if (a.fresh_start_at || a.status !== 'exited' || !stillWaits(a)) { update(a.id, { fresh_next_at: null }); continue }
+    const r = getRepo(repoOfAgent(a) ?? '')
+    if (!r || r.clearing_at) { update(a.id, { fresh_next_at: null }); continue }
+    if (r.parking_at && (!r.resuming_at || r.parking_at > r.resuming_at)) { park(a); update(a.id, { fresh_next_at: null }); continue }
+    update(a.id, { fresh_next_at: now() }) // the start begins now: the box says so for the page's time limit
+    const off = (): void => { if (getAgent(a.id)?.fresh_next_at) update(a.id, { fresh_next_at: null }) }
+    void takeOver(a, off).catch((e) => { if (stillWaits(getAgent(a.id) ?? a)) notStarted(a, e) }).finally(off) // read again: a Resume may have started one
+  }
 }
 const thenOf = (a: Agent): Then => (['park', 'switch', 'clear'] as const).find((x) => x === a.fresh_start_then) ?? 'continue'
 const SWAPS: Then[] = ['switch', 'continue']

@@ -9,6 +9,7 @@ import { getFeature, getTicket } from './records.ts'
 import type { Agent } from './agents.ts'
 import type { GitFacts } from './handover.ts'
 import { tpmWorkspace } from './projectmd.ts'
+import { ticketFolder } from './names.ts'
 
 type Who = Pick<Agent, 'role' | 'repo_id' | 'feature_id' | 'ticket_id'>
 /** The docs scope of a note: `resume:repo:<id>` for the project's TPM, `resume:ticket:<id>` for an engineer. */
@@ -48,7 +49,7 @@ function noteFile(a: Who): string | null {
   if (a.role === 'tpm') return a.repo_id ? path.join(tpmWorkspace(a.repo_id), 'HANDOFF.md') : null
   if (!a.feature_id || !getFeature(a.feature_id)) return null
   const t = a.ticket_id ? getTicket(a.ticket_id) : undefined
-  return t ? path.join(PATHS.workspaces, a.feature_id, 'tickets', t.key, 'HANDOFF.md') : null
+  return t ? path.join(PATHS.workspaces, a.feature_id, 'tickets', ticketFolder(t), 'HANDOFF.md') : null // Bug 515: a plain folder name, never a path
 }
 
 const cut = (s: string, max: number): string => s.length > max ? `${s.slice(0, max)}\n…(${s.length - max} more characters)` : s

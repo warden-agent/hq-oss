@@ -25,6 +25,9 @@ import { dropFindings } from './findings.ts'
 import { stopAutoTests } from './testrun.ts'
 import { stopPlanChecks } from './plancheck.ts'
 import { stopChecksIn } from './hqcheck.ts'
+import { clearSetupChanges } from './testsetup.ts'
+import { ownChild, ticketFolder } from './names.ts'
+import { archiveName } from './projectname.ts'
 
 const name = (a: Agent): string => a.display_name ?? a.id
 /** The repo's agents that a clear stops: its TPM, engineers and reviewers (not a Launch helper: it goes with the app). */
@@ -141,6 +144,7 @@ async function finishClear(repo: Repo): Promise<void> {
   const failed = [...saved.values()].filter((s) => s.failed).map((s) => `${s.key}: ${s.failed}`)
   emit({ agentId: null, source: 'system', kind: 'repo.cleared', payload: { repo: repo.id, archive: dir, features: F.length, tickets: T.length, agents: A.length, failed } })
   for (const kind of [...CLEAR_NOTICES, 'auto_finished', 'auto_stopped', 'test_cmd_proposed', 'test_cmd_refused']) resolveKind(`${kind}:${repo.id}`, null) // the runs they're about are gone
+  clearSetupChanges(repo.id) // Bug 508: the tickets' changes to the test setup go with them, and one waiting for the user's OK ends unused
   // Bug 251: a clean clear is good news (green in the notices); one that left worktrees, or whose TPM didn't start again, is not, so each has its own kind
   const told = failed.length ? 'repo_cleared_left' : 'repo_cleared'
   attention(`${told}:${repo.id}`, `Cleared ${repo.name}: ${F.length} feature${F.length === 1 ? '' : 's'} and ${T.length} ticket${T.length === 1 ? '' : 's'}. `
@@ -163,6 +167,9 @@ async function saveWork(repo: Repo, tks: Ticket[]): Promise<Map<string, Saved>> 
     seen.add(wt)
     const s: Saved = { key: t.key, branch: null, head: null, wip: false, failed: null }
     try {
+      // Bug 515: only a plain folder right in the repo's worktrees folder is committed in and removed; anything else (a path saved from a key that
+      // was one, a link) is left as it is and named in the notice
+      if (!ownChild(path.join(repo.path, '.claude', 'worktrees'), wt)) throw new Error("HQ won't touch it: it isn't a plain folder in the repo's .claude/worktrees")
       s.branch = await git(wt, 'rev-parse', '--abbrev-ref', 'HEAD')
       if (await git(wt, 'status', '--porcelain')) {
         await git(wt, 'add', '-A') // ignored folders (seeded node_modules, Try it data) stay out
@@ -193,7 +200,6 @@ function newDir(base: string, name: string): string {
     try { fs.mkdirSync(dir); return dir } catch (e) { if ((e as NodeJS.ErrnoException).code !== 'EEXIST') throw e }
   }
 }
-const safe = (s: string): string => s.replace(/[^\w.-]+/g, '-').replace(/^-+|-+$/g, '') || 'repo'
 /** A note as the archive keeps it. `older`: it isn't the last session's (Bug 458): whose session left it, and the last session's id. */
 type Archived = { text: string; hq: boolean; older: { by: string; last: string } | null }
 /** Bug 458: lastNote's rule (Bug 442) for the archive. When the last of `sessions` (agents rows) took over from the note and ended without its own
@@ -212,7 +218,7 @@ function archivedNote(scope: string, newer: string, sessions: string, arg: strin
 /** ~/.hq/archive/<repo>/<time>/: each feature's workspace (FEATURE.md brought up to date, CONTEXT.md, the handoff notes), any
  *  note, update_handoff log or plan not in it yet, and SUMMARY.md: the requests, tickets, branches and where their code is. */
 export function archive(repo: Repo, fs0: Feature[], tks: Ticket[], saved: Map<string, Saved>, how: 'cleared' | 'removed' = 'cleared'): string {
-  const at = now(), dir = newDir(path.join(PATHS.archive, safe(repo.name)), stamp(at))
+  const at = now(), dir = newDir(path.join(PATHS.archive, archiveName(repo.name)), stamp(at)) // Bug 515: a plain name, never `..`
   const put = (file: string, text: string | null | undefined) => {
     if (!text || fs.existsSync(file)) return
     fs.mkdirSync(path.dirname(file), { recursive: true }); fs.writeFileSync(file, text.endsWith('\n') ? text : `${text}\n`)
@@ -238,7 +244,7 @@ export function archive(repo: Repo, fs0: Feature[], tks: Ticket[], saved: Map<st
     const mine = tks.filter((t) => t.feature_id === f.id)
     const notes = new Map(mine.map((t) => [t.id, archivedNote(`resume:ticket:${t.id}`, 'the commits on its branch are', "role = 'engineer' AND ticket_id = ?", t.id)]))
     for (const t of mine) {
-      const tdir = path.join(fdir, 'tickets', t.key), note = notes.get(t.id)
+      const tdir = path.join(fdir, 'tickets', ticketFolder(t)), note = notes.get(t.id) // Bug 515: as notes.ts names it
       // the workspace's copy came along above: written again with its first line when an earlier session's (Bug 458)
       if (note?.older) fs.writeFileSync(path.join(tdir, 'HANDOFF.md'), `${note.text}\n`); else put(path.join(tdir, 'HANDOFF.md'), note?.text)
       put(path.join(tdir, 'LOG.md'), one<{ text: string }>("SELECT text FROM docs WHERE scope = ? AND key = 'handoff'", `ticket:${t.id}`)?.text)

@@ -1,15 +1,15 @@
 // A stand-in for HQ's scripted scenario runner (src/scenariorun.mjs) in tests, which have no browser: HQ runs this instead when HQ_SCENARIO_RUNNER names it,
 // in the same sandbox and the same throwaway checkout. Everything but the browser is real: the recorder seeds, starts, proxies, snapshots and resets the app.
 // A `navigate` step fetches the page through the recorder and then each script and stylesheet it names, as a browser would; other steps do nothing.
-// `expect` is looked for in the start page's HTML as it is after the steps.
-import fs from 'node:fs'
-import path from 'node:path'
+// `expect` is looked for in the start page's HTML as it is after the steps. It says how they went as scenariorun.mjs does: a signed line on its own stdout,
+// with the key HQ gave it on stdin (Bug 501).
 import { startRecording } from '../src/recorder.mjs'
+import { readKey, sayer } from '../src/resultline.mjs'
 
-const spec = JSON.parse(process.argv[2]), result = { started: null, why: null, output: null, steps: [], ms: 0 }
-const write = () => fs.writeFileSync(path.join(spec.out, 'result.json'), JSON.stringify(result))
+const say = sayer(readKey()), spec = JSON.parse(process.argv[2]), result = { started: null, why: null, output: null, steps: [], ms: 0 }
+const write = () => say('scenario', result)
 const started = await startRecording(spec)
-if (!started.rec) { result.started = false; result.why = started.why; result.output = started.output ?? null; write(); process.exit(0) }
+if (!started.rec) { result.started = false; result.why = started.why; result.output = started.output ?? null; await write(); process.exit(0) }
 const rec = started.rec; result.started = true
 for (const s of spec.steps) {
   try {
@@ -27,4 +27,4 @@ if (spec.expect?.length && result.steps.every((r) => r.ok)) {
   const there = (e) => html.includes(e.role ? `role="${e.role}"` : e.name ?? e.text)
   result.expect = spec.expect.map((e) => there(e) === e.visible ? { ok: true } : { ok: false, why: e.visible ? 'it isn\'t on the page' : 'it is still on the page' })
 }
-write(); await rec.stop(); process.exit(0)
+await write(); await rec.stop(); process.exit(0)

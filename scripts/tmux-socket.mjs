@@ -1,4 +1,4 @@
-// Fails when code in backend/, scripts/ or plugin/ runs tmux without naming its socket (`-S <path>` or `-L <name>`). A bare call goes to whatever
+// Fails when code in backend/, scripts/, plugin/ or bin/ runs tmux without naming its socket (`-S <path>` or `-L <name>`). A bare call goes to whatever
 // server TMUX or TMUX_TMPDIR points at. For whoever works on HQ that is the tmux their live HQ runs in, and a bare `tmux kill-server` there ends
 // it (Bugs 199, 226, 242, 259). The rule stood in CLAUDE.md and HQ's own calls still broke it: this is its check (Bug 295).
 //
@@ -67,8 +67,8 @@ export function tmuxCalls(text) {
 }
 
 const root = path.resolve(import.meta.dirname, '..')
-/** The files read: tracked code under backend/, scripts/ and plugin/. Not this script's own test: its examples of bare calls are meant to be there. */
-export const codeFiles = () => execFileSync('git', ['ls-files', 'backend', 'scripts', 'plugin'], { cwd: root, encoding: 'utf8' }).split('\n')
+/** The files read: tracked code under backend/, scripts/, plugin/ and bin/ (the published package's command, Bug 496). Not this script's own test: its examples of bare calls are meant to be there. */
+export const codeFiles = () => execFileSync('git', ['ls-files', 'backend', 'scripts', 'plugin', 'bin'], { cwd: root, encoding: 'utf8' }).split('\n')
   .filter((f) => /\.(ts|tsx|mjs|js)$/.test(f) && f !== 'backend/src/tmuxsocket.test.ts')
 /** The baseline file's one number: how many `call`s there are. */
 export const readBaseline = (text) => Number(/^calls\s+(\d+)$/m.exec(text)?.[1] ?? NaN)

@@ -94,12 +94,15 @@ test('a command HQ never hears the end of (refused, or its hook lost) puts the c
   await hq.hook(eng.id, { hook_event_name: 'Stop', last_assistant_message: 'Done.' }); await gone(left)
 })
 
-test("Try it on a ticket: what the app put in the background stays; what the engineer's commands leave there still goes", async () => {
+// Bug 518: a ticket is tried only once no engineer works in its folder (its finished, idle engineer is stopped as Try it starts), so no engineer's
+// command runs there during a try any more: what is left to check is the app's own.
+test("Try it on a ticket: what the app put in the background stays while it is tried, and goes when the try is over", async () => {
   const { repo, eng, wt } = await engineer('left-try')
   sh(wt, 'commit', '-q', '--allow-empty', '-m', 'done') // sh names an author: CI's git has none set, and a bare `git commit` fails there
   assert.equal((await hq.mcp(eng.id, 'update_handoff', { kind: 'before_pr', text: 'done' })).isError, false)
   assert.equal((await hq.mcp(eng.id, 'open_pr', { title: 'done', body: 'done\n\n## Deviations from approved plan\nNone' })).isError, false)
   const ticket = (await hq.state()).tickets.find((t: any) => t.worktree_path === wt).id
+  await hq.hook(eng.id, { hook_event_name: 'Stop', last_assistant_message: 'Done.' }) // its turn is over: Try it is refused while it still works there
   await hq.api(`previews/${repo.id}/command`, { command: 'npm start' })
   const r = await hq.api(`previews/${repo.id}/start`, { ticket }); assert.equal(r.status, 200, JSON.stringify(r.json))
   const apps = await orphan(wt) // began while the app was starting: for all HQ knows, the app's own database
@@ -107,9 +110,9 @@ test("Try it on a ticket: what the app put in the background stays; what the eng
   const p = await waitFor('the app to answer', async () => { const x = await preview(); return x?.status === 'running' ? x : null }, 20_000)
   await older() // clearly after the start-up
 
-  await bash(eng.id, 'PreToolUse'); const left = await orphan(wt); await bash(eng.id, 'PostToolUse') // the user asked for a change: tests run again
-  await gone(left); assert.ok(alive(apps), "the app's own"); assert.equal((await fetch(p.url)).status, 200)
+  assert.ok(alive(apps), "the app's own"); assert.equal((await fetch(p.url)).status, 200)
   assert.equal((await preview()).ticket_id, ticket)
+  assert.equal((await hq.state()).agents.find((a: any) => a.id === eng.id)?.status, 'exited', 'its finished engineer was stopped for the try')
   assert.equal((await hq.api(`previews/${repo.id}/start`, { ticket: null })).status, 200) // Back to main: nothing is using that folder now
   await gone(apps) // the run on the ticket is over: what it put in the background goes with it (Bug 100: not left to the next look)
 })

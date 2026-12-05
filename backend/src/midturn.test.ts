@@ -41,7 +41,10 @@ test('a spec change goes in at the working agent\'s next step, once; the mod get
   assert.equal(msg(f.id).delivery_method, 'mod'); assert.equal(msg(s.id).delivered_at, null)
   assert.equal(due, null) // a batch was handed out
   const notes = stepNotes(id)
-  assert.equal(notes, `HQ: this message came in while you work. Read it now, before your next step:\n\n[spec_change] from HQ [msg ${s.id}]: ${s.body}`)
+  // Bug 497: under a header only HQ writes (a mark of its own), the body quoted
+  assert.match(notes!, new RegExp(`^HQ: this message came in while you work\\. Read it now, before your next step:\\n\\n1 message, under a header <<(N-[0-9a-f]+) 1/1>> written by HQ`))
+  const mark = /<<(N-[0-9a-f]+) 1\/1>>/.exec(notes!)![1]
+  assert.ok(notes!.endsWith(`\n\n<<${mark} 1/1>> [spec_change] from HQ [msg ${s.id}]:\n> ${s.body}`), notes!)
   assert.deepEqual([msg(s.id).delivery_method, msg(s.id).delivered_at, msg(s.id).ack_at], ['hook', clock, clock])
   assert.equal(stepNotes(id), null, 'read once')
   const ev = one<{ payload: string }>("SELECT payload FROM events WHERE agent_id = ? AND kind = 'message.at_step'", id)!

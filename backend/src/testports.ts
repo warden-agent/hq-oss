@@ -17,7 +17,7 @@
 import fs from 'node:fs'
 import net from 'node:net'
 import path from 'node:path'
-import { execFile } from 'node:child_process'
+import { gitExec } from './gitsafe.ts'
 import { PATHS } from './config.ts'
 import { q } from './db.ts'
 import { emit } from './events.ts'
@@ -27,6 +27,7 @@ import { portHolders, whose } from './procs.ts'
 import { repos } from './records.ts'
 import type { MovedPort } from './smokerules.ts'
 import { claimCopy, copyPorts, handing, oneChoice, releaseCopy } from './copyports.ts'
+import { plainFolder, plainUnder, readPlain, writePlain } from './safefs.mjs'
 
 /** What HQ needs of a look's plan (smoke.ts LookPlan): the start steps, the user's checkout, and the ports already moved. */
 type Plan = { recipe: Recipe; repoPath: string; moved?: MovedPort[] }
@@ -133,7 +134,7 @@ const MAX_FILE = 2 * 1024 * 1024
 const HEAVY = new Set(['node_modules', '.venv', 'venv', '__pycache__', 'target', 'vendor', '.git', '.claude'])
 /** The tracked files of the checkout that mention the number at all (git grep: text files only, whole words). */
 const tracked = (wt: string, port: number): Promise<string[] | { error: string }> => new Promise((resolve) => {
-  execFile('git', ['-C', wt, 'grep', '-I', '-l', '-z', '-w', '-F', '-e', String(port), '--', '.'], { maxBuffer: 64 * 1024 * 1024 }, (err, out) => {
+  gitExec(['-C', wt, 'grep', '-I', '-l', '-z', '-w', '-F', '-e', String(port), '--', '.'], { maxBuffer: 64 * 1024 * 1024 }, (err, out) => {
     if (!err) return resolve(String(out).split('\0').filter(Boolean))
     if ((err as { code?: unknown }).code === 1) return resolve([]) // no file mentions it
     resolve({ error: String(err.message).split('\n').find((l) => l.startsWith('fatal:'))?.slice(7).trim() || 'git grep failed' })
@@ -143,7 +144,8 @@ const tracked = (wt: string, port: number): Promise<string[] | { error: string }
 function copiedFiles(wt: string, copied: string[]): string[] {
   const out: string[] = []
   for (const name of copied) {
-    const at = path.join(wt, name); let st: fs.Stats; try { st = fs.lstatSync(at) } catch { continue }
+    const at = path.join(wt, name); if (!plainUnder(wt, at)) continue // Bug 509: never through a link
+    let st: fs.Stats; try { st = fs.lstatSync(at) } catch { continue }
     if (st.isFile()) out.push(name)
     else if (st.isDirectory() && !HEAVY.has(path.basename(name))) {
       for (const f of fs.readdirSync(at).slice(0, 200)) { try { if (fs.lstatSync(path.join(at, f)).isFile()) out.push(path.join(name, f)) } catch { /* gone */ } }
@@ -153,16 +155,18 @@ function copiedFiles(wt: string, copied: string[]): string[] {
 }
 type Found = { files: string[]; unsure: { file: string; line: number }[] }
 /** Where the checkout writes `port`: the files with an address to rewrite, and every place that names it another way. Only real files inside the checkout
- *  are read (a link could lead out of it), and nothing of a file's text is kept: a copied .env holds the user's keys. */
+ *  are read, with no link on the way there either (Bug 509: a link could lead out of it), and nothing of a file's text is kept: a copied .env holds the
+ *  user's keys. */
 async function find(wt: string, port: number, copied: string[]): Promise<Found | { error: string }> {
   const t = await tracked(wt, port); if ('error' in t) return t
   const found: Found = { files: [], unsure: [] }
   for (const f of [...new Set([...t, ...copiedFiles(wt, copied)])].filter(scanned)) {
-    const at = path.resolve(wt, f); if (!at.startsWith(wt + path.sep)) continue
+    const at = path.resolve(wt, f); if (!at.startsWith(wt + path.sep) || !plainUnder(wt, at)) continue
     let st: fs.Stats; try { st = fs.lstatSync(at) } catch { continue }
     if (!st.isFile()) continue
     if (st.size > MAX_FILE) { if (t.includes(f)) found.unsure.push({ file: f, line: 0 }); continue } // too big to read through: HQ can't say it's fine
-    const text = fs.readFileSync(at, 'utf8'); if (text.includes('\0')) continue // a database, an image
+    let text: string; try { text = readPlain(at, { under: wt }) } catch { continue } // replaced meanwhile, or a hard link
+    if (text.includes('\0')) continue // a database, an image
     const m = mentions(text, port, f)
     if (m.addresses) found.files.push(f)
     found.unsure.push(...m.unsure.map((line) => ({ file: f, line })))
@@ -170,22 +174,24 @@ async function find(wt: string, port: number, copied: string[]): Promise<Found |
   return found
 }
 
-/** The part's package.json scripts in the checkout ({} without one). */
-function scriptsIn(dir: string): Record<string, unknown> {
-  try { const s = (JSON.parse(fs.readFileSync(path.join(dir, 'package.json'), 'utf8')) as { scripts?: unknown }).scripts; return s && typeof s === 'object' ? s as Record<string, unknown> : {} }
-  catch { return {} }
+/** The part's package.json scripts in the checkout `wt` ({} without one, or through a link: Bug 509). */
+function scriptsIn(wt: string, dir: string): Record<string, unknown> {
+  try {
+    const s = (JSON.parse(readPlain(path.join(wt, dir, 'package.json'), { under: wt })) as { scripts?: unknown }).scripts
+    return s && typeof s === 'object' ? s as Record<string, unknown> : {}
+  } catch { return {} }
 }
 /** Does code in the part's folder read the variable PORT (a Vite config's `port: Number(process.env.PORT)`)? Then the tool may get HQ's port after all.
  *  The files HQ reads for the port only (scanned): a Dockerfile's `ENV PORT` is no run of HQ's. */
 const readsPort = (wt: string, dir: string): Promise<boolean> => new Promise((resolve) => {
-  execFile('git', ['-C', wt, 'grep', '-I', '--null', '-w', '-F', '-e', 'PORT', '--', dir], { maxBuffer: 16 * 1024 * 1024 }, (err, out) => {
+  gitExec(['-C', wt, 'grep', '-I', '--null', '-w', '-F', '-e', 'PORT', '--', dir], { maxBuffer: 16 * 1024 * 1024 }, (err, out) => {
     if (err) return resolve(false) // no match (1), or no checkout: nothing found that reads it
     resolve(String(out).split('\n').some((l) => { const [file = '', text = ''] = l.split('\0'); return scanned(file) && READS_PORT.test(text) }))
   })
 })
 /** Bug 382: why HQ can't tell a copy of `part` another port (its start command runs a tool that picks its own), or null. */
 async function deaf(wt: string, part: { run: string; dir: string }, port: number): Promise<string | null> {
-  const tool = ownPort(part.run, port, scriptsIn(path.join(wt, part.dir))); if (!tool) return null
+  const tool = ownPort(part.run, port, scriptsIn(wt, part.dir)); if (!tool) return null
   if (await readsPort(wt, part.dir)) return null
   return `its start command runs ${tool}, which uses its own port unless the command names one`
 }
@@ -241,6 +247,8 @@ export async function placePorts<P extends Plan>(wt: string, plan: P, copied: st
     claimCopy(wt, repo?.id ?? null, plan.recipe.parts.flatMap((p) => p.port === 'auto' || held.some((h) => h.part === p.name) ? [] : [p.port]))
   })
   if (!held.length) return { plan }
+  // Bug 509: what ran in the checkout may have replaced it with a link: nothing in it is read or changed then
+  if (!plainFolder(wt)) { releaseCopy(wt); return { skip: "HQ's test copy of the app is no longer a plain folder (something run in it replaced the folder with a link), so HQ changed nothing in it" } }
   const root = fs.realpathSync(wt)
   const todo: { part: string; from: number; who: string; fix: string; files: string[] }[] = []
   for (const h of held) {
@@ -253,7 +261,9 @@ export async function placePorts<P extends Plan>(wt: string, plan: P, copied: st
   for (const m of todo) {
     let to = await freePort(); for (let i = 0; (taken.has(to) || badPort(to)) && i < 20; i++) to = await freePort() // Bug 409: never one browsers refuse
     taken.add(to); claimCopy(wt, repo?.id ?? null, [to])
-    for (const f of m.files) { const at = path.join(root, f); fs.writeFileSync(at, moveAddresses(fs.readFileSync(at, 'utf8'), m.from, to)) }
+    for (const f of m.files) { // Bug 509: read and written again with no link on the way
+      const at = path.join(root, f); writePlain(at, moveAddresses(readPlain(at, { under: root }), m.from, to))
+    }
     moved.push({ part: m.part, from: m.from, to, by: m.who, fix: m.fix })
     emit({ agentId: null, source: 'system', kind: 'testrun.port_moved', payload: { repo: repo?.name ?? null, part: m.part, from: m.from, to, by: m.who, files: m.files } })
   }

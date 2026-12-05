@@ -6,11 +6,14 @@
 // safe: HQ's answer to a permission request doesn't change by asking twice, and a plan sent again re-attaches to its review
 // (gate.ts). If HQ is still away at the limit, the agent is told to stop and wait, and a note is left in its folder: the
 // backend sees it when it's back (agents.ts) and tells the agent to carry on, so the wait has something that ends it.
+// Bug 491: each try first asks the server to prove it is HQ (hqhello.mjs), and only then sends the token, so a program that took HQ's port while it
+// was down gets neither the token nor a chance to answer "allow". Such a server counts as HQ being away.
 // Plain Node with no imports from HQ: it runs with the backend's node, as a child of the agent's Claude Code.
 // Usage: node hookwait.mjs <hooks URL, without the token> <token file> <time limit in seconds>
 import fs from 'node:fs'
 import http from 'node:http'
 import path from 'node:path'
+import { whoIsThere } from './hqhello.mjs'
 
 const [base = '', tokenFile = '', limitArg = '600'] = process.argv.slice(2)
 const RETRY_MS = Number(process.env.HQ_HOOKWAIT_RETRY_MS ?? 1000)
@@ -30,12 +33,11 @@ function readStdin() {
 
 /** One POST. `away`: nothing answered (not listening, or the connection broke before the whole answer). Otherwise the status
  *  and body. Its own connection each time, cut at the deadline. The token goes in the X-HQ-Token header (Bug 87), so no error
- *  can show it; `inPath` sends it the old way, `/hooks/<token>`, to a backend from before that change. */
-function post(body, token, inPath) {
+ *  can show it, and never in the URL: HQ takes it there only from agents started before Bug 510 (their settings run this file too). */
+function post(body, token) {
   return new Promise((resolve) => {
-    const left = deadline - Date.now(), url = base.replace(/\/$/, '') + (inPath ? `/${token}` : '')
-    const headers = { 'content-type': 'application/json', ...(inPath ? {} : { 'x-hq-token': token }) }
-    const req = http.request(url, { method: 'POST', agent: false, headers }, (res) => {
+    const left = deadline - Date.now()
+    const req = http.request(base, { method: 'POST', agent: false, headers: { 'content-type': 'application/json', 'x-hq-token': token } }, (res) => {
       const chunks = []; let whole = false
       res.on('data', (c) => chunks.push(c)); res.on('error', () => {})
       res.on('end', () => { whole = true; resolve({ status: res.statusCode ?? 0, text: Buffer.concat(chunks).toString('utf8') }) })
@@ -51,9 +53,11 @@ const body = await readStdin()
 let token = ''
 try { token = fs.readFileSync(tokenFile, 'utf8').trim() } catch { /* deleted: HQ ended the session */ }
 if (!token) { await answer(deny(ENDED)); process.exit(0) }
+let told = false
 for (;;) {
-  let r = await post(body, token, false)
-  if (!r.away && r.status === 404) r = await post(body, token, true) // a backend that doesn't read the header yet
+  const who = await whoIsThere(base, 'hooks', tokenFile, Math.max(1, Math.min(5000, deadline - Date.now())))
+  if (who === 'other' && !told) { told = true; process.stderr.write('hq hook: something other than HQ answers on its port; waiting for HQ\n') }
+  const r = who === 'hq' || who === 'unchecked' ? await post(body, token) : { away: true }
   if (!r.away && r.status >= 200 && r.status < 300) { await answer(r.text); process.exit(0) }
   if (!r.away && (r.status === 401 || r.status === 403)) { await answer(deny(ENDED)); process.exit(0) }
   if (!r.away && r.status !== 502 && r.status !== 503 && r.status !== 504) {

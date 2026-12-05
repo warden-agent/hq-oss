@@ -4,6 +4,7 @@ import path from 'node:path'
 import fs from 'node:fs'
 import { createHash, randomBytes } from 'node:crypto'
 import { CHECKED_VERSION } from './claudeversion.ts'
+import { keepSecret, readSecret, TOKEN_SHAPE, type Kept } from './secretfile.ts'
 
 export const HQ_HOME = process.env.HQ_HOME ?? path.join(os.homedir(), '.hq')
 export const PATHS = {
@@ -18,14 +19,19 @@ export const PATHS = {
   bin: path.join(HQ_HOME, 'bin'),
   plugin: path.join(HQ_HOME, 'plugin'),          // the hq mod (copied from the repo at setup)
   uiToken: path.join(HQ_HOME, 'ui-token'),
+  uiLink: path.join(HQ_HOME, 'ui-link'),         // the link that signs the user in (the token in it), 0600, written at each start: never printed (Bug 512)
   testCmds: path.join(HQ_HOME, 'test-cmds.json'), // each project's test command, for the Bash hook to read while HQ is down (Bug 112, heavy.ts saveTestCmds)
 }
-for (const p of [PATHS.home, PATHS.agents, PATHS.workspaces, PATHS.roles, PATHS.logs, PATHS.bin]) fs.mkdirSync(p, { recursive: true })
-/** Engineers' shared package caches (uv, pip). Not under $HOME: Claude Code ignores a --settings sandbox allowWrite under a denied
- *  read path, and engineers can't read home (spike 2026-10-29). The real path, since the sandbox compares real paths. */
+// the owner's only (Bug 512); privatehome.ts makes what is already there so at each start
+for (const p of [PATHS.home, PATHS.agents, PATHS.workspaces, PATHS.roles, PATHS.logs, PATHS.bin]) fs.mkdirSync(p, { recursive: true, mode: 0o700 })
+/** The folder of HQ's package caches (npm's, pnpm's, Yarn's, Bun's, uv's, pip's, Go's, cargo's, Corepack's), with one folder per project in it (Bug 517,
+ *  cachedirs.ts: made, checked and split there). Not under $HOME: Claude Code ignores a --settings sandbox allowWrite under a denied read path, and engineers
+ *  can't read home (spike 2026-10-29). One per HQ, named by its home, as AGENT_TMP. By its parent's real path, since the sandbox compares real paths; the
+ *  folder itself is never followed (a link put there is refused, never taken for where it points). */
 export const ENGINEER_CACHE = (() => {
-  const p = process.env.HQ_ENGINEER_CACHE ?? path.join(os.tmpdir(), 'hq-engineer-cache')
-  fs.mkdirSync(p, { recursive: true, mode: 0o700 }); return fs.realpathSync(p)
+  const p = path.resolve(process.env.HQ_ENGINEER_CACHE
+    ?? path.join(os.tmpdir(), `hq-cache-${createHash('sha256').update(path.resolve(HQ_HOME)).digest('hex').slice(0, 6)}`))
+  try { return path.join(fs.realpathSync(path.dirname(p)), path.basename(p)) } catch { return p }
 })()
 
 /** Each agent's own temp folder is this followed by its id: Claude Code's scratch files and every command's TMPDIR go there
@@ -42,9 +48,7 @@ export const PORTS = {
   mcp: Number(process.env.HQ_MCP_PORT ?? 4782),     // HTTP MCP server "hq"
 }
 export const BIND = '127.0.0.1'
-// GitHub identity the backend uses for clone/fetch (gh's credential helper reads this account's config dir).
-export const GITHUB_ACCOUNT = process.env.HQ_GITHUB_ACCOUNT ?? 'warden-agent'
-export const GH_CONFIG_DIR = process.env.HQ_GH_CONFIG_DIR ?? path.join(os.homedir(), '.config', 'gh-warden-bot')
+// The GitHub account the backend acts as has no default: the user chooses it (ghaccount.ts, Bug 492).
 /** The Claude Code HQ's agents run: HQ's own copy of the version it was checked on (claudeversion.ts, Bug 97), in ~/.hq/bin. HQ_CLAUDE_VERSION picks another
  *  version's copy and HQ_CLAUDE_BIN any binary; HQ then says its agents run a version it wasn't checked on (claudecheck.ts). */
 export const PINNED_VERSION = process.env.HQ_CLAUDE_VERSION ?? CHECKED_VERSION
@@ -80,6 +84,9 @@ export const DEFAULTS = {
   app_look: 'on', // auto mode opens the app in a headless browser before each merge (smoke.ts); 'off': it merges on the tests alone
   plan_check: 'on', // auto mode has a fresh reader check each plan against the ticket's criteria (plancheck.ts); 'off': it approves every plan at once
   diff_check: 'on', // auto mode has a fresh reader check a risky ticket's changes before it merges (diffcheck.ts); 'off': it merges on the tests alone
+  // Bug 495: after auto mode merges, the preview keeps running what it ran and offers "Restart on main" ('wait'): code nobody has read doesn't start on this
+  // machine, outside HQ's sandbox, by itself. 'restart': it restarts on main by itself, as after the user's own merge
+  preview_after_auto: 'wait',
   tester: 'on', // as an auto run ends, a code-blind tester uses the app in a browser (uitester.ts); 'off': the run ends without it. A project can turn it off too
   // Bug 371, the owner's call: with auto mode off, a started ticket whose spec or criteria change after its plan was handed in goes back to a new plan the user
   // approves before its engineer builds on (replan.ts); 'off': its engineer builds the change on the plan approved before (the change was the user's own request)
@@ -125,6 +132,7 @@ export const CHOICES: Record<string, readonly (string | number)[]> = {
   model_mode: MODE_NAMES,
   context_limit: [100_000, 150_000, 200_000], context_action: ['warn', 'auto'], after_fresh_start: ['continue', 'wait'], app_look: ['on', 'off'],
   plan_check: ['on', 'off'], diff_check: ['on', 'off'], tester: ['on', 'off'], replan_on_change: ['on', 'off'], sandbox_system_certs: ['off', 'on'],
+  preview_after_auto: ['wait', 'restart'],
 }
 /** An engineer's context warning for each TPM preset: about two-thirds, since an engineer's context fills with stale code and
  *  test output that a fresh session reads again from the files. */
@@ -148,7 +156,12 @@ export function validSetting(key: string, value: unknown): string | null {
   return null
 }
 
+/** A token: 24 random bytes as base64url, 32 characters (secretfile.ts TOKEN_SHAPE). */
 export function newToken(): string { return randomBytes(24).toString('base64url') }
-export function uiToken(): string {
-  try { return fs.readFileSync(PATHS.uiToken, 'utf8').trim() } catch { const t = newToken(); fs.writeFileSync(PATHS.uiToken, t, { mode: 0o600 }); return t }
-}
+let ui: Kept | null = null
+/** HQ's UI token, kept in its file (Bug 513): taken only in newToken's shape, so an empty file (a full disk on the first start), spaces or a short word
+ *  is made again and the user told (index.ts); a good one is never touched. Read once per start; throws SecretUnwritable when it can't be written. */
+export function uiTokenKept(): Kept { return ui ??= keepSecret(PATHS.uiToken, TOKEN_SHAPE, newToken, 'the token that signs you in') }
+export const uiToken = (): string => uiTokenKept().value
+/** The UI token as its file holds it, without making one: null when there is none of its shape (secrets.ts, which only looks). */
+export const readUiToken = (): string | null => readSecret(PATHS.uiToken, TOKEN_SHAPE)

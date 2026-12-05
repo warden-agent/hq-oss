@@ -4,7 +4,9 @@
 // bares: { <slug>: <bare repo> } where a PR merge makes its merge commit; refuseMerge: GitHub's reason for a 405;
 // beforeMerge: a shell command run once as a PR merges; refuseCreate: GitHub's reason for a 403 on opening a PR). Pushes and fetches go to a local bare
 // repo through git's url.insteadOf, so no network is used. New projects: `login` (null = logged out), `repos` (made with
-// POST user/repos, each a bare repo under FAKE_GH_BARE/<owner>/<name>.git unless `noBare`, so the push fails).
+// POST user/repos, each a bare repo under FAKE_GH_BARE/<owner>/<name>.git unless `noBare`, so the push fails). Bug 492: `logins`:
+// { <GH_CONFIG_DIR>: login } for gh run with that folder (one not listed: logged out); every call's folder is logged to FAKE_GH_STATE.dirs.
+const E2E_LOGIN = 'hq-e2e-bot' // a made-up account
 import path from 'node:path'
 import { execFileSync } from 'node:child_process'
 import fs from 'node:fs'
@@ -13,13 +15,15 @@ const load = () => { try { return JSON.parse(fs.readFileSync(file, 'utf8')) } ca
 const flag = (n) => { const i = args.indexOf(n); return i >= 0 ? args[i + 1] : undefined }
 const field = (k) => args.filter((a, i) => args[i - 1] === '-f').map((a) => a.split('=')).find(([x]) => x === k)?.slice(1).join('=')
 fs.appendFileSync(`${file}.log`, `${JSON.stringify(args)}\n`)
+fs.appendFileSync(`${file}.dirs`, `${process.env.GH_CONFIG_DIR ?? ''}\n`)
+const loginOf = (s) => process.env.GH_CONFIG_DIR && s.logins ? (s.logins[process.env.GH_CONFIG_DIR] ?? null) : s.login
 const save = (s) => fs.writeFileSync(file, JSON.stringify(s))
 if (args[0] === 'api' && args[1] === 'user') {
-  const l = load().login; if (l === null) { console.error('gh: Bad credentials (HTTP 401)'); process.exit(1) }
-  console.log(l ?? 'warden-agent'); process.exit(0)
+  const l = loginOf(load()); if (l === null) { console.error('gh: Bad credentials (HTTP 401)'); process.exit(1) }
+  console.log(l ?? E2E_LOGIN); process.exit(0)
 }
 if (args[0] === 'api' && args.includes('user/repos')) {
-  const s = load(), name = field('name'), slug = `${s.login ?? 'warden-agent'}/${name}`
+  const s = load(), name = field('name'), slug = `${loginOf(s) ?? E2E_LOGIN}/${name}`
   if (!s.noBare) execFileSync('git', ['init', '-q', '--bare', '-b', 'main', path.join(process.env.FAKE_GH_BARE, `${slug}.git`)])
   s.repos = [...(s.repos ?? []), slug]; save(s); console.log(JSON.stringify({ slug, ownerId: 7 })); process.exit(0)
 }

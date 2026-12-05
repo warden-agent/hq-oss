@@ -251,6 +251,22 @@ test('only real files inside the checkout are read or changed: a link out of it 
   assert.ok('skip' in not && /couldn't run its own copy on another port: it couldn't search the code \(not a git repository/.test(not.skip), JSON.stringify(not))
 })
 
+// Bug 509: a folder on the way (not only the file itself) may be a link a branch committed or a run made: what it leads to is never read or rewritten,
+// and a checkout replaced by a link is not touched at all
+test('Bug 509: no port is rewritten through a linked folder, nor in a checkout that was replaced by a link', async () => {
+  const { wt, plan } = checkout(), dummy = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'hq-testports-dummy-')))
+  fs.writeFileSync(path.join(dummy, '.env'), 'API=http://localhost:8000\n'); fs.writeFileSync(path.join(dummy, 'vite.config.ts'), VITE)
+  fs.mkdirSync(path.join(wt, 'server')); fs.writeFileSync(path.join(wt, 'server', 'x'), ''); sh(wt, 'add', '-A'); sh(wt, 'commit', '-qm', 'server') // tracked
+  fs.rmSync(path.join(wt, 'server'), { recursive: true }); fs.symlinkSync(dummy, path.join(wt, 'server'))
+  fs.rmSync(path.join(wt, 'frontend'), { recursive: true }); fs.symlinkSync(dummy, path.join(wt, 'frontend')) // a tracked file's folder, swapped by a run
+  const got = await placePorts(wt, plan, ['server/.env'], mac); assert.ok('plan' in got, JSON.stringify(got))
+  assert.equal(fs.readFileSync(path.join(dummy, '.env'), 'utf8'), 'API=http://localhost:8000\n'); assert.equal(fs.readFileSync(path.join(dummy, 'vite.config.ts'), 'utf8'), VITE)
+  const two = checkout(); fs.renameSync(two.wt, `${two.wt}-real`); fs.symlinkSync(`${two.wt}-real`, two.wt)
+  const claims = copyPorts().size, not = await placePorts(two.wt, two.plan, ['backend/.env'], mac)
+  assert.ok('skip' in not && /no longer a plain folder .*changed nothing in it/.test(not.skip), JSON.stringify(not))
+  assert.equal(fs.readFileSync(path.join(`${two.wt}-real`, 'frontend/vite.config.ts'), 'utf8'), VITE); assert.equal(copyPorts().size, claims, 'its ports are given back')
+})
+
 test('heldBy: this HQ\'s own preview is named, of this project or another, by any of its parts\' ports', async () => {
   run("INSERT INTO repos(id, name, path, kind, created_at) VALUES ('r1', 'shop', '/tmp/hq-testports-shop', 'local', 1), ('r2', 'garden', '/tmp/hq-testports-garden', 'local', 1)")
   run("INSERT INTO previews(id, status, port, updated_at) VALUES ('r1', 'running', 3090, 1), ('r2', 'stopped', 3091, 1)")

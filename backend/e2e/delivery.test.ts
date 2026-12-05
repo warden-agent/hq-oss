@@ -279,14 +279,17 @@ test('Bug 110: a typed line can\'t be taken for a command: a message that starts
   await takeLaunch(tpm.id); await draw(tpm, INTERRUPTED, 'Interrupted'); await interrupt(tpm)
   await say(tpm.id, '/clear the old list, please'); assert.deepEqual(await hq.modNext(tpm.id), {})
   const id = await typed(tpm), m = await msgNow('/clear the old list, please')
-  const line = `HQ message batch ${id}: [fyi] from the user [msg ${m.id}]: /clear the old list, please`
-  await waitFor('the labelled line in the terminal', () => pane(tpm).includes(line))
+  // Bug 497: under the batch's count line, a header with its mark, the words quoted
+  const head = `HQ message batch ${id}: 1 message, under a header <<${id} 1/1>> written by HQ`, end = `<<${id} 1/1>> [fyi] from the user [msg ${m.id}]: > /clear the old list, please`
+  const line = await waitFor('the labelled line in the terminal', () => { const p = pane(tpm).replace(/\n/g, ''), at = p.indexOf(head), to = p.indexOf(end, at)
+    return at >= 0 && to > at ? p.slice(at, to + end.length) : null })
   await hq.hook(tpm.id, { hook_event_name: 'UserPromptSubmit', prompt: line }); assert.ok((await msgNow('/clear the old list, please')).ack_at)
   await say(tpm.id, '!ls'); await say(tpm.id, 'and a second one') // still interrupted: no Stop yet. The batch starts with the first message's "!"
   assert.deepEqual(await hq.modNext(tpm.id), {})
   const id2 = await typed(tpm, 2)
-  const both = new RegExp(`HQ message batch ${id2}: \\[fyi\\] from the user \\[msg [^\\]]+\\]: !ls \\[fyi\\] from the user \\[msg [^\\]]+\\]: and a second one`)
-  await waitFor('both messages on one labelled line', () => both.test(pane(tpm)))
+  const user = '\\[fyi\\] from the user \\[msg [^\\]]+\\]:'
+  const both = new RegExp(`HQ message batch ${id2}: 2 messages, .*<<${id2} 1/2>> ${user} > !ls <<${id2} 2/2>> ${user} > and a second one`)
+  await waitFor('both messages on one labelled line', () => both.test(pane(tpm).replace(/\n/g, '')))
 })
 
 test('Bug 110: an interrupt outlives a backend restart, and a long message is typed whole', async () => {
@@ -447,11 +450,13 @@ test('Bug 146: a message that starts with / or ! goes to the mod labelled, not a
   await say(tpm.id, '/average would be a nicer name')
   const b = (await hq.modNext(tpm.id)).batch, m = await msgNow('/average would be a nicer name')
   // `$.prompt.submit` refuses a text that begins with "/" (2.1.322). Not raw, the mod puts "HQ message batch <id>:" in front of it
-  assert.equal(b.raw, false); assert.equal(b.asUser, false); assert.equal(b.text, `[fyi] from the user [msg ${m.id}]: /average would be a nicer name`)
+  assert.equal(b.raw, false); assert.equal(b.asUser, false); assert.ok(b.text.endsWith(`<<${b.id} 1/1>> [fyi] from the user [msg ${m.id}]:\n> /average would be a nicer name`), b.text)
+  assert.match(b.text, /^1 message, under a header/) // Bug 497: it starts with the count, never with the user's "/"
   await deliver(b, `HQ message batch ${b.id}:\n${b.text}`); assert.ok((await msgNow('/average would be a nicer name')).ack_at, 'acknowledged by the prompt')
   for (const body of ['  /api/users is slow', '!echo hi']) { // a space in front is no help: the line is trimmed
     await say(tpm.id, body); const x = (await hq.modNext(tpm.id)).batch
-    assert.equal(x.raw, false, body); assert.match(x.text, /^\[fyi\] from the user \[msg [^\]]+\]: /); await deliver(x, `HQ message batch ${x.id}:\n${x.text}`)
+    assert.equal(x.raw, false, body)
+    assert.match(x.text, /^1 message, .*\n\n<<B-[0-9a-f]+ 1\/1>> \[fyi\] from the user \[msg [^\]]+\]:\n> /s); await deliver(x, `HQ message batch ${x.id}:\n${x.text}`)
   }
   for (const body of ['Rename it to average, please.', '2 more things: …', 'Ünïcode first.']) { // what the rule must not catch
     await say(tpm.id, body); const x = (await hq.modNext(tpm.id)).batch
@@ -721,7 +726,7 @@ test('Bug 370: a change of mind reaches a working engineer at its next step, als
   const sub = await step('PostToolUse', { agent_id: 'helper-1' }); assert.equal(carried(sub), '', "a helper's step is not its own")
   const gone = await step('PostToolUseFailure', { error: 'Interrupted', is_interrupt: true }); assert.equal(carried(gone), '', 'an interrupted step carries nothing')
   const first = await step('PostToolUse')
-  assert.match(carried(first), /^HQ: this message came in while you work\. Read it now, before your next step:\n\n\[spec_change\] from HQ \[msg [\w-]+\]: /)
+  assert.match(carried(first), /^HQ: this message came in while you work\. Read it now, before your next step:\n\n1 message, .*\n\n<<N-[0-9a-f]+ 1\/1>> \[spec_change\] from HQ \[msg [\w-]+\]:\n> /s)
   assert.ok(carried(first).endsWith(notice), carried(first))
   const [n1] = await notices(); assert.deepEqual([n1.reason, n1.delivery_method, !!n1.ack_at], ['spec_change', 'hook', true]) // ✓ read on the page
   assert.equal(carried(await step('PostToolUse')), '', 'once')

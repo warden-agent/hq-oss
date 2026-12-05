@@ -7,16 +7,20 @@
 // Nothing waits for good: after <away limit> seconds of asking with no HQ, or <total limit> seconds in all, the command goes ahead anyway.
 // Which commands are heavy: heavykind.ts, the rules HQ itself goes by, with the project's own test command from the file HQ keeps for this (heavy.ts
 // saveTestCmds). Both are read only once HQ doesn't answer, so a command with HQ up costs one request.
+// Bug 491: each try first asks the server to prove it is HQ (hqhello.mjs), and only then sends the token; a server that can't is HQ being away.
 // Plain Node: it runs with the backend's node, as a child of the agent's Claude Code. The token goes in the X-HQ-Token header, never in the URL (Bug 87).
 // Usage: node turnwait.mjs <hooks URL> <token file> <away limit s> <total limit s> <test commands file> <repo id>
 import fs from 'node:fs'
 import http from 'node:http'
+import { whoIsThere } from './hqhello.mjs'
 
 const [base = '', tokenFile = '', awayArg = '600', totalArg = '1845', cmdsFile = '', repoId = ''] = process.argv.slice(2)
 const RETRY_MS = Number(process.env.HQ_HOOKWAIT_RETRY_MS ?? 1000)
 const deadline = Date.now() + Number(totalArg) * 1000, awayLimitMs = Number(awayArg) * 1000
 /** No decision: Claude Code starts the command. Also what a hook that failed used to mean. */
 const GO = '{}'
+/** heavykind beside this file: .ts in a checkout, .js in the published package's build (Bug 496: never a .ts under node_modules, which Node won't run). */
+const OWN_RULES = fs.existsSync(new URL('./heavykind.ts', import.meta.url)) ? './heavykind.ts' : './heavykind.js'
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
 const answer = (s) => new Promise((r) => process.stdout.write(s, () => r(undefined)))
@@ -48,7 +52,7 @@ function testCmd() {
 async function heavy(body) {
   try {
     const hook = JSON.parse(body.toString('utf8')), input = hook.tool_input ?? {}
-    const { heldKind } = await import('./heavykind.ts')
+    const { heldKind } = await import(OWN_RULES)
     return !!heldKind({ command: String(input.command ?? ''), background: input.run_in_background === true, plan: hook.permission_mode === 'plan' }, testCmd())
   } catch { return false }
 }
@@ -59,7 +63,8 @@ try { token = fs.readFileSync(tokenFile, 'utf8').trim() } catch { /* deleted: HQ
 if (!token) await go()
 let waits, awayMs = 0
 for (;;) {
-  const r = await post(body, token)
+  const who = await whoIsThere(base, 'hooks', tokenFile, Math.max(1, Math.min(5000, deadline - Date.now())))
+  const r = who === 'hq' || who === 'unchecked' ? await post(body, token) : { away: true }
   if (!r.away && r.status >= 200 && r.status < 300) await go(r.text.trim() ? r.text : GO)
   if (!r.away && r.status !== 502 && r.status !== 503 && r.status !== 504) await go() // HQ is there and said no to the request itself (a token it ended, an error)
   waits ??= await heavy(body)

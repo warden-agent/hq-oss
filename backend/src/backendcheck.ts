@@ -7,6 +7,8 @@
 // recording folders added and nothing else in reach.
 // Spike on the real 2.1.322, 2026-11-17: with `--tools Read,Grep,Glob` there is no Bash, Edit or Write; Read inside the working folder works, and Read of
 // ~/.hq/ui-token or any other file outside it is refused ("Claude requested permissions to read …") as a permission denial; structured output still works.
+// Bug 534: so is a link in the checkout or a recording that leads outside them (main can hold a committed link); checker.ts `call` adds HQ's own settings to
+// these calls, which say it and shut a project's secret files too (readerSettings).
 import { q } from './db.ts'
 import { modelsOf } from './roles.ts'
 import { call, PLAIN } from './checker.ts'
@@ -51,6 +53,11 @@ const SCHEMA = JSON.stringify({ type: 'object', required: ['scenarios'], propert
   properties: { scenario: { type: 'string' }, clean: { type: 'boolean' }, line: { type: 'string' }, findings: { type: 'array', maxItems: MAX_PER_SCENARIO, items: { type: 'object',
     required: ['type', 'what', 'expected', 'why', 'rows'], properties: { type: { type: 'string', enum: ['ui', 'backend', 'unspecified'] }, criterion: { type: 'string' },
       what: { type: 'string' }, expected: { type: 'string' }, why: { type: 'string' }, rows: { type: 'array', items: { type: 'string' } } } } } } } } } })
+
+/** The checker's flags: its model, Read, Grep and Glob only, no MCP server, the recording folders it reads added (checker.ts `call` adds HQ's read settings
+ *  for those and its working folder, Bug 534), and its answer in the form below. */
+export const checkerArgs = (m: string, recDirs: string[]): string[] => ['--model', m, '--tools', 'Read,Grep,Glob', '--strict-mcp-config', '--mcp-config', '{"mcpServers":{}}',
+  ...recDirs.flatMap((d) => ['--add-dir', d]), ...PLAIN, '--json-schema', SCHEMA, '--system-prompt', CHECKER_SYSTEM]
 
 /** The project's backend criteria, newest tickets first, named "T-03 A4": every merged ticket's, because the tester used the whole app. */
 export function backendCriteria(repoId: string): Named[] {
@@ -114,8 +121,7 @@ export async function checkRun(repo: Repo, runId: string, scenarios: ScenarioRun
     for (let i = 0; i < have.length; i += BATCH) {
       const batch = have.slice(i, i + BATCH), m = model(repo.id)
       const c = await call({ cwd: wt, signal, timeoutMs: TIMEOUT_MS, prompt: checkerPrompt({ criteria, decisions: dec, endpoints, batch }),
-        args: ['--model', m, '--tools', 'Read,Grep,Glob', '--strict-mcp-config', '--mcp-config', '{"mcpServers":{}}', ...batch.flatMap((b) => ['--add-dir', b.rec.dir]),
-          ...PLAIN, '--json-schema', SCHEMA, '--system-prompt', CHECKER_SYSTEM] })
+        args: checkerArgs(m, batch.map((b) => b.rec.dir)) })
       if (c.kind === 'stopped') return 'stopped' as const
       if (c.kind === 'error') { notes.push(`the backend checker couldn't judge ${batch.map((b) => b.run.scenario.id).join(', ')} (${c.why})`); continue }
       out.ms += c.ms; out.tokens += c.tokens
@@ -140,8 +146,7 @@ export async function checkReplay(repo: Repo, o: { criterion: Named | null; what
     goal: `Before the fix: ${o.what}. Should be: ${o.expected}` }, steps: o.steps, findings: [], recording: o.rec.id, outcome: 'ok' }
   const c = await call({ signal, timeoutMs: TIMEOUT_MS, prompt: checkerPrompt({ criteria: o.criterion ? [o.criterion] : [{ name: 'RULE', text: o.expected }], decisions: [],
     endpoints: inputs().endpoints(repo.id),
-    batch: [{ run: s, rec: o.rec }] }), args: ['--model', model(repo.id), '--tools', 'Read,Grep,Glob', '--strict-mcp-config', '--mcp-config', '{"mcpServers":{}}', '--add-dir', o.rec.dir,
-    ...PLAIN, '--json-schema', SCHEMA, '--system-prompt', CHECKER_SYSTEM] })
+    batch: [{ run: s, rec: o.rec }] }), args: checkerArgs(model(repo.id), [o.rec.dir]) })
   if (c.kind === 'stopped') return 'stopped'
   if (c.kind === 'error') return { result: 'unknown', why: `the checker couldn't judge the replay (${c.why})` }
   const v = keepVerdicts(c.r.structured_output, [{ run: s, rec: o.rec }], o.criterion ? [o.criterion.name] : ['RULE'])[0]!

@@ -1,9 +1,10 @@
 import { useEffect, useRef, useState, useSyncExternalStore } from 'react'
-import { api, type State } from './api'
+import { api, showError, type State } from './api'
 import { helperOn, isOn, portConfirm, recipeSummary, runnable, stopOthers, useBusy } from './board'
 import { DOCK_FOR, PHONE, rightWidth, type Device, type Prefs } from './previewPrefs'
 import { AgentTerminal } from './Terminal'
 import { ActBtn, Md, Menu } from './ui'
+import { diffCheckOf, readAt, whoReadWords } from '../../backend/src/checks.ts'
 
 const DOT: Record<string, string> = { running: 'bg-emerald-400', starting: 'bg-amber-400', crashed: 'bg-rose-500', stopped: 'bg-zinc-600',
   stopping: 'bg-amber-400', restarting: 'bg-amber-400' }
@@ -62,8 +63,10 @@ export function PreviewPane({ all, p, repo, prefs, setPrefs, ws, feed, onRepo, r
   // wrap-anywhere: a long project name with no spaces in a banner ("Claude is working out how to start <name>") wraps inside the pane (Bug 270's family)
   return <section className="flex h-full min-h-0 min-w-0 flex-col gap-1.5 p-2 wrap-anywhere">
     {tried && <div className="flex flex-wrap items-center gap-x-2 gap-y-1 rounded-md border border-amber-600/50 bg-amber-950/40 px-2 py-1 text-xs text-amber-200">
-      <span className="min-w-0 grow">Trying <b>{tried.key}</b>: {tried.title}. This is its version with a copy of your data, not main. Nothing you do here changes main.</span>
+      <span className="min-w-0 grow">Trying <b>{tried.key}</b>: {tried.title}. Its unmerged code runs on your machine, outside HQ's sandbox, with your environment and a copy
+        of your settings and data. {whoReadWords(diffCheckOf(tried), tried)} Main isn't changed.</span>
       <ActBtn label="Back to main" busyLabel="Switching…" run={() => api(`previews/${p.id}/start`, { ticket: null })} /></div>}
+    {p.held && <HeldBanner all={all} p={p} others={others} />}
     <HelperBanner all={all} p={p} repo={repo} watch={() => setTab('claude')} events={onEvents} />
     <SetupBanner p={p} repo={repo} events={onEvents} />
     <CommandWarning p={p} />
@@ -104,6 +107,20 @@ export function PreviewPane({ all, p, repo, prefs, setPrefs, ws, feed, onRepo, r
   </section>
 }
 
+/** Bug 495: HQ stopped the app before auto mode merged (its checkout's files change under it, and a watcher would run them), so code nobody may have read
+ *  doesn't start on the user's machine, outside HQ's sandbox, without them. What merged since, who read each, and the button that runs main. ⚙ has the
+ *  switch for restarting by itself. */
+function HeldBanner({ all, p, others }: { all: State; p: any; others: () => Promise<boolean> }) {
+  const keys: string[] = p.held.keys, main = p.default_branch, trying = !!p.ticket_id && p.status !== 'stopped', them = keys.length === 1 ? 'it' : 'them'
+  const who = keys.map((k) => { const t = all.tickets.find((x) => x.key === k); return `${k} ${t && readAt(diffCheckOf(t), t.finished_sha) ? "read by HQ's reader" : 'not read by anyone'}` })
+  return <div className="flex flex-wrap items-center gap-x-2 gap-y-1 rounded-md border border-sky-700/50 bg-sky-950/40 px-2 py-1 text-xs text-sky-200"
+    title={'To have the app restart on its own after auto mode merges, use ⚙ → "After auto mode merges". HQ\'s reader looks for bugs, not for code meant to do harm.'}>
+    <span className="min-w-0 grow"><b>{keys.join(', ')}</b> merged into {main} since the app here last ran it. HQ stopped the app before auto mode's merge, so code nobody may have
+      read doesn't start without you: it runs on your machine, outside HQ's sandbox, with your environment, settings and data. {who.join(' · ')}.
+      {trying ? ` Back to main runs ${them}.` : ''}</span>
+    {!trying && <ActBtn label={`Start on ${main}`} busyLabel="Starting…" primary ask={others} run={() => api(`previews/${p.id}/start`, { ticket: null })} disabled={!runnable(p)}
+      title={`Runs ${main} with ${keys.join(', ')} on your machine`} />}</div>
+}
 /** " from T1's version" when the Launch helper works from a ticket (Try it before any start steps, Bug 46). */
 const fromTicket = (p: any): string => p.helper_ticket_key ? ` from ${p.helper_ticket_key}'s version` : ''
 
@@ -179,9 +196,37 @@ function HelperBanner({ all, p, repo, watch, events }: { all: State; p: any; rep
 const EventsBtn = ({ id, events }: { id: string; events: (agentId: string) => void }) =>
   <button className="btn-sm" title="What Claude did here, step by step, in the panel's Events tab" onClick={() => events(id)}>Events</button>
 
-/** HQ's test setup (Tester & Checker, Part 3): its helper at work, why it ended, or a new setup the user hasn't seen yet (shown once). */
+/** HQ's test setup (Tester & Checker, Part 3): a ticket's change that waits for the user's OK (Bug 508), and its helper at work, why it ended, or a new setup
+ *  the user hasn't seen yet (shown once). */
 function SetupBanner({ p, repo, events }: { p: any; repo: any; events: (agentId: string) => void }) {
   const t = p.test_setup; if (!t) return null
+  return <>{t.asking && <SetupAsk p={p} repo={repo} a={t.asking} />}<SetupStatus p={p} repo={repo} events={events} /></>
+}
+/** Bug 508: a merged ticket's change to how HQ tests the app, which waits for the user's OK: whose it is, each change with the setup in use beside it, and
+ *  what HQ's checks would no longer see. The answer names the ask the page showed, so one answered or replaced meanwhile isn't answered again. */
+function SetupAsk({ p, repo, a }: { p: any; repo: any; a: any }) {
+  const answer = (action: 'ok' | 'no') => api(`previews/${p.id}/test-setup`, { action, ticket: a.ticket_id, at: a.at })
+  const less = a.asks.filter((x: any) => x.less), starts = a.asks.some((x: any) => !x.less)
+  const side = (label: string, v: string | null) => <div className="min-w-40 flex-1"><div className="text-zinc-500">{label}</div>
+    <div className="max-h-24 overflow-auto whitespace-pre-wrap break-all font-mono text-[11px] text-zinc-200">{v ?? '(none)'}</div></div>
+  // The buttons sit with the first lines, as the setup's own box has them (Bug 119's rule: they never leave the window); the changes scroll under them
+  return <div className="flex flex-col gap-1 rounded-md border border-amber-600/50 bg-amber-950/40 px-2 py-1 text-xs text-amber-200">
+    <div className="flex flex-wrap items-center gap-x-2 gap-y-1"><span className="min-w-0 grow"><b>{a.key}</b>{a.engineer ? ` (${a.engineer})` : ''} changed how HQ
+      tests {repo.name}. It passed HQ's check on the merged code, but that check can't tell your app from a stand-in, so it waits for your OK. Until then HQ
+      tests with the setup it has.</span>
+      <ActBtn label="No, keep the setup it has" busyLabel="Saving…" run={() => answer('no')} />
+      <ActBtn label={`OK, use ${a.key}'s`} busyLabel="Saving…" primary run={() => answer('ok')} /></div>
+    <div className="flex max-h-48 flex-col gap-1 overflow-auto">
+      {less.length > 0 && <div className="text-rose-300">With it, HQ's checks would see less: {less.map((x: any) => x.what).join('; ')}.</div>}
+      {starts && <div className="text-zinc-300">If the new command doesn't start your real app, or the seed isn't real test data, HQ's UI tester and checker test
+        that instead of your app from now on.</div>}
+      {a.asks.map((x: any, i: number) => <div key={i} className="rounded border border-zinc-800 bg-zinc-950/60 px-2 py-1">
+        <div className="text-zinc-300">{x.what[0].toUpperCase() + x.what.slice(1)}</div>
+        <div className="flex flex-wrap gap-x-3 gap-y-1">{side('Now', x.was)}{side(`${a.key} wants`, x.now)}</div></div>)}</div>
+  </div>
+}
+function SetupStatus({ p, repo, events }: { p: any; repo: any; events: (agentId: string) => void }) {
+  const t = p.test_setup
   const box = (tone: string, body: React.ReactNode) => <div className={`flex flex-col gap-1 rounded-md border px-2 py-1 text-xs ${tone}`}>{body}</div>
   const amber = 'border-amber-600/50 bg-amber-950/40 text-amber-200', rose = 'border-rose-700/50 bg-rose-950/40 text-rose-200', indigo = 'border-indigo-500/60 bg-indigo-950/40 text-zinc-300'
   const row = (body: React.ReactNode) => <div className="flex flex-wrap items-center gap-x-2 gap-y-1">{body}</div>
@@ -292,6 +337,8 @@ function CommandWarning({ p }: { p: any }) {
 /** ⚙: how HQ starts this app: the steps the user OK'd (Claude can work them out again), or their own one-line command, which wins. */
 function CommandForm({ all, p, repo, close }: { all: State; p: any; repo: any; close: () => void }) {
   const [text, setText] = useState(p.command ?? '')
+  const after = all.settings.preview_after_auto ?? all.defaults.preview_after_auto ?? 'wait' // Bug 495: HQ's setting, for every project
+  const setAfter = (value: string) => api('settings', { key: 'preview_after_auto', value }).catch((e) => showError(e))
   const save = (command: string | null) => api(`previews/${p.id}/command`, { command }).then(close)
   return <form className="flex max-h-[70vh] w-96 max-w-[85vw] flex-col gap-2 overflow-auto text-xs" onSubmit={(e) => e.preventDefault()}>
     <div className="text-zinc-300">How HQ starts this app</div>
@@ -311,6 +358,11 @@ function CommandForm({ all, p, repo, close }: { all: State; p: any; repo: any; c
     <div className="flex items-center gap-1.5"><span className="grow" />
       <ActBtn label={p.recipe ? "Use Claude's steps" : 'Clear'} disabled={!p.command} run={() => save(null)} />
       <ActBtn label="Save" primary disabled={!text.trim() || text.trim() === p.command} run={() => save(text.trim())} /></div>
+    <div className="mt-1 border-t border-zinc-800 pt-2 text-zinc-300">After auto mode merges</div>
+    <div className="text-zinc-400">The app runs on your machine, outside HQ's sandbox, with your environment, settings and data. Auto mode merges code nobody may have read.</div>
+    <div className="flex flex-col gap-1">{([['wait', 'Stop it before the merge, and wait for my Start (the default)'], ['restart', 'Restart it on main by itself, as after my own Merge']] as const)
+      .map(([v, label]) => <label key={v} className="flex cursor-pointer items-start gap-2 text-zinc-300">
+        <input type="radio" className="mt-0.5" checked={after === v} onChange={() => setAfter(v)} /><span>{label}</span></label>)}</div>
     <div className="mt-1 border-t border-zinc-800 pt-2 text-zinc-300">How HQ tests this app</div>
     {p.test_setup?.setup ? <><div className="text-zinc-400">{p.test_setup.by ? `Saved by ${p.test_setup.by}` : 'Saved'}{p.test_setup.checked
       ? (p.test_setup.checked.ok ? '; HQ tried it and it works.' : `; HQ's last check failed: ${p.test_setup.checked.why?.split('\n')[0]}`) : '.'}

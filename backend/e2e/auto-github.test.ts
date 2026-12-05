@@ -11,7 +11,7 @@ let hq: Hq, bin: string, state: string
 before(async () => {
   bin = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'hq-e2e-agh-'))); state = path.join(bin, 'gh-state.json')
   fs.writeFileSync(path.join(bin, 'gh'), `#!/bin/sh\nexec ${JSON.stringify(process.execPath)} ${JSON.stringify(path.join(import.meta.dirname, 'fake-gh.mjs'))} "$@"\n`, { mode: 0o755 })
-  hq = await startHq({ env: { PATH: `${bin}:${process.env.PATH}`, FAKE_GH_STATE: state, HQ_AUTO_SOON_MS: '100', HQ_AUTO_TICK_MS: '500' } })
+  hq = await startHq({ env: { PATH: `${bin}:${process.env.PATH}`, FAKE_GH_STATE: state, HQ_GITHUB_ACCOUNT: 'hq-e2e-bot', HQ_AUTO_SOON_MS: '100', HQ_AUTO_TICK_MS: '500' } })
 })
 after(async () => { await hq?.stop(); fs.rmSync(bin, { recursive: true, force: true }) })
 const gh = { read: () => JSON.parse(fs.readFileSync(state, 'utf8')), write: (s: unknown) => fs.writeFileSync(state, JSON.stringify(s)) }
@@ -219,7 +219,7 @@ test('Bug 266: a refused push\'s notice goes with the next good push, and Resume
   await hq.hook(e.id, exitPlanMode('Plan'))
   const wt = path.join(dir, '.claude', 'worktrees', t.key); fs.writeFileSync(path.join(wt, 'one.txt'), 'x\n'); sh(wt, 'add', '.'); sh(wt, 'commit', '-qm', 'one')
   const hook = path.join(bare, 'hooks', 'pre-receive') // GitHub refusing the push, as for an account without Write access
-  fs.writeFileSync(hook, '#!/bin/sh\necho "remote: Permission to e2e/agr.git denied to warden-agent." >&2\nexit 1\n', { mode: 0o755 })
+  fs.writeFileSync(hook, '#!/bin/sh\necho "remote: Permission to e2e/agr.git denied to hq-e2e-bot." >&2\nexit 1\n', { mode: 0o755 })
   await hq.hook(e.id, { hook_event_name: 'PostToolUse', tool_name: 'Bash', tool_input: { command: 'true' }, tool_use_id: `toolu_${e.id}_1` })
   await hq.mcp(e.id, 'update_handoff', { kind: 'before_pr', text: 'done' })
   const pr = () => hq.mcp(e.id, 'open_pr', { title: 'one', body: 'one.\n\n## Deviations from approved plan\nNone', feature_map_unchanged: true })
@@ -227,7 +227,7 @@ test('Bug 266: a refused push\'s notice goes with the next good push, and Resume
   const notice = async () => (await hq.state()).attention.find((a: any) => a.ticket_id === t.id && a.kind === 'push_failed' && !a.resolved_at)
   assert.ok(await notice(), 'the user is told')
   const stopped = () => waitFor('the stop', async () => (await hq.state()).repos.find((r: any) => r.id === repo.id).auto_stopped_why, 15_000)
-  assert.match(await stopped(), /can't push to e2e\/agr/)
+  assert.match(await stopped(), /hq-e2e-bot can't push to e2e\/agr/) // Bug 492: named by the account HQ_GITHUB_ACCOUNT set
   fs.rmSync(hook) // the user gave the account Write access; the engineer is told and calls open_pr again
   const ok = await pr(); assert.equal(ok.isError, false, ok.text)
   assert.equal(await notice(), undefined, 'the good push takes the notice down')

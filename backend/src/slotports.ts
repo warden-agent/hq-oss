@@ -43,6 +43,11 @@ export async function freeBase<T>(bases: number[], held: () => Set<number>, busy
   return null
 }
 
+/** The ports of the block a slot's env names (HQ_PORT_BASE), first to last; none without one. */
+export const blockPorts = (env: Record<string, string>): number[] => {
+  const b = Number(env.HQ_PORT_BASE)
+  return Number.isInteger(b) && b > 0 ? Array.from({ length: SLOT_SIZE }, (_, i) => b + i) : []
+}
 /** What an engineer is told about its ports and database name, in its launch prompt. */
 export const portsNote = (env: Record<string, string>): string => {
   const b = Number(env.HQ_PORT_BASE)

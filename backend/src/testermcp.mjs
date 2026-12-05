@@ -2,7 +2,9 @@
 // launch recipe says (appstart.mjs), opens HQ's headless browser, and offers four tools: open a page, click, type, and done. Every answer is the page as
 // text (its accessibility tree, as Playwright writes it), never a screenshot: a few hundred characters a page. Actions are counted and capped.
 // The command HQ puts in the call's MCP config wraps this in the test sandbox (testrun.ts): localhost only, no credentials, the run's own throwaway checkout.
-// What the agent did and reported is written to spec.out as it goes, for HQ to read when the call is over. Plain Node, no imports from HQ.
+// What the agent did and reported is written to spec.out as it goes, as a record: HQ takes the report from what Claude Code tells it of the session's tool
+// calls, never from this file, which the app beside it can write too (Bug 501); the file only says why a session that gave none couldn't. Plain Node, no imports
+// from HQ.
 // spec: { parts, show, startMs, pwCore, sdk, zod, cap, out, mode?, rules?, pageMax? }   (sdk, zod: where HQ's own @modelcontextprotocol/sdk and zod are)
 // mode 'map': the first-map session (firstmap.ts). Its last tool is write_map, not done, and the map is checked here with HQ's own rules (featuremap.ts,
 // imported by path from `rules`), so a refused one goes back to the agent while the app is still open, for it to fix and send again.

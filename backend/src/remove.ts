@@ -18,13 +18,14 @@ import { inMergeQueue } from './mergewatch.ts'
 import { agentNote, noteScope, saveNote } from './notes.ts'
 import { row, stopPreview } from './preview.ts'
 import { tpmWorkspace, writeProjectMd } from './projectmd.ts'
-import { features, getRepo, removing, repoOfAgent, setTicket, tickets } from './records.ts'
+import { features, getRepo, removing, repoOfAgent, repos, setTicket, tickets } from './records.ts'
 import { syncDone } from './repos.ts'
 import { stopAutoTests, sweepTestWorktrees } from './testrun.ts'
 import { stopPlanChecks } from './plancheck.ts'
 import { stopChecksIn } from './hqcheck.ts'
 import { rememberGone, sweepNow } from './leftovers.ts'
-import { sleep } from './util.ts'
+import { real, sleep } from './util.ts'
+import { dropProjectCache } from './cachedirs.ts'
 
 const SETTLE_MS = Number(process.env.HQ_REMOVE_SETTLE_MS ?? 10_000)
 const ofRepo = (repoId: string) => { const fids = new Set(features().filter((f) => f.repo_id === repoId).map((f) => f.id)); return tickets().filter((t) => fids.has(t.feature_id)) }
@@ -78,6 +79,7 @@ export async function removeRepo(repoId: string, landing: string | null = null):
     for (const d of [path.dirname(tpmWorkspace(repoId)), path.join(PATHS.projects, repoId), path.join(PATHS.home, 'previews', repoId), ...F.map((f) => path.join(PATHS.workspaces, f))]) {
       fs.rmSync(d, { recursive: true, force: true })
     }
+    if (!repos().some((r) => real(r.path) === real(repo.path))) void dropProjectCache(repo.path) // Bug 517: its package caches (in the background)
     emit({ agentId: null, source: 'ui', kind: 'repo.removed', payload: { repo: repo.name, path: repo.path, archive: dir, features: F.length, tickets: T.length, agents: A.length } })
     attention(landing && getRepo(landing) ? `project_removed:${landing}` : 'project_removed',
       `Removed ${repo.name} from HQ. Its folder wasn't touched. HQ's notes on it are in ${dir.replace(process.env.HOME ?? '\0', '~')}.`)

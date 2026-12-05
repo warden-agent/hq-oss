@@ -71,6 +71,16 @@ test('a run asked for part of the tests (a name pattern) passes with fewer than 
   assert.equal(r.status, 0, r.out + r.err); assert.doesNotMatch(r.err, /whole-files|did not run whole/); assert.equal(counts(r.out).tests, 1)
 })
 
+// Bug 483: CI's e2e job runs the suite in shards (--test-shard). A shard is part of the files, not part of a file's tests: a file in it
+// that ran fewer tests than it declares still fails the run, and the files the shard leaves out are the other shard's, not missing.
+test('Bug 483: a shard runs only its own files, and one of them cut short still fails the run', () => {
+  const mine = run(['fine.test.mjs', 'late.test.mjs'], '--test-shard=1/2', '--test-concurrency=2')
+  assert.equal(mine.status, 0, mine.out + mine.err); assert.equal(counts(mine.out).tests, 1); assert.doesNotMatch(mine.err, /whole-files|late\.test/)
+  const other = run(['fine.test.mjs', 'late.test.mjs'], '--test-shard=2/2', '--test-concurrency=2')
+  assert.deepEqual([counts(other.out).tests, counts(other.out).fail], [1, 0]); assert.equal(other.status, 1, other.err)
+  assert.match(other.err, /late\.test\.mjs ran 1 of the 3 tests it declares: the rest were never run/)
+})
+
 test('a test that fails in the usual way is left to node: the file ran whole', () => {
   const r = run(['fails.test.mjs'])
   assert.equal(r.status, 1); assert.equal(counts(r.out).fail, 1); assert.doesNotMatch(r.err, /whole-files/)

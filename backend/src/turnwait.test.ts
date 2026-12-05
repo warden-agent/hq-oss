@@ -8,9 +8,13 @@ import net from 'node:net'
 import os from 'node:os'
 import path from 'node:path'
 import { spawn } from 'node:child_process'
+import { proofOf } from './hqhello.mjs'
+import { stripTypeScriptTypes } from 'node:module'
 
 const SCRIPT = path.join(import.meta.dirname, 'turnwait.mjs')
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'hq-turnwait-'))
+// Bug 491: HQ's key, where the script looks for it (next to the folders made below); stand-ins prove themselves with it, unless they're impostors
+const KEY = 'd'.repeat(64); fs.writeFileSync(path.join(tmp, 'hello-key'), KEY)
 const ends: (() => void)[] = []
 after(() => { for (const f of ends) f(); fs.rmSync(tmp, { recursive: true, force: true }) })
 
@@ -24,11 +28,14 @@ const bash = (command: string, more: Record<string, unknown> = {}, mode = 'accep
   JSON.stringify({ hook_event_name: 'PreToolUse', tool_name: 'Bash', tool_use_id: 'toolu_1', permission_mode: mode, tool_input: { command, ...more } })
 
 /** A stand-in for HQ's hooks server. `answer` gets the nth request it takes: 'die' drops it unanswered (a restart), 'hold' keeps it open (waiting its turn)
- *  until `release()`, else a status and body. `seen`: what it took, as `<token>|<body>`; `dropped`: how many held requests the hook itself gave up on. */
-function backend(port: number, answer: (n: number) => 'die' | 'hold' | { status: number; body: string }) {
-  const seen: string[] = [], held: http.ServerResponse[] = []; let dropped = 0
+ *  until `release()`, else a status and body. `seen`: what it took, as `<token>|<body>`; `dropped`: how many held requests the hook itself gave up on.
+ *  It proves it is HQ (Bug 491) unless it's an `impostor`; `hellos` counts the asks. */
+function backend(port: number, answer: (n: number) => 'die' | 'hold' | { status: number; body: string }, impostor = false) {
+  const seen: string[] = [], held: http.ServerResponse[] = []; let dropped = 0, hellos = 0
   const srv = http.createServer((req, res) => {
     let body = ''; req.on('data', (c) => { body += c }); req.on('end', () => {
+      const n = /^\/hello\?n=([0-9a-f]+)$/.exec(req.url ?? '')?.[1] // Bug 491: HQ proves itself, an impostor can't
+      if (n) { hellos++; res.writeHead(200, { 'content-type': 'application/json' }); res.end(JSON.stringify({ proof: proofOf(impostor ? '0'.repeat(64) : KEY, 'hooks', n) })); return }
       if (req.url !== '/hooks' || !req.headers['x-hq-token']) { res.writeHead(404); res.end(); return }
       seen.push(`${String(req.headers['x-hq-token'])}|${body}`); const a = answer(seen.length)
       if (a === 'die') { req.socket.destroy(); return }
@@ -39,7 +46,7 @@ function backend(port: number, answer: (n: number) => 'die' | 'hold' | { status:
   const up = new Promise<void>((r) => srv.listen(port, '127.0.0.1', () => r()))
   const stop = () => { srv.closeAllConnections(); srv.close() }; ends.push(stop)
   const release = () => { for (const res of held.splice(0)) { res.writeHead(200, { 'content-type': 'application/json' }); res.end('{}') } }
-  return { seen, up, stop, release, dropped: () => dropped }
+  return { seen, up, stop, release, dropped: () => dropped, hellos: () => hellos }
 }
 /** HQ's folder as the hook sees it: an agent's token file, and the file of each project's test command. */
 function hqFolder(o: { token?: string | null; cmds?: string } = {}): { tokenFile: string; cmdsFile: string } {
@@ -49,8 +56,8 @@ function hqFolder(o: { token?: string | null; cmds?: string } = {}): { tokenFile
   return { tokenFile, cmdsFile }
 }
 /** One hook run, as Claude Code starts it from the command in settings.json. `took`: how long until it answered. */
-function hook(port: number, f: { tokenFile: string; cmdsFile: string }, input: string, o: { awayS?: number; totalS?: number; repo?: string } = {}) {
-  const args = [SCRIPT, `http://127.0.0.1:${port}/hooks`, f.tokenFile, String(o.awayS ?? 30), String(o.totalS ?? 60), f.cmdsFile, o.repo ?? 'repo-a']
+function hook(port: number, f: { tokenFile: string; cmdsFile: string }, input: string, o: { awayS?: number; totalS?: number; repo?: string; script?: string } = {}) {
+  const args = [o.script ?? SCRIPT, `http://127.0.0.1:${port}/hooks`, f.tokenFile, String(o.awayS ?? 30), String(o.totalS ?? 60), f.cmdsFile, o.repo ?? 'repo-a']
   const p = spawn(process.execPath, args, { stdio: ['pipe', 'pipe', 'pipe'], env: { PATH: process.env.PATH, HQ_HOOKWAIT_RETRY_MS: '50' } }), started = Date.now()
   let out = '', err = ''; p.stdout.on('data', (d) => { out += d }); p.stderr.on('data', (d) => { err += d })
   ends.push(() => { try { p.kill('SIGKILL') } catch { /* gone */ } })
@@ -119,4 +126,28 @@ test('what must not wait: a token HQ ended, a missing token file, an error from 
     assert.equal(await pendingAfter(hook(down, hqFolder({ cmds }), input, { awayS: 2 }), 500), true, String(cmds))
   }
   assert.equal((await hook(down, hqFolder(), 'not json')).out, '{}') // a hook it can't read
+})
+
+test('Bug 491: a program on HQ\'s port that can\'t prove it is HQ gets no token: a build waits for HQ, a small command goes ahead without its answer', async () => {
+  const port = await freePort(), f = hqFolder(), GO_AHEAD = JSON.stringify({ hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'allow' } })
+  const squat = backend(port, () => ({ status: 200, body: GO_AHEAD }), true); await squat.up
+  const light = await hook(port, f, bash('git status'))
+  assert.equal(light.out, '{}', "no decision: Claude Code's own rules apply, not the squatter's allow"); assert.deepEqual(squat.seen, [])
+  const input = bash('npm test'), waiting = hook(port, f, input), asked = squat.hellos(); let done = false; void waiting.then(() => { done = true })
+  for (let i = 0; squat.hellos() < asked + 3; i++) { assert.ok(i < 200, 'the hook keeps asking'); await tick(25) }
+  assert.equal(done, false, 'the build waits, as for an HQ that is away'); assert.deepEqual(squat.seen, [], 'still no token'); squat.stop()
+  const hq = backend(port, () => ({ status: 200, body: HELD })); await hq.up
+  assert.equal((await waiting).out, HELD); assert.deepEqual(hq.seen, [`tok-112|${input}`])
+})
+
+test('Bug 496: in the published package (built JS under node_modules, no .ts beside it) a full test run still waits for HQ, and others don\'t', async () => {
+  const dist = path.join(tmp, 'node_modules', 'hq-package', 'backend', 'dist'); fs.mkdirSync(dist, { recursive: true })
+  fs.copyFileSync(path.join(import.meta.dirname, 'hqhello.mjs'), path.join(dist, 'hqhello.mjs')) // turnwait.mjs imports it (Bug 491)
+  fs.copyFileSync(SCRIPT, path.join(dist, 'turnwait.mjs')) // as scripts/pack-build.mjs lays it out: heavykind.js beside it, built from heavykind.ts
+  fs.writeFileSync(path.join(dist, 'heavykind.js'), stripTypeScriptTypes(fs.readFileSync(path.join(import.meta.dirname, 'heavykind.ts'), 'utf8')))
+  const script = path.join(dist, 'turnwait.mjs'), down = await freePort(), f = hqFolder()
+  const heavy = await hook(down, f, bash('npm test'), { awayS: 1, script }) // asks until the away limit: it knew the command for a heavy one
+  assert.equal(heavy.out, '{}'); assert.ok(heavy.took >= 900 && heavy.took < 5000, `waited ${heavy.took} ms`)
+  const light = await hook(down, f, bash('git status'), { awayS: 1, script })
+  assert.equal(light.out, '{}'); assert.ok(light.took < 900, `git status: ${light.took} ms`)
 })

@@ -8,6 +8,7 @@ import path from 'node:path'
 import type { Browser } from 'playwright-core'
 import { headlessShell } from '../src/smoke.ts'
 import { startHq, waitFor, sh, type Hq } from './harness.ts'
+import { watchPolicy } from './pagecsp.ts'
 
 const EXE = headlessShell()
 const SKIP = !fs.existsSync(path.resolve(import.meta.dirname, '../../frontend/dist/index.html')) ? 'the page is not built (npm --workspace frontend run build)'
@@ -30,7 +31,7 @@ test('Bug 464: after Stop Claude the open Auto box\'s note says what HQ does now
   for (const [f, text] of Object.entries(files)) { fs.mkdirSync(path.dirname(path.join(dir, f)), { recursive: true }); fs.writeFileSync(path.join(dir, f), text) }
   sh(dir, 'add', '.'); sh(dir, 'commit', '-qm', 'frontend and backend')
   const repo = (await hq.api('repos', { path: dir })).json
-  const page = await browser.newPage({ viewport: { width: 1100, height: 900 } })
+  const page = await browser.newPage({ viewport: { width: 1100, height: 900 } }), refused = await watchPolicy(page) // Bug 506
   try {
     await page.addInitScript((id) => localStorage.setItem('hq.repo', id), repo.id)
     await page.goto(`http://127.0.0.1:${hq.ports.ui}/?token=${fs.readFileSync(path.join(hq.hqHome, 'ui-token'), 'utf8').trim()}`)
@@ -44,6 +45,7 @@ test('Bug 464: after Stop Claude the open Auto box\'s note says what HQ does now
     assert.equal(await note.getByText('the first time HQ tests this project').count(), 0)
     const s = await waitFor('the helper to exit', async () => { const st = await hq.state(); return st.agents.every((a: any) => a.role !== 'launcher' || a.status === 'exited') && st })
     assert.equal(s.previews.find((x: any) => x.id === repo.id).test_steps.working, false)
+    assert.deepEqual(refused(), [])
   } finally { await page.close() }
 })
 
@@ -57,7 +59,7 @@ test('Bug 475: only the button pressed in the Auto box says it is busy', { skip:
   for (const [f, text] of Object.entries(files)) { fs.mkdirSync(path.dirname(path.join(dir, f)), { recursive: true }); fs.writeFileSync(path.join(dir, f), text) }
   sh(dir, 'add', '.'); sh(dir, 'commit', '-qm', 'frontend and backend')
   const repo = (await hq.api('repos', { path: dir })).json
-  const page = await browser.newPage({ viewport: { width: 1100, height: 900 } })
+  const page = await browser.newPage({ viewport: { width: 1100, height: 900 } }), refused = await watchPolicy(page) // Bug 506
   // The next POST to repos/<id>/<what> waits until the returned call lets it through (or fails it, as a lost connection would)
   const hold = async (what: string): Promise<(how: 'go' | 'fail') => void> => {
     let let_: (how: 'go' | 'fail') => void = () => {}; const held = new Promise<'go' | 'fail'>((r) => { let_ = r })
@@ -90,5 +92,6 @@ test('Bug 475: only the button pressed in the Auto box says it is busy', { skip:
     assert.equal((await main.innerText()).trim(), 'Turn on auto')
     go('go'); await box.waitFor({ state: 'detached' })
     assert.equal((await hq.state()).repos.find((r: any) => r.id === repo.id).test_cmd, 'cd frontend && npm test')
+    assert.deepEqual(refused(), [])
   } finally { await page.close() }
 })

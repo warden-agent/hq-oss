@@ -42,3 +42,14 @@ test('a working terminal gets its input, size and close; a reopen replaces it, a
   msg({ type: 'term.close' }); assert.equal(terms.has('a1'), false)
   assert.deepEqual(log, ['write hi', 'resize 100x30', 'kill', 'kill'])
 })
+
+test('Bug 526: a terminal\'s size is whole and bounded, however the page sends it; an ordinary size goes as it is', () => {
+  const log: string[] = [], terms = new Map<string, Term>(), opened: string[] = []
+  const open = (_id: string, c: number, r: number) => { opened.push(`${c}x${r}`); return fake(log) }
+  const msg = (m: Record<string, unknown>) => termMessage({ agentId: 'a2', ...m }, terms, () => {}, open)
+  msg({ type: 'term.open', cols: 132, rows: 40 }) // what it must not catch
+  msg({ type: 'term.open', cols: 1e9, rows: -3 }); msg({ type: 'term.open', cols: 'x', rows: null }); msg({ type: 'term.open' })
+  assert.deepEqual(opened, ['132x40', '1000x5', '120x36', '120x36'])
+  for (const [cols, rows] of [[110, 30], [1e12, 1e12], [Number.NaN, '7.9'], [{}, []]]) msg({ type: 'term.resize', cols, rows })
+  assert.deepEqual(log.filter((l) => l.startsWith('resize')), ['resize 110x30', 'resize 1000x500', 'resize 120x7', 'resize 120x36'])
+})

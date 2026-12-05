@@ -1,10 +1,11 @@
 import fs from 'node:fs'
 import path from 'node:path'
-import { PATHS, PORTS, uiToken } from './config.ts'
+import { PATHS, PORTS, uiToken, uiTokenKept } from './config.ts'
+import { SecretUnwritable } from './secretfile.ts'
 import { migrate } from './db.ts'
-import { recoverAgents, liveAgents } from './agents.ts'
+import { recoverAgents, liveAgents, scrubEnded } from './agents.ts'
 import { tellIfHqWasAway, typeCutShort } from './delivery.ts'
-import { lookAtTurnsAtStart, rebuildHelpers, rebuildTurns, startHooksServer, waitForFailuresAtStart } from './hooks.ts'
+import { lookAtTurnsAtStart, markUrlTokens, rebuildHelpers, rebuildTurns, startHooksServer, waitForFailuresAtStart } from './hooks.ts'
 import { startMcpServer } from './mcp.ts'
 import { startUiServer } from './ui.ts'
 import { startStuckLoop } from './stuck.ts'
@@ -19,10 +20,10 @@ import { recoverSetupHelpers } from './testsetup.ts'
 import { recoverStepsHelpers } from './teststeps.ts'
 import { repos } from './records.ts'
 import { emit } from './events.ts'
-import { attention } from './attention.ts'
+import { attention, resolveKind } from './attention.ts'
 import { startRetention } from './retention.ts'
-import { finishMoves, startFreshStartLoop } from './freshstart.ts'
-import { ensureTrusted } from './trust.ts'
+import { scrubStoredEvents } from './secrets.ts'
+import { finishFreshNexts, finishMoves, startFreshStartLoop } from './freshstart.ts'
 import { startAutoLoop } from './auto.ts'
 import { killTestRuns, sweepRunTmp, sweepTestWorktrees } from './testrun.ts'
 import { killChecks } from './checker.ts'
@@ -34,8 +35,12 @@ import { endLeftChecks, watchChecks } from './hqcheck.ts'
 import { readBackCommands, startLeftoverSweeps, sweepAgentTmp, sweepNow } from './leftovers.ts'
 import { checkClaude, claudeInfo, ensureClaude, startClaudeCheck } from './claudecheck.ts'
 import { saveTestCmds } from './heavy.ts'
-import { listeningOrStop, stopIfPortsTaken } from './ports.ts'
+import { listeningOrStop, stopIfPortsTaken, watchOtherAddresses } from './ports.ts'
+import { helloKey } from './hello.ts'
 import { prepareSocket, socket } from './tmux.ts'
+import { userNames } from './agentenv.ts'
+import { tightenHome, writePrivate } from './privatehome.ts'
+import { cacheRootProblem, sweepProjectCaches } from './cachedirs.ts'
 
 /** The repo's role prompts and mod are what agents get: copied into HQ's home on every start when they differ (new agents
  *  pick them up; running ones keep what they started with). Extra files already in the plugin folder are left alone. */
@@ -44,7 +49,7 @@ function ensureAssets(): void {
   const changed: string[] = []
   const sync = (src: string, dst: string) => {
     const s = fs.readFileSync(src); if (fs.existsSync(dst) && fs.readFileSync(dst).equals(s)) return
-    fs.mkdirSync(path.dirname(dst), { recursive: true }); fs.writeFileSync(dst, s); changed.push(path.relative(PATHS.home, dst))
+    fs.mkdirSync(path.dirname(dst), { recursive: true, mode: 0o700 }); fs.writeFileSync(dst, s, { mode: 0o600 }); changed.push(path.relative(PATHS.home, dst))
   }
   if (fs.existsSync(repoPlugin)) {
     for (const f of fs.readdirSync(repoPlugin, { recursive: true, withFileTypes: true })) {
@@ -54,11 +59,37 @@ function ensureAssets(): void {
   for (const f of ['tpm', 'engineer', 'architect', 'launcher']) { const src = path.join(repoRoles, `${f}.prompt.md`); if (fs.existsSync(src)) sync(src, path.join(PATHS.roles, `${f}.prompt.md`)) }
   if (changed.length) emit({ agentId: null, source: 'system', kind: 'assets.updated', payload: { files: changed } })
 }
+/** Bug 512: HQ's home and all in it the user's alone, what earlier versions left readable too (old logs, the database). Said when the folder itself
+ *  was open to others (an HQ from before this): a log from then holds the token, and the user may want a new one (README). Files made since in the
+ *  private folder are tightened without a word: nobody else could reach them. */
+function homePrivate(): void {
+  const loose = tightenHome(PATHS.home); if (!loose.some((p) => path.relative(PATHS.home, p) === '')) return
+  console.log(`HQ's folder ${PATHS.home} could be read by other accounts on this computer: HQ made it and ${loose.length - 1} files and folders in it`
+    + ' yours alone. A log written before then holds the link that signs you in; the README says how to make a new one.')
+}
+/** Bug 513: HQ's sign-in token and hello key, each taken only in the shape HQ writes it (secretfile.ts). A token file that held none (empty after a
+ *  full disk, spaces, a few characters) got a new token: the user's old link and an open tab's cookie no longer work, so HQ says so here, once.
+ *  One HQ can't write stops the start, with the reason; a sync write, since process.exit drops what console writes to a pipe (the log's tee). */
+function secretsAtStart(): void {
+  try {
+    if (uiTokenKept().made === 'bad') {
+      console.log(`HQ's sign-in token (${PATHS.uiToken}) was empty or damaged, so HQ made a new one and a new link: the old link and the sign-in of a tab`
+        + ` still open no longer work. Open the new link (in ${PATHS.uiLink}).`)
+    }
+    helloKey() // Bug 491: made before any agent's script looks for it: they send their token only to a server that proves it holds it
+  } catch (e) {
+    fs.writeSync(2, `${e instanceof SecretUnwritable ? e.message : `HQ can't start: ${(e as Error).message}`}\n`); process.exit(1)
+  }
+}
 async function main(): Promise<void> {
   await stopIfPortsTaken() // Bug 118: a port taken stops HQ here, before it touches the database, agents or leftovers
+  homePrivate()
+  secretsAtStart()
   try { prepareSocket() } catch (e) { console.error((e as Error).message); process.exit(1) } // Bug 242: never the default tmux server by mistake
   try { slotBasesNow() } catch (e) { console.error(`HQ can't start: ${(e as Error).message}`); process.exit(1) } // Bug 259: engineers' port window
-  migrate(); ensureAssets()
+  try { userNames() } catch (e) { console.error(`HQ can't start: ${(e as Error).message}`); process.exit(1) } // Bug 494: names the user passes agents
+  const cache = cacheRootProblem(); if (cache) { console.error(`HQ can't start: ${cache}`); process.exit(1) } // Bug 517: a package cache folder not HQ's own
+  migrate(); markUrlTokens(); ensureAssets() // Bug 510: before any agent can start, and before running agents' mods reload (ensureAssets)
   plugIn(realParts) // the findings loop reads the real recordings, test setup and UI tester run: before the auto loop can end a run
   forgetChecking() // a plan check under way when the backend last stopped went with it
   endLeftChecks(); watchChecks() // a ticket check under way went with the last backend too (its button says so); from now on, what ends one by itself
@@ -66,15 +97,16 @@ async function main(): Promise<void> {
   try { await ensureClaude() } catch (e) { console.error((e as Error).message); process.exit(1) } // no agent could start
   // Bug 97: which Claude Code the agents run, and whether HQ was checked on it, before the page or a launch can ask. A look that fails stops nothing
   await checkClaude().catch((e) => emit({ agentId: null, source: 'system', kind: 'claude.check_error', payload: { error: String(e) } }))
-  // Every TPM workspace is a plain folder under this one, so trusting it once means TPM launches never write ~/.claude.json.
-  try { await ensureTrusted(PATHS.workspaces) } catch (e) { emit({ agentId: null, source: 'system', kind: 'trust.error', payload: { error: String(e) } }) }
   await recoverAgents()
+  scrubEnded() // Bug 510: tokens left in the folders of agents that ended while HQ was down, or before HQ took them out
   // Bug 422: ports a start of the last backend held under its own name go to the engineer it started, or are free: before anything starts one
   for (const s of settlePendingSlots()) emit({ agentId: null, source: 'system', kind: 'slot.settled', payload: s })
   for (const a of liveAgents()) tellIfHqWasAway(a) // Bug 85: told to wait for HQ while it was down; an idle agent sends no hook to remind HQ
   lookAtStart() // Bug 217: a dialog that ended while HQ was down sent its sign to no one
   await sweepWorktrees().catch((e) => emit({ agentId: null, source: 'system', kind: 'worktree.sweep.error', payload: { error: String(e) } }))
   for (const r of repos()) await sweepTestWorktrees(r.path).catch(() => {}) // a test run the last backend didn't finish
+  const caches = sweepProjectCaches(repos().map((r) => r.path)) // Bug 517: package caches of projects removed while HQ was down (in the background)
+  if (caches.length) emit({ agentId: null, source: 'system', kind: 'cache.swept', payload: { folders: caches } })
   try { // and its temp files (Bug 81)
     const tmps = [...sweepRunTmp(), ...sweepUiTmp()]; if (tmps.length) emit({ agentId: null, source: 'system', kind: 'testrun.tmp_swept', payload: { folders: tmps } })
   } catch { /* the next start */ }
@@ -99,11 +131,20 @@ async function main(): Promise<void> {
   // types starts a turn, whose hooks must reach HQ (typed before, they failed with ECONNREFUSED on the screen). In the background: an Escape waits 1.5 s
   void typeCutShort().catch((e) => emit({ agentId: null, source: 'system', kind: 'backend.error', payload: { server: 'typing', error: String(e) } }))
   finishMoves() // Bugs 369, 389, 402: the switches away and back the last backend was in the middle of or had queued, in order (after typeCutShort's look)
+  finishFreshNexts() // Bug 481: a fresh start's new session the last backend was starting (after finishMoves: a switch away asked last parks it instead)
   startStuckLoop(); startMergeWatcher(); startRetention(); startFreshStartLoop(); startAutoLoop()
+  // Bug 505: events from before HQ hid secrets in them, scrubbed once, a batch at a time in the background (after retention's prune: fewer rows)
+  void scrubStoredEvents().then((n) => { if (n) emit({ agentId: null, source: 'system', kind: 'retention.scrubbed', payload: { events: n } }) })
   startLeftoverSweeps()
   startClaudeCheck()
+  // Bug 491: a program that starts listening on HQ's port on all addresses (a Mac lets it, beside HQ) would get what is sent to HQ while it is next down
+  watchOtherAddresses((words) => attention('port_other', words), () => resolveKind('port_other', null))
   emit({ agentId: null, source: 'system', kind: 'backend.started', payload: { ports: PORTS, claude: claudeInfo(), tmux: socket() } })
-  console.log(`HQ backend up. UI: http://127.0.0.1:${PORTS.ui}/?token=${uiToken()}  hooks :${PORTS.hooks}  mcp :${PORTS.mcp}  state ${PATHS.home}`)
+  // Bug 512: the token is never printed: this output goes to a log (the README's tee), a tmux pane, a test's output. The link that carries it is
+  // in a file only the user can read, which the start command (bin/start.mjs) prints to the user's own terminal
+  const ui = `http://127.0.0.1:${PORTS.ui}/`; writePrivate(PATHS.uiLink, `${ui}?token=${uiToken()}\n`)
+  console.log(`HQ backend up. UI: ${ui}  hooks :${PORTS.hooks}  mcp :${PORTS.mcp}  state ${PATHS.home}`)
+  console.log(`The link that signs you in (open it once; the page keeps a cookie) is in ${PATHS.uiLink}, readable by you alone.`)
   console.log(`tmux socket ${socket()}`)
 }
 // HQ keeps running (nothing would restart it), but the user sees that something went wrong: one ⚠ item until they tick it off.

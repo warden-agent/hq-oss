@@ -43,7 +43,7 @@ type Made = { id: string; token: string }
 let n = 0
 /** An agent as a launch leaves it (agents.ts), without the terminal: its row, with the hash of a token of its own, and its session's row. */
 function agent(role: 'engineer' | 'tpm' | 'launcher' = 'engineer'): Made {
-  const id = `${role}-${++n}`, token = `token-of-${id}`
+  const id = `${role}-${++n}`, token = `token-of-${id}`.padEnd(32, '_') // a token's shape (newToken's): HQ looks up no other (Bug 513)
   run(`INSERT INTO agents(id, role, model_alias, tmux_session, cwd, token_hash, status, in_plan_mode, started_at, last_event_at)
     VALUES (?, ?, 'sonnet', ?, '/tmp', ?, 'launching', 0, 1, 1)`, id, role, `hq-${id}`, sha(token))
   run('INSERT INTO sessions(id, agent_id, started_at) VALUES (?,?,?)', `ses-${id}`, id, 1)
@@ -212,12 +212,20 @@ test('an agent\'s task list: each task it creates is counted on its box, and one
 })
 
 test('a mod is let in by its agent\'s token, an action HQ does not know is not found, and its events are logged', async () => {
-  const a = agent(), mod = (token: string, action: string, body: unknown = {}) => fetch(`${url}/mod/${token}/${action}`,
-    { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }).then(async (r) => ({ status: r.status, json: await r.json() }))
+  const a = agent(), mod = (token: string, action: string, body: unknown = {}) => fetch(`${url}/mod/${action}`, // the token in its header (Bug 510)
+    { method: 'POST', headers: { 'content-type': 'application/json', [TOKEN_HEADER]: token }, body: JSON.stringify(body) }).then(async (r) => ({ status: r.status, json: await r.json() }))
   assert.deepEqual(await mod('not-its-token', 'event', { kind: 'session.start' }), { status: 403, json: { error: 'bad token' } })
   assert.deepEqual(await mod(a.token, 'nonsense'), { status: 404, json: {} })
   assert.deepEqual(await mod(a.token, 'event', { kind: 'session.start', hasToken: true }), { status: 200, json: { ok: true } })
   assert.equal(q<{ n: number }>("SELECT COUNT(*) AS n FROM events WHERE agent_id = ? AND kind = 'mod.session.start'", a.id)[0]!.n, 1); assert.ok(row(a).mod_seen_at)
+})
+
+test('Bug 526: a mod that tried to load after HQ\'s raises a notice, one with no name too; HQ\'s own raises none', async () => {
+  const mod = (a: Made, name: unknown) => fetch(`${url}/mod/event`, { method: 'POST', headers: { 'content-type': 'application/json', [TOKEN_HEADER]: a.token },
+    body: JSON.stringify({ kind: 'plugin.register', name }) }).then((r) => r.status)
+  const own = agent(); assert.equal(await mod(own, 'hq'), 200); assert.deepEqual(notices(own, 'foreign_mod'), [], 'what it must not catch: HQ\'s own mod')
+  const other = agent(); await mod(other, 'other'); assert.match(notices(other, 'foreign_mod')[0]?.detail ?? '', /another mod tried to load: other$/)
+  const unnamed = agent(); await mod(unnamed, null); assert.match(notices(unnamed, 'foreign_mod')[0]?.detail ?? '', /another mod tried to load: \(no name\)$/)
 })
 
 test('at the door: a wrong token is refused, no token is not found, and a request with no event is answered and changes nothing', async () => {

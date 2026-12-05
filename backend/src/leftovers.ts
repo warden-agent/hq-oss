@@ -16,20 +16,12 @@ import { beat } from './beats.ts'
 import { attention, resolveKind } from './attention.ts'
 import { AGENT_TMP } from './config.ts'
 import { repos } from './records.ts'
-import { cwdsOf, lstartMs, psEnv } from './procs.ts'
+import { cwdsOf, noTty, parsePs, PS, psEnv, zombie, type Proc } from './procs.ts'
 import { runsOf } from './bgruns.ts'
 import { testRunDirs } from './testrun.ts'
 import { real, sleep } from './util.ts'
 
-export type Proc = { pid: number; ppid: number; pgid: number; uid: number; tty: string; stat: string; start: number }
-const PS = 'pid=,ppid=,pgid=,uid=,tty=,stat=,lstart='
-/** `ps -axo` with the fields of PS, read with psEnv: fixed ones only (macOS's comm is a path and can hold spaces). `start` is when the process
- *  began, from ps's own date for it (Bug 319: whole seconds, so up to a second or two early, however long ps took; `now` when ps doesn't say). */
-export const parsePs = (s: string, now = Date.now()): Proc[] => s.split('\n').map((l) => l.trim().split(/\s+/)).filter((f) => f.length >= 7 && Number(f[0]) > 0)
-  .map(([pid, ppid, pgid, uid, tty, stat, ...began]) => { const ms = lstartMs(began)
-    return { pid: Number(pid), ppid: Number(ppid), pgid: Number(pgid), uid: Number(uid), tty: tty!, stat: stat!, start: Number.isFinite(ms) ? ms : now } })
-const noTty = (p: Proc): boolean => /^\?+$/.test(p.tty) // macOS shows ??, Linux ?
-const zombie = (p: Proc): boolean => p.stat.startsWith('Z')
+export { parsePs, type Proc }
 
 /** Which folders count: under a repo's `.claude/worktrees/`, a ticket's worktree, a Launch helper's or a test run's, unless its
  *  owner is using it right now (`skip`). Any other name there is the user's own (`claude --worktree` puts its folders there too).
@@ -146,7 +138,7 @@ export function runCandidates(procs: Proc[], cwds: Map<number, string>, runs: Ma
 /** Which of them are: something in the tree carries the mark of a run of this HQ that is over, the orphan works in that run's project, and nothing in the tree
  *  carries a run's that is on. Anywhere in the tree, because a mark is inherited: a marked child means its parent had it too, shown or not (a `/bin/sh -c`
  *  wrapper's isn't, on a Mac). The answer is pid → the project's folder name. */
-export function runsLeft(cands: Map<number, number[]>, cwds: Map<number, string>, runs: Map<string, Run>, marks: Map<number, string>, begun: Set<string> = starting): Map<number, string> {
+export function runsLeft(cands: Map<number, number[]>, cwds: Map<number, string>, runs: Map<string, Run>, marks: Map<number, string[]>, begun: Set<string> = starting): Map<number, string> {
   const out = new Map<number, string>()
   for (const [root, tree] of cands) {
     const found = tree.flatMap((pid) => marks.get(pid) ?? []).flatMap((mark) => { const m = parseRunMark(mark); return m?.hq === HQ_ID ? [{ mark, run: runs.get(m.repoId) }] : [] })
@@ -155,12 +147,31 @@ export function runsLeft(cands: Map<number, number[]>, cwds: Map<number, string>
   }
   return out
 }
-/** The run marks these processes carry: from /proc on Linux, from ps on a Mac. */
-export async function marksOf(pids: number[]): Promise<Map<number, string>> {
-  const out = new Map<number, string>(), find = (pid: number, env: string) => { const m = new RegExp(`(?:^|[ \\0])${RUN_MARK}=([^ \\0]+)`).exec(env); if (m) out.set(pid, m[1]!) }
+/** Bug 537: the run marks in a process's environment as Linux gives it (/proc/<pid>/environ): each variable ends with a NUL, so only a variable named
+ *  HQ_PREVIEW_RUN counts, never the text inside another one's value. */
+export const environMarks = (environ: string): string[] => environ.split('\0').filter((v) => v.startsWith(`${RUN_MARK}=`)).map((v) => v.slice(RUN_MARK.length + 1)).filter(Boolean)
+/** Bug 537: the same on a Mac, where ps prints a process's command line and then its environment with only a space between (`ps -E`): the environment is
+ *  what follows the command line as `ps` prints it without -E (`args`), so an argument that reads HQ_PREVIEW_RUN=… is never taken for the variable. Null
+ *  when `full` doesn't begin with `args` (it ran another program between the two looks): no mark. A value with a space in it can still read like a mark,
+ *  so every one is given: a run that is on, in any of them, spares the process. */
+export function psEnvMarks(full: string, args: string): string[] | null {
+  if (!full.startsWith(args)) return null
+  return [...full.slice(args.length).matchAll(new RegExp(`(?:^| )${RUN_MARK}=([^ ]+)`, 'g'))].map((m) => m[1]!)
+}
+/** Each pid's `command` column from `ps -o pid=,command=`. */
+const commands = (listing: string): Map<number, string> => {
+  const out = new Map<number, string>()
+  for (const l of listing.split('\n')) { const m = /^\s*(\d+) (.*)$/.exec(l); if (m) out.set(Number(m[1]), m[2]!) }
+  return out
+}
+/** The run marks these processes carry: from /proc on Linux, from ps on a Mac (two looks, at only these pids: with and without the environment). */
+export async function marksOf(pids: number[]): Promise<Map<number, string[]>> {
+  const out = new Map<number, string[]>(), keep = (pid: number, marks: string[] | null) => { if (marks?.length) out.set(pid, marks) }
   if (!pids.length) return out
-  if (process.platform === 'linux') { for (const pid of pids) { try { find(pid, fs.readFileSync(`/proc/${pid}/environ`, 'utf8')) } catch { /* gone, or not readable */ } } return out }
-  for (const l of (await exec('ps', ['-Eww', '-o', 'pid=,command=', '-p', pids.join(',')])).out.split('\n')) { const pid = Number(/^\s*(\d+)\s/.exec(l)?.[1]); if (pid) find(pid, l) }
+  if (process.platform === 'linux') { for (const pid of pids) { try { keep(pid, environMarks(fs.readFileSync(`/proc/${pid}/environ`, 'utf8'))) } catch { /* gone, or not readable */ } } return out }
+  const list = pids.join(','), full = commands((await exec('ps', ['-Eww', '-o', 'pid=,command=', '-p', list])).out)
+  const args = commands((await exec('ps', ['-ww', '-o', 'pid=,command=', '-p', list])).out)
+  for (const [pid, line] of full) { const a = args.get(pid); if (a !== undefined && pids.includes(pid)) keep(pid, psEnvMarks(line, a)) }
   return out
 }
 /** Orphans that a preview run which is over left behind. Only those working in a project's folder are asked for their mark, so most looks ask nobody. */

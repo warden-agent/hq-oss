@@ -267,7 +267,11 @@ test('Bug 108: a ticket HQ opened keeps HQ\'s spec; the TPM\'s text goes under i
 })
 
 test('Merge refuses tickets that aren\'t finished; GitHub repos merge on GitHub (Bug 45)', async () => {
-  await assert.rejects(mergeTicket('t3'), /notes does not exist/) // no longer refused: HQ syncs with GitHub first (the fake path fails there)
+  const before = process.env.HQ_GITHUB_ACCOUNT; delete process.env.HQ_GITHUB_ACCOUNT
+  await assert.rejects(mergeTicket('t3'), /No GitHub account is set for HQ/) // Bug 492: with no account chosen HQ doesn't go to GitHub at all
+  process.env.HQ_GITHUB_ACCOUNT = 'hq-unit-bot'
+  try { await assert.rejects(mergeTicket('t3'), /notes does not exist/) } // no longer refused: HQ syncs with GitHub first (the fake path fails there)
+  finally { if (before === undefined) delete process.env.HQ_GITHUB_ACCOUNT; else process.env.HQ_GITHUB_ACCOUNT = before }
   await assert.rejects(mergeTicket('t4'), (e: Error) => !/is on GitHub/.test(e.message)) // finished locally: merged here (git fails on the fake path)
   await assert.rejects(mergeTicket('t2'), /^Error: APP-2 isn't finished yet \(queued\)\.$/)
   await assert.rejects(mergeTicket('nope'), /unknown ticket/)

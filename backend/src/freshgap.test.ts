@@ -1,6 +1,6 @@
 // Bug 476: during a fresh start that continues, HQ ends the old session, then gets the branch, the worktree and its packages ready and starts the
 // new one (a few seconds on a GitHub project). Meanwhile the box said "no engineer running" (and since Bug 467 its pill too) with a Resume that HQ
-// answered "already starting". Now the backend marks the old agent (`fresh_next_at`, freshstart.ts completeFreshStart, in memory only) until the
+// answered "already starting". Now the backend marks the old agent (`fresh_next_at`, freshstart.ts completeFreshStart; kept since Bug 481) until the
 // new session runs, and the page (frontend/src/board.ts freshGap) says "fresh start · new session starting", with no Resume, for 60 s at most.
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
@@ -13,9 +13,9 @@ register(`data:text/javascript,${encodeURIComponent(`export async function resol
 // The board measures its text on a canvas; with none it counts 7 px a character, which is enough to lay it out here.
 ;(globalThis as any).document ??= { createElement: () => ({ getContext: () => null }) }
 const BOARD: string = '../../frontend/src/board.ts' // a plain string: the backend's typecheck stays out of the frontend's files
-const { buildBoard, freshGap, ticketLabel, ticketTone, FRESH_NEXT, FRESH_NEXT_MS } = await import(BOARD) as { buildBoard: (s: any, now: number, repo?: any) => any
+const { buildBoard, freshGap, ticketLabel, ticketTone, tpmSend, FRESH_NEXT, FRESH_NEXT_MS } = await import(BOARD) as { buildBoard: (s: any, now: number, repo?: any) => any
   freshGap: (t: any, s: any, now?: number) => boolean; ticketLabel: (t: any, hqPlan?: boolean, clearing?: boolean, back?: boolean, eng?: any, gap?: boolean) => string
-  ticketTone: (t: any, eng?: any, gap?: boolean) => string; FRESH_NEXT: string; FRESH_NEXT_MS: number }
+  ticketTone: (t: any, eng?: any, gap?: boolean) => string; tpmSend: (v: any) => { label: string; tip: string }; FRESH_NEXT: string; FRESH_NEXT_MS: number }
 
 const NOW = 1_000_000, SKY = '#0ea5e9'
 const eng = (id: string, status: string, more: Record<string, unknown> = {}) => ({ id, role: 'engineer', ticket_id: 't1', feature_id: 'f1', repo_id: 'r1',
@@ -33,7 +33,8 @@ const board = (s: any, now = NOW) => buildBoard(s, now, s.repos[0])
 const box = (s: any, now = NOW) => board(s, now).nodes.find((n: any) => n.id === 't:t1').data.view
 const pill = (v: any) => ticketLabel(v.t, v.hqPlan, v.clearing, v.back, v.eng, v.gap)
 const resume = (v: any) => v.acts.some((a: any) => a.kind === 'resume')
-const tpmLine = (s: any, now = NOW) => board(s, now).nodes.find((n: any) => n.id === 'tpm').data.view.lines[0].text
+const tpmView = (s: any, now = NOW) => board(s, now).nodes.find((n: any) => n.id === 'tpm').data.view
+const tpmLine = (s: any, now = NOW) => tpmView(s, now).lines[0].text
 
 test('Bug 476: while a fresh start\'s new session starts, the box says so, in sky blue, with no Resume', () => {
   for (const [status, more] of [['planning', {}], ['implementing', {}], ['resolving', { fixing: 'tests' }], ['resolving', {}]] as const) {
@@ -94,4 +95,18 @@ test('Bug 476: the TPM box says the same while its fresh start\'s new session st
   assert.equal(tpmLine(s(ended(null))), 'not running · your message starts it again')
   assert.equal(tpmLine(s(ended(NOW - 2000), { tpm_parked_at: NOW })), 'parked · handoff note saved · your message brings it back')
   assert.equal(tpmLine(s(tpm('launching', { fresh_next_at: NOW - 2000 }))), 'starting') // a running one's own words
+})
+
+test('Bug 482: in the TPM\'s own gap its box\'s button is Send (HQ keeps the message for the new session), not Send and start; elsewhere as before', () => {
+  const ended = (at: number | null) => tpm('exited', { ended_why: 'fresh_start', fresh_next_at: at })
+  const s = (p: any, repo: Record<string, unknown> = {}) => ({ ...state({}, [], repo), agents: [p] })
+  const send = (x: any, now = NOW) => tpmSend(tpmView(x, now))
+  const gap = send(s(ended(NOW - 2000)))
+  assert.equal(gap.label, 'Send'); assert.match(gap.tip, /new session.+gets this as soon as it runs/); assert.equal(tpmView(s(ended(NOW - 2000))).gap, true)
+  // what it must not catch: a running TPM, one stopped or past the page's limit, a parked one, and a project with no TPM yet
+  assert.deepEqual(send(s(tpm('idle'))), { label: 'Send', tip: 'Send it to the TPM' })
+  for (const x of [s(ended(null)), s(ended(NOW - FRESH_NEXT_MS)), s(tpm('exited', { ended_why: 'user' })), s(ended(NOW - 2000), { tpm_parked_at: NOW })]) {
+    assert.deepEqual(send(x), { label: 'Send and start', tip: 'Starts the TPM with this message' }); assert.equal(tpmView(x).gap, false)
+  }
+  assert.equal(send({ ...s(tpm('idle'), { tpm_agent_id: null }), agents: [] }).label, 'Send and start')
 })

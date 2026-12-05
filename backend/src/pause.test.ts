@@ -128,7 +128,7 @@ test('Bug 195: Resume: the agents HQ stopped are told to carry on, once, with th
   assert.equal(events(busy.id, 'agent.pause_over'), 1); assert.equal(events(idle.id, 'agent.pause_over'), 0)
   // its turn was interrupted, so HQ types them (Bug 110): both in the one line
   const b = nextBatchFor(getAgent(busy.id)!, 'typed')!
-  assert.match(b.text, /^HQ message batch B-[0-9a-f]+: \[fyi\] from the user .*Also add a count\. \[fyi\] from HQ .*HQ: the pause is over, carry on\./)
+  assert.match(b.text, /^HQ message batch B-[0-9a-f]+: 2 messages, .*\[fyi\] from the user .*Also add a count\. <<B-[0-9a-f]+ 2\/2>> \[fyi\] from HQ .*HQ: the pause is over, carry on\./)
   assert.match(nextBatchFor(getAgent(idle.id)!, 'mod')!.text, /Hello there/) // never interrupted: its mod delivers, as always
   run('UPDATE messages SET delivered_at = 1 WHERE to_id = ?', idle.id) // read, long ago: now its idleness does count again
   assert.equal(idleTooLong(ticket, getAgent(idle.id)), true, 'what must not change: an engineer idle too long with no pause')

@@ -123,3 +123,29 @@ test('buildTimeline: a clean scenario is one line', () => {
   const t = buildTimeline(dir, { name: 'look' })
   assert.equal(t.clean, true); assert.equal(t.summary, 'look: 1 step OK, 0 API calls, data changed in 0 steps, no flags (0.9 s)')
 })
+
+test('Bug 505: a path the recorder hid a secret in is told by its pathKey: two tokens are two calls, one token twice is a duplicate', () => {
+  const p = '/api/add?token=[hidden]', a = call({ method: 'POST', path: p, body: 'h1', pathKey: 'k1' }), b = call({ method: 'POST', path: p, body: 'h1', pathKey: 'k2' })
+  const c = call({ method: 'POST', path: p, body: 'h1', pathKey: 'k2' })
+  const f = flagCalls([a, b, c], [{ method: 'POST', path: '/api/add', kind: 'instant' }])
+  assert.deepEqual([a, b, c].map((x) => kinds(f, x)), [[], [], ['duplicate']])
+  assert.equal(endpointOf('POST', p, []).key, 'POST /api/add', 'the endpoint is its method and path, as before')
+})
+test('Bug 505: data diffs say a secret field changed, never its values; a record named by its whole value shows no secret', () => {
+  assert.deepEqual(diffRecords([{ id: 1, name: 'ann', password: 'pw-old-505', role: 'user' }], [{ id: 1, name: 'ann', password: 'pw-new-505', role: 'admin' }]),
+    ['~ann (password: changed, role: user→admin)'])
+  assert.deepEqual(diffRecords([], [{ api_token: 'tok-505', scope: 'read' }]), ['+{"api_token":"[hidden]","scope":"read"}'])
+  assert.deepEqual(diffJson({ settings: { apiKey: 'k-old-505', theme: 'dark' } }, { settings: { apiKey: 'k-new-505', theme: 'light' } }),
+    ['settings.apiKey: changed', 'settings.theme: dark→light'])
+  assert.deepEqual(diffJson({ note: 'a' }, { note: 'TOKEN=abc-505' }), ['note: a→TOKEN=[hidden]'])
+})
+test('Bug 505: a recording from before the recorder hid secrets reads without them in the timeline', () => {
+  const dir = tmp()
+  fs.writeFileSync(path.join(dir, 'actions.jsonl'), [{ at: 1, phase: 'start', label: 'open /login?token=old-505', action: 1 }, { at: 9, phase: 'end', label: 'x', action: 1, ok: true }]
+    .map((m) => `${JSON.stringify(m)}\n`).join(''))
+  fs.writeFileSync(path.join(dir, 'api.jsonl'), `${JSON.stringify(call({ path: '/api/me?token=old-505', status: 500, at: 2 }))}\n`)
+  fs.writeFileSync(path.join(dir, 'server.log'), '3\tapp\tError: bad key ghp_abcdefghijklmnopqrstuvwxyz0123456789\n')
+  const t = buildTimeline(dir, { name: 'old' })
+  assert.deepEqual(t.rows.map((r) => r.text), ['open /login?token=[hidden]', 'GET /api/me?token=[hidden] → 500 (5ms) ⚠ 500', 'app: Error: bad key ghp_[hidden]'])
+  assert.ok(!fs.readFileSync(path.join(dir, 'timeline.md'), 'utf8').includes('old-505'))
+})

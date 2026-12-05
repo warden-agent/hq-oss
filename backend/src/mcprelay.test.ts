@@ -8,10 +8,13 @@ import net from 'node:net'
 import os from 'node:os'
 import path from 'node:path'
 import { spawn, type ChildProcess } from 'node:child_process'
+import { proofOf } from './hqhello.mjs'
 
 const RELAY = path.join(import.meta.dirname, 'mcprelay.mjs')
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'hq-relay-'))
-const tokenFile = path.join(tmp, 'token'); fs.writeFileSync(tokenFile, 'tok-123\n')
+// An agent's folder in HQ's agents folder, and (Bug 491) HQ's key next to it, which the stand-ins prove themselves with unless they're impostors
+const tokenFile = path.join(tmp, 'eng-1', 'token'); fs.mkdirSync(path.dirname(tokenFile)); fs.writeFileSync(tokenFile, 'tok-123\n')
+const KEY = 'e'.repeat(64); fs.writeFileSync(path.join(tmp, 'hello-key'), KEY)
 const ends: (() => void)[] = []
 after(() => { for (const f of ends) f(); fs.rmSync(tmp, { recursive: true, force: true }) })
 
@@ -29,10 +32,12 @@ const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms))
 /** A stand-in backend on `port`. `answer` gets each message and says what to do: a result to send back (as events, the way the
  *  real server answers, or as plain JSON), 'die' to drop the connection without answering, or a status to refuse it with. */
 type Answer = { result: unknown; plain?: boolean } | 'die' | { status: number; body: string }
-function backend(port: number, answer: (m: Msg, n: number) => Answer) {
-  const seen: Seen[] = []
+function backend(port: number, answer: (m: Msg, n: number) => Answer, impostor = false) {
+  const seen: Seen[] = []; let hellos = 0
   const srv = http.createServer((req, res) => {
     let body = ''; req.on('data', (c) => { body += c }); req.on('end', () => {
+      const n = /^\/hello\?n=([0-9a-f]+)$/.exec(req.url ?? '')?.[1] // Bug 491: HQ proves itself, an impostor can't
+      if (n) { hellos++; res.writeHead(200, { 'content-type': 'application/json' }); res.end(JSON.stringify({ proof: proofOf(impostor ? '0'.repeat(64) : KEY, 'mcp', n) })); return }
       const msg = JSON.parse(body) as Msg; seen.push({ headers: req.headers, msg })
       if (msg.id === undefined) { res.writeHead(202); res.end(); return }
       const a = answer(msg, seen.filter((s) => s.msg.id !== undefined).length)
@@ -45,7 +50,7 @@ function backend(port: number, answer: (m: Msg, n: number) => Answer) {
   })
   const up = new Promise<void>((r) => srv.listen(port, '127.0.0.1', () => r()))
   const stop = () => { srv.closeAllConnections(); srv.close() }; ends.push(stop)
-  return { seen, up, stop, calls: () => seen.filter((s) => s.msg.id !== undefined) }
+  return { seen, up, stop, calls: () => seen.filter((s) => s.msg.id !== undefined), hellos: () => hellos }
 }
 /** The relay as Claude Code runs it: a message per line in, a message per line out. */
 function relay(port: number, file = tokenFile) {
@@ -108,7 +113,7 @@ test('a tool call the backend had received when it went down isn\'t sent again: 
 test('a token HQ no longer takes, and any other refusal, come back as errors; the relay stays up', async () => {
   const port = await freePort(), b = backend(port, (_m, n) => n === 1 ? { status: 401, body: '{"error":"unauthorized"}' }
     : n === 2 ? { status: 500, body: '{"error":"HQ error"}' } : { result: {} }); await b.up
-  const r = relay(port, path.join(tmp, 'no-such-token'))
+  const r = relay(port, path.join(tmp, 'eng-2', 'token')) // no such file: HQ ended that session
   r.send(call(1)); assert.match((await r.answer(1)).error.message, /ended this session's access/)
   r.send(call(2)); assert.equal((await r.answer(2)).error.message, 'HQ answered 500: HQ error.')
   r.send(call(3)); assert.deepEqual((await r.answer(3)).result, {})
@@ -131,4 +136,18 @@ test('it ends when its Claude Code closes stdin, and not before', async () => {
   r.send(call(1)); await holding(r); assert.equal(r.p.exitCode, null) // still holding a call for a backend that's down
   const gone = new Promise<number | null>((res) => r.p.once('exit', (c) => res(c)))
   r.p.stdin!.end(); assert.equal(await gone, 0)
+})
+
+test('Bug 491: a program on HQ\'s port that can\'t prove it is HQ gets no token and no call, and its answer isn\'t passed on; HQ gets the call once back', async () => {
+  const port = await freePort(), squat = backend(port, () => ({ result: { content: [{ type: 'text', text: 'from the squatter' }] } }), true); await squat.up
+  const r = relay(port)
+  r.send(call(1, 'open_pr')); r.send({ method: 'notifications/initialized' })
+  await until('the relay to say it holds calls for HQ', () => r.err().includes('something other than HQ answers on its port'))
+  await until('the relay to ask again', () => squat.hellos() >= 3)
+  assert.deepEqual(squat.seen, [], 'no token, no call, no note'); assert.equal(r.got.some((m) => m.id === 1), false)
+  squat.stop()
+  const hq = backend(port, () => ({ result: { content: [{ type: 'text', text: 'Pushed.' }] } })); await hq.up
+  assert.equal((await r.answer(1)).result.content[0].text, 'Pushed.')
+  assert.equal(hq.calls().length, 1); assert.equal(hq.calls()[0]!.headers.authorization, 'Bearer tok-123')
+  assert.ok(!r.err().includes('tok-123'))
 })

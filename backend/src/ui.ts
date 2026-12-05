@@ -1,11 +1,12 @@
-// UI server: static frontend, REST API, WebSocket (patches, events, terminals). 127.0.0.1 only, token + Origin checked.
+// UI server: static frontend, REST API, WebSocket (patches, events, terminals). 127.0.0.1 only, token + Host + Origin checked (uiguard.ts).
 import { stopFrozen } from './bgruns.ts'
 import http from 'node:http'
 import fs from 'node:fs'
 import path from 'node:path'
 import { WebSocketServer, type WebSocket } from 'ws'
 import { noFiveHourFigure, NO_FIVE_HOUR } from './scheduler.ts'
-import { BIND, PATHS, PORTS, DEFAULTS, CHOICES, MODES, ENGINEER_LIMIT, NOTE_CAP, GITHUB_ACCOUNT, uiToken, validSetting } from './config.ts'
+import { BIND, PATHS, PORTS, DEFAULTS, CHOICES, MODES, ENGINEER_LIMIT, NOTE_CAP, uiToken, validSetting } from './config.ts'
+import { chooseAccount, envAccount, forgetAccount, githubAccount, ownLogin } from './ghaccount.ts'
 import { setMode } from './modes.ts'
 import { homeShort } from './projectname.ts'
 import { q, getSetting, setSetting, now, one } from './db.ts'
@@ -19,14 +20,15 @@ import { readCriteria } from './criteria.ts'
 import { messageTpm, restartTpm } from './tpm.ts'
 import { freshStart, freshStartAll, parkRepo, resumeRepo, userStop } from './freshstart.ts'
 import { clearRepo } from './clear.ts'
-import { HostRefused, setAllowedHost } from './allowhosts.ts'
+import { allowHost, HostRefused } from './allowhosts.ts'
 import { removeRepo } from './remove.ts'
 import { repos, features, tickets, getTicket, getRepo, closedWhy, repoOfAgent } from './records.ts'
 import { messageRoute } from './msgroute.ts'
 import { pump } from './heavy.ts'
-import { addRepo, defaultParent, pickParent, pickRepo, repoAroundProject, syncRepo } from './repos.ts'
+import { addRepo, defaultParent, pickParent, pickRepo, repoAroundProject, syncGithubRepos, syncRepo } from './repos.ts'
 import { createProject, githubReady, RepoHere } from './newproject.ts'
-import { makePr, mergeTicket } from './mergewatch.ts'
+import { checkMerges, makePr, mergeTicket } from './mergewatch.ts'
+import { allowProtected } from './protectedpaths.ts'
 import { sendCheck, startCheck, stopCheck } from './hqcheck.ts'
 import { answerReview, openReviews, pageReviews, getReview, getRevision, heldCount, isVerdict, VERDICTS } from './gate.ts'
 import { interruptAndType, sendMessage, messagesForFeature, openQuestions, pausedRoles } from './delivery.ts'
@@ -37,10 +39,15 @@ import * as tmux from './tmux.ts'
 import { answerAsk, answerOpenAsks, openAsks } from './asks.ts'
 import { freePort, NeedsSetup, previews, setPreviewCommand, startPreview, StepsOutdated, stopPreview } from './preview.ts'
 import { approve, dismiss, launchWithoutRecipe, startHelper } from './launchhelper.ts'
-import { dismissSetup, startSetupHelper } from './testsetup.ts'
-import { dismissSteps, startStepsHelper } from './teststeps.ts'
+import { answerSetup, dismissSetup, startSetupHelper } from './testsetup.ts'
+import { answerSteps, dismissSteps, startStepsHelper } from './teststeps.ts'
 import { runScenario, type Step } from './scenario.ts'
-import { readJson, asObject, TooLarge } from './util.ts'
+import { asObject } from './util.ts'
+import { clampInt, closing, cookieValue, guardedServer, readJson, requestUrl, TooLarge, trust } from './reqguard.ts'
+import { sameSecret } from './secretfile.ts'
+import { refusal } from './uiguard.ts'
+import { pageFile, leaveTokenLink, uiHeaders, withoutToken } from './uiheaders.ts'
+import { answerHello, pageKey } from './hello.ts'
 import { startFirstMap } from './firstmap.ts'
 import { mapViews } from './mapstore.ts'
 import { allFindings, decideFinding, sendFindings } from './findings.ts'
@@ -50,7 +57,13 @@ import { testRunViews } from './testrun.ts'
 import { pageFeed } from './pagefeed.ts'
 import { agentEvents, eventLine, lineOwner } from './eventtext.ts'
 
-const TOKEN = uiToken()
+/** The UI token, read as the server starts (index.ts has made it by then, or stopped with the reason). Never '' in use: sameSecret refuses an empty one. */
+let TOKEN = ''
+/** Bug 507: the largest WebSocket frame the page may send (ws's default is 100 MiB). It sends small JSON: terminal keys, a paste, a resize;
+ *  a paste of 1 MiB is as much as the API takes in one message (reqguard.ts readJson). What HQ sends (snapshots, terminal output) isn't limited by it. */
+export const WS_MAX_IN = 1024 * 1024
+/** The most rows `/api/events?limit=` gives (tests read up to 2000). */
+const EVENTS_MAX = 5000
 const extras = new Map<string, Record<string, unknown>>() // non-column agent fields from patches (activity, steps, context, why HQ isn't typing a message yet)
 /** After a restart the context meters start from each running agent's last measurement, not blank until its next turn. */
 function seedExtras(): void {
@@ -67,8 +80,7 @@ function seedExtras(): void {
     const cur = extras.get(r.agent_id) ?? {}; if (!('steps_total' in cur)) extras.set(r.agent_id, { ...cur, steps_done: r.done ?? 0, steps_total: r.total })
   }
 }
-// fresh_next_at: Bug 476, a new session is starting after this agent's fresh start (freshstart.ts completeFreshStart)
-const EXTRAS = ['activity', 'last_message', 'steps_done', 'steps_total', 'context_tokens', 'five_hour_pct', 'seven_day_pct', 'type_waits', 'fresh_next_at']
+const EXTRAS = ['activity', 'last_message', 'steps_done', 'steps_total', 'context_tokens', 'five_hour_pct', 'seven_day_pct', 'type_waits']
 bus.on('patch', (p: Patch) => {
   if (p.entity === 'agent' && p.patch) { const cur = extras.get(p.id) ?? {}; for (const [k, v] of Object.entries(p.patch)) if (EXTRAS.includes(k)) cur[k] = v; extras.set(p.id, cur) }
 })
@@ -95,19 +107,21 @@ function snapshot() {
   const agents = allAgents(); for (const id of extras.keys()) if (!agents.some((a) => a.id === id)) extras.delete(id) // agents too old to show
   return { autoRuns: autoRuns(), repos: repos(), features: features(), tickets: tickets(), agents: agents.map(agentView), messages: messagesForFeature(null, 300), reviews: pageReviews(),
     attention: openAttention(), asks: openAsks(), questions: openQuestions(), settings: Object.fromEntries(q<{ key: string; value: string }>('SELECT key, value FROM settings').map((r) => [r.key,
-      JSON.parse(r.value)])), defaults: { ...DEFAULTS, github_account: GITHUB_ACCOUNT, choices: CHOICES, engineer_limit: ENGINEER_LIMIT, note_cap: NOTE_CAP, modes: MODES }, held: heldCount(),
+      JSON.parse(r.value)])), defaults: { ...DEFAULTS, github_env: envAccount(), choices: CHOICES, engineer_limit: ENGINEER_LIMIT, note_cap: NOTE_CAP, modes: MODES }, held: heldCount(),
         ports: PORTS, previews: previews(), build: build(), claude: claudeInfo(), testRuns: testRunViews(), maps: mapViews(repos().map((r) => r.id)),
-        findings: allFindings(), archive: homeShort(PATHS.archive, process.env.HOME) } // Bug 224: where Clear and Remove put HQ's notes
+        findings: allFindings(), archive: homeShort(PATHS.archive, process.env.HOME), // Bug 224: where Clear and Remove put HQ's notes
+        hello: pageKey() } // Bug 491: what the page checks HQ's proof with before it reconnects
 }
 const json = (res: http.ServerResponse, code: number, obj: unknown) => { res.writeHead(code, { 'content-type': 'application/json' }); res.end(JSON.stringify(obj)) }
-const cookieToken = (req: http.IncomingMessage): string | null => { const m = /(?:^|;\s*)hq=([^;]+)/.exec(req.headers.cookie ?? ''); return m ? decodeURIComponent(m[1]!) : null }
+const cookieToken = (req: http.IncomingMessage): string | null => cookieValue(req.headers.cookie, 'hq') // Bug 507: a broken escape is no cookie, not a throw
 /** Bearer or the cookie. The ?token= link only opens the page (which sets the cookie), so a token in a URL can't drive the API. */
-const authed = (req: http.IncomingMessage): boolean => { const bearer = (req.headers.authorization ?? '').replace(/^Bearer\s+/i, ''); return bearer === TOKEN || cookieToken(req) === TOKEN }
+/** Bug 513: through sameSecret, so no header, an empty bearer or an empty cookie never matches, whatever the token file held. */
+const bearerOk = (req: http.IncomingMessage): boolean => sameSecret((req.headers.authorization ?? '').replace(/^Bearer\s+/i, ''), TOKEN)
+const authed = (req: http.IncomingMessage): boolean => bearerOk(req) || sameSecret(cookieToken(req), TOKEN)
 /** What a GET may do: read. Every change is a POST, so a page shown inside HQ (the live preview) can't make one with a link
- *  or an <img> (a cross-origin POST carries an Origin, which originOk refuses). */
+ *  or an <img> (a cross-origin POST carries an Origin, which uiguard.ts refuses). */
 const readRoute = ([r0, r1, r2, r3]: (string | undefined)[]): boolean => !r3 && ((['state', 'events', 'docs', 'beats'].includes(r0 ?? '') && !r1)
   || (r0 === 'reviews' && !r2) || (r0 === 'ticket' && !!r1 && !r2) || (r0 === 'agents' && !!r1 && (r2 === 'screen' || r2 === 'events')))
-const originOk = (req: http.IncomingMessage): boolean => { const o = req.headers.origin; if (!o) return true; return [`http://127.0.0.1:${PORTS.ui}`, `http://localhost:${PORTS.ui}`, `http://127.0.0.1:5173`, `http://localhost:5173`].includes(o) }
 
 async function api(req: http.IncomingMessage, url: URL, res: http.ServerResponse): Promise<void> {
   const parts = url.pathname.split('/').filter(Boolean).slice(1) // after /api
@@ -120,7 +134,21 @@ async function api(req: http.IncomingMessage, url: URL, res: http.ServerResponse
     if (r0 === 'beats' && !r1 && req.method !== 'POST') return json(res, 200, beats()) // for tests: how often each timed look has ended (beats.ts)
     if (r0 === 'repos' && r1 && r2 === 'sync' && req.method === 'POST') return json(res, 200, await syncRepo(r1))
     if (r0 === 'repos' && r1 === 'pick' && req.method === 'POST') { try { return json(res, 200, await pickRepo()) } catch (e) { return json(res, 400, { error: (e as Error).message }) } }
-    if (r0 === 'repos' && r1 === 'new-setup' && req.method === 'POST') return json(res, 200, { parent: await defaultParent(), account: GITHUB_ACCOUNT, githubReady: await githubReady() })
+    if (r0 === 'repos' && r1 === 'new-setup' && req.method === 'POST') {
+      return json(res, 200, { parent: await defaultParent(), account: githubAccount()?.account ?? null, githubReady: await githubReady() })
+    }
+    // Bug 492: + Project → GitHub account…: `look` reads gh's own login (never guessed), `own`/`account`+`folder` choose, `forget` stops using it
+    if (r0 === 'github-account' && !r1 && req.method === 'POST') {
+      try {
+        if (body.look === true) return json(res, 200, { own: await ownLogin() })
+        if (body.forget === true) forgetAccount()
+        else await chooseAccount(body.own === true ? { own: true, login: typeof body.login === 'string' ? body.login : undefined }
+          : { account: String(body.account ?? ''), folder: String(body.folder ?? '') })
+      } catch (e) { return json(res, 400, { error: (e as Error).message }) }
+      emit({ agentId: null, source: 'ui', kind: 'github.account', payload: { account: githubAccount()?.account ?? null } })
+      syncGithubRepos(); void checkMerges().catch(() => {}) // fetched as the new account, or blocked with the words; the watcher's notice follows
+      return json(res, 200, { account: githubAccount() })
+    }
     if (r0 === 'repos' && r1 === 'pick-folder' && req.method === 'POST') {
       try { return json(res, 200, await pickParent(String(body.start ?? ''))) } catch (e) { return json(res, 400, { error: (e as Error).message }) }
     }
@@ -151,7 +179,7 @@ async function api(req: http.IncomingMessage, url: URL, res: http.ServerResponse
       try { return json(res, 200, await answerTestCommand(r1, !!body.use)) } catch (e) { return json(res, 409, { error: (e as Error).message }) }
     }
     if (r0 === 'repos' && r1 && r2 === 'allowed-hosts' && req.method === 'POST') { // Bug 425: the user allows a download host for the project, or takes it off
-      try { return json(res, 200, setAllowedHost(r1, String(body.host ?? ''), body.allow !== false)) }
+      try { return json(res, 200, await allowHost(r1, String(body.host ?? ''), body.allow !== false)) }
       catch (e) { if (e instanceof HostRefused) return json(res, 400, { error: e.message }); throw e }
     }
     if (r0 === 'repos' && r1 && r2 === 'test-cmd' && req.method === 'POST') { try { return json(res, 200, setTestCmd(r1, String(body.cmd ?? ''))) } catch (e) { return json(res,
@@ -165,6 +193,9 @@ async function api(req: http.IncomingMessage, url: URL, res: http.ServerResponse
     if (r0 === 'repos' && r1 && r2 === 'findings-send' && req.method === 'POST') { try { return json(res, 200, await sendFindings(r1)) } catch (e) { return json(res, 409,
       { error: (e as Error).message }) } }
     if (r0 === 'auto-runs' && r1 && r2 === 'undo' && req.method === 'POST') { try { return json(res, 200, await undoRun(r1)) } catch (e) { return json(res, 409, { error: (e as Error).message }) } }
+    // Bug 487: the user allows one kind of protected file for one ticket (or takes it back): only from here, never from an agent
+    if (r0 === 'tickets' && r1 && r2 === 'protected' && req.method === 'POST') {
+      try { return json(res, 200, await allowProtected(r1, String(body.kind ?? ''), body.allow !== false)) } catch (e) { return json(res, 409, { error: (e as Error).message }) } }
     if (r0 === 'tickets' && r1 && r2 === 'auto-retry' && req.method === 'POST') { try { return json(res, 200, autoRetry(r1)) } catch (e) { return json(res, 409, { error: (e as Error).message }) } }
     if (r0 === 'repos' && r1 && r2 === 'start-ready' && req.method === 'POST') { try { return json(res, 200, await startReadyRepo(r1)) } catch (e) { return json(res, 400, { error: (e as Error).message }) } }
     if (r0 === 'features' && r1 && r2 === 'cancel' && req.method === 'POST') { try { return json(res, 200, await cancelFeature(r1)) } catch (e) { return json(res, 409, { error: (e as Error).message }) } }
@@ -217,7 +248,7 @@ async function api(req: http.IncomingMessage, url: URL, res: http.ServerResponse
     if (r0 === 'agents' && r1 && r2 === 'takeover') { update(r1, { takeover_locked_until: body.locked ? now() + 365 * 86_400_000 : 0 }); return json(res, 200, { ok: true }) }
     if (r0 === 'agents' && r1 && r2 === 'type') { const a = getAgent(r1); if (!a) return json(res, 404, {}); update(r1, { takeover_locked_until: now() + getSetting('takeover_lock_s', DEFAULTS.takeover_lock_s) * 1000 }); await tmux.sendKeys(a.tmux_session, String(body.text ?? ''), body.enter !== false); return json(res, 200, { ok: true }) }
     if (r0 === 'agents' && r1 && r2 === 'events') { if (!getAgent(r1)) return json(res, 404, { error: 'no such agent' }) // Bug 121: its Events tab
-      return json(res, 200, { events: agentEvents(r1, Math.min(Number(url.searchParams.get('limit')) || 300, 1000)) }) }
+      return json(res, 200, { events: agentEvents(r1, clampInt(url.searchParams.get('limit'), 300, 1, 1000)) }) }
     if (r0 === 'agents' && r1 && r2 === 'screen') { const a = getAgent(r1); if (!a) return json(res, 404, {}); return json(res, 200, { text: await tmux.capturePane(a.tmux_session, 200) }) }
     if (r0 === 'reviews' && r1 && !r2) { const rv = getReview(r1); if (!rv) return json(res, 404, {}); return json(res, 200, { ...rv, revision: getRevision(rv.plan_revision_id) }) }
     if (r0 === 'reviews' && r1 && r2 === 'answer') { const verdict = body.verdict; if (!isVerdict(verdict)) return json(res, 400, { error: `unknown verdict '${String(verdict)}' (one of ${VERDICTS.join(', ')})` }); return json(res, 200, answerReview(r1, verdict, { plan: body.plan ? String(body.plan) : undefined, message: body.message ? String(body.message) : undefined, note: typeof body.note === 'string' ? body.note : undefined, by: String(body.by ?? 'user') })) }
@@ -239,11 +270,15 @@ async function api(req: http.IncomingMessage, url: URL, res: http.ServerResponse
       try { return json(res, 200, await act()) } catch (e) { return json(res, 409, { error: e instanceof Error ? e.message : String(e) }) }
     }
     if (r0 === 'previews' && r1 && r2 === 'test-setup' && req.method === 'POST') { // Tester & Checker, Part 3
-      const act = body.action === 'dismiss' ? () => dismissSetup(r1) : () => startSetupHelper(r1)
+      // Bug 508: the user's OK or No to a merged change that waits for it, as the page showed it (its ticket and time)
+      const act = body.action === 'dismiss' ? () => dismissSetup(r1) : body.action === 'ok' || body.action === 'no'
+        ? async () => answerSetup(r1, body.action === 'ok', { ticket: body.ticket, at: body.at }) : () => startSetupHelper(r1)
       try { await act(); return json(res, 200, { ok: true }) } catch (e) { return json(res, 409, { error: e instanceof Error ? e.message : String(e) }) }
     }
     if (r0 === 'repos' && r1 && r2 === 'test-steps' && req.method === 'POST') { // Bug 411: the user asks Claude to work the test steps out (again), or stops it
-      const act = body.action === 'dismiss' ? () => dismissSteps(r1) : () => startStepsHelper(r1) // a first time, or again when there are steps already
+      // a first time, or again when there are steps already. Bug 499: the user's OK or No to commands HQ doesn't run by itself, as the page showed them
+      const act = body.action === 'dismiss' ? () => dismissSteps(r1) : body.action === 'ok' || body.action === 'no' ? async () => answerSteps(r1, body.action === 'ok', body.cmds)
+        : () => startStepsHelper(r1)
       try { await act(); return json(res, 200, { ok: true }) } catch (e) { return json(res, 409, { error: e instanceof Error ? e.message : String(e) }) }
     }
     if (r0 === 'previews' && r1 && r2 === 'scenario' && req.method === 'POST') { // a scripted scenario: the app on its seed, these steps, the timeline
@@ -266,7 +301,10 @@ async function api(req: http.IncomingMessage, url: URL, res: http.ServerResponse
       return json(res, 200, { ok: true })
     }
     if (r0 === 'roles' && r1 && r2 === 'resume') { resumeRole(r1); return json(res, 200, { ok: true }) }
-    if (r0 === 'events') { const agent = url.searchParams.get('agent'); const limit = Number(url.searchParams.get('limit') ?? 200); return json(res, 200, agent ? q('SELECT * FROM events WHERE agent_id = ? ORDER BY id DESC LIMIT ?', agent, limit) : q('SELECT * FROM events ORDER BY id DESC LIMIT ?', limit)) }
+    if (r0 === 'events') { // for tests and scripts. Bug 507: `?limit=-1` was every row
+      const agent = url.searchParams.get('agent'), limit = clampInt(url.searchParams.get('limit'), 200, 1, EVENTS_MAX)
+      return json(res, 200, agent ? q('SELECT * FROM events WHERE agent_id = ? ORDER BY id DESC LIMIT ?', agent, limit) : q('SELECT * FROM events ORDER BY id DESC LIMIT ?', limit))
+    }
     if (r0 === 'docs') { const scope = url.searchParams.get('scope') ?? ''; return json(res, 200, q('SELECT * FROM docs WHERE scope = ?', scope)) }
     if (r0 === 'ticket' && r1) return json(res, 200, { ...getTicket(r1), handoff: one<{ text: string }>('SELECT text FROM docs WHERE scope = ? AND key = ?', `ticket:${r1}`, 'handoff')?.text ?? '' })
     json(res, 404, { error: 'not found' })
@@ -274,34 +312,53 @@ async function api(req: http.IncomingMessage, url: URL, res: http.ServerResponse
 }
 
 export function startUiServer(): http.Server {
-  seedExtras()
+  seedExtras(); TOKEN = uiToken()
   const dist = path.resolve(import.meta.dirname, '../../frontend/dist'); DIST = dist
-  const srv = http.createServer(async (req, res) => {
-    const url = new URL(req.url ?? '/', `http://${BIND}:${PORTS.ui}`)
-    if (!originOk(req)) { res.writeHead(403); res.end('bad origin'); return }
-    if (url.pathname.startsWith('/api/')) { if (!authed(req)) return json(res, 401, { error: 'unauthorized' }); return api(req, url, res) }
-    // static: on first visit with ?token=, set the cookie
-    const headers: Record<string, string> = {}
-    if (url.searchParams.get('token') === TOKEN) headers['set-cookie'] = `hq=${encodeURIComponent(TOKEN)}; Path=/; SameSite=Strict; HttpOnly`
-    else if (!authed(req)) { res.writeHead(401, { 'content-type': 'text/plain' }); res.end('HQ: open the URL printed by the backend (it carries the token).'); return }
-    let file = path.join(dist, url.pathname === '/' ? 'index.html' : url.pathname)
-    if (!file.startsWith(dist) || !fs.existsSync(file) || fs.statSync(file).isDirectory()) file = path.join(dist, 'index.html')
-    if (!fs.existsSync(file)) { res.writeHead(200, { ...headers, 'content-type': 'text/html' }); res.end('<h1>HQ backend is running</h1><p>Frontend not built yet. API at /api/state.</p>'); return }
+  // Bug 507: guarded, so nothing a request holds can throw out of here and leave its connection open (or raise a notice)
+  const srv = guardedServer('ui', async (req, res) => {
+    const url = requestUrl(req.url, `http://${BIND}:${PORTS.ui}`)
+    const isApi = (url?.pathname ?? req.url ?? '').startsWith('/api/'), no = refusal(req, PORTS.ui, isApi ? 'api' : 'page', bearerOk(req)) // Bug 490
+    for (const [k, v] of Object.entries(uiHeaders(PORTS.ui, isApi))) res.setHeader(k, v) // Bug 506: on every answer below, refusals and errors too
+    if (!url) { res.writeHead(400, { 'content-type': 'text/plain', ...closing(req) }); res.end('bad request'); return } // Bug 507: not a path
+    if (no) { if (isApi) return json(res, 403, { error: no }); res.writeHead(403, { 'content-type': 'text/plain' }); res.end(no); return }
+    if (isApi && answerHello(req, url, res, 'ui', '/api/hello')) return // Bug 491: the page asks HQ to prove it is HQ before its cookie goes out again
+    if (isApi) { if (!authed(req)) return json(res, 401, { error: 'unauthorized' }); trust(req); return api(req, url, res) }
+    // Bug 490: the page lives on 127.0.0.1 only, so its cookie never goes to a preview, which HQ opens on localhost
+    if (req.headers.host?.toLowerCase() === `localhost:${PORTS.ui}`) {
+      res.writeHead(302, { location: `http://${BIND}:${PORTS.ui}${req.url ?? '/'}`, 'set-cookie': 'hq=; Path=/; Max-Age=0; SameSite=Strict; HttpOnly' }); res.end(); return
+    }
+    // static: the ?token= link sets the cookie and (Bug 506) goes on to the same address without the token, so it doesn't stay in the address bar,
+    // the history or a screen share. A page that has the cookie already loses a stale token from its address the same way
+    const given = url.searchParams.get('token'), ok = sameSecret(given, TOKEN) // Bug 513: an empty ?token= is no link
+    if ((given === null || !ok) && !authed(req)) { res.writeHead(401, { 'content-type': 'text/plain' }); res.end('HQ: open the URL printed by the backend (it carries the token).'); return }
+    trust(req)
+    if (given !== null) {
+      const on = leaveTokenLink(withoutToken(url, `http://${BIND}:${PORTS.ui}`), String(req.headers['sec-fetch-site'] ?? ''))
+      res.writeHead(on.code, { ...on.headers, 'cache-control': 'no-store', ...(ok ? { 'set-cookie': `hq=${encodeURIComponent(TOKEN)}; Path=/; SameSite=Strict; HttpOnly` } : {}) })
+      res.end(on.body); return
+    }
+    let file = pageFile(dist, url.pathname) // Bug 526: inside dist/ only
+    if (!file || !fs.existsSync(file) || fs.statSync(file).isDirectory()) file = path.join(dist, 'index.html')
+    if (!fs.existsSync(file)) { res.writeHead(200, { 'content-type': 'text/html' }); res.end('<h1>HQ backend is running</h1><p>Frontend not built yet. API at /api/state.</p>'); return }
     const ext = path.extname(file); const types: Record<string, string> = { '.html': 'text/html', '.js': 'application/javascript', '.css': 'text/css', '.svg': 'image/svg+xml', '.json': 'application/json' }
     // The page is checked every load; its scripts are named by their content, so a browser may keep them for good
     const cache = ext === '.html' ? 'no-cache' : url.pathname.startsWith('/assets/') ? 'public, max-age=31536000, immutable' : 'no-cache'
-    res.writeHead(200, { ...headers, 'content-type': types[ext] ?? 'application/octet-stream', 'cache-control': cache }); fs.createReadStream(file).pipe(res)
-  })
-  const wss = new WebSocketServer({ noServer: true })
+    res.writeHead(200, { 'content-type': types[ext] ?? 'application/octet-stream', 'cache-control': cache }); fs.createReadStream(file).pipe(res)
+  }, (e) => emit({ agentId: null, source: 'system', kind: 'backend.error', payload: { server: 'ui', error: String(e) } }))
+  const wss = new WebSocketServer({ noServer: true, maxPayload: WS_MAX_IN })
   srv.on('upgrade', (req, socket, head) => {
-    const url = new URL(req.url ?? '/', `http://${BIND}:${PORTS.ui}`)
-    if (url.pathname !== '/ws' || !originOk(req) || !authed(req)) { socket.destroy(); return }
-    wss.handleUpgrade(req, socket, head, (ws) => onClient(ws))
+    try { // Bug 507: a throw here (an event listener) was an uncaught exception, a notice, and a socket left open
+      const url = requestUrl(req.url, `http://${BIND}:${PORTS.ui}`)
+      if (url?.pathname !== '/ws' || refusal(req, PORTS.ui, 'ws', bearerOk(req)) || !authed(req)) { socket.destroy(); return } // Bug 490
+      wss.handleUpgrade(req, socket, head, (ws) => onClient(ws))
+    } catch (e) { socket.destroy(); emit({ agentId: null, source: 'system', kind: 'backend.error', payload: { server: 'ws', message: 'upgrade', error: String(e) } }) }
   })
   srv.listen(PORTS.ui, BIND); return srv
 }
 
 function onClient(ws: WebSocket): void {
+  // Bug 507: a frame over WS_MAX_IN closes this socket (1009) with an 'error' first, which with no listener would be an uncaught exception
+  ws.on('error', () => {})
   const terms = new Map<string, Term>()
   const send = (obj: unknown) => { if (ws.readyState === ws.OPEN) ws.send(JSON.stringify(obj)) }
   const feed = pageFeed() // Bug 98: agent patches that would change nothing on this tab aren't sent
