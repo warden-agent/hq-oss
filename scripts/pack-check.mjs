@@ -39,11 +39,13 @@ export function pathProblem(f) {
   if (/\.(ts|tsx|mts|cts)$/.test(f) && !/\.d\.[mc]?ts$/.test(f)) return 'is TypeScript source, which Node won\'t run under node_modules'
   return null
 }
-/** What may not ship, by content: reasons. */
-export function textProblems(text) {
+/** What may not ship, by content: reasons. `own`: the package's own npm name, which may hold such a word (its scope is the owner's npm account);
+ *  only that exact name is let through, the word anywhere else still fails. */
+export function textProblems(text, own = '') {
   const out = [], home = HOME_PATH.exec(text)
   if (home) out.push(`names a path in a home folder (${home[0]})`)
-  for (const w of words(text)) if (PRIVATE.has(hash(w))) out.push(`holds a private name (a word whose hash is in PRIVATE: "${w.slice(0, 2)}…")`)
+  const rest = own ? text.split(own).join(' ') : text
+  for (const w of words(rest)) if (PRIVATE.has(hash(w))) out.push(`holds a private name (a word whose hash is in PRIVATE: "${w.slice(0, 2)}…")`)
   return out
 }
 /** Packages a JS file imports by name (static, dynamic, or createRequire's resolve), Node's own left out. */
@@ -64,7 +66,7 @@ const sorted = (o) => JSON.stringify(Object.entries(o ?? {}).sort(([a], [b]) => 
 export function packProblems({ files, read, need, pkg, shrinkwrap }) {
   const have = new Set(files), out = []
   for (const f of files) { const p = pathProblem(f); if (p) out.push(`${f} ${p}`) }
-  for (const f of files) if (/\.(m?js|cjs|json|md|html|css|svg|txt)$/.test(f)) for (const p of textProblems(read(f) ?? '')) out.push(`${f} ${p}`)
+  for (const f of files) if (/\.(m?js|cjs|json|md|html|css|svg|txt)$/.test(f)) for (const p of textProblems(read(f) ?? '', pkg.name)) out.push(`${f} ${p}`)
   for (const f of need) if (!have.has(f)) out.push(`${f} is missing: HQ needs it to run`)
   const bin = typeof pkg.bin === 'string' ? [pkg.bin] : Object.values(pkg.bin ?? {})
   if (!bin.length) out.push('package.json has no "bin": nothing to start HQ with')

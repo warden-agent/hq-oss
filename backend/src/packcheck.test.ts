@@ -28,6 +28,10 @@ test('what may not ship, by content: a path in a home folder, a private word; an
     assert.match(textProblems('by Zzplanted-bot').join(), /private name/)
     assert.match(textProblems('{"author":"zzplanted"}').join(), /private name \(.*"zz…"\)/) // the word itself is never printed
     assert.deepEqual(textProblems('zzplantedx xzzplanted zz planted'), []) // whole words only
+    // the package's own name may hold the word (an npm scope); only that exact name, never the word on its own or in another name
+    assert.deepEqual(textProblems('npx @zzplanted/hq, "name": "@zzplanted/hq"', '@zzplanted/hq'), [])
+    assert.match(textProblems('npx @zzplanted/hq, by Zzplanted', '@zzplanted/hq').join(), /private name/)
+    assert.match(textProblems('@zzplanted/other', '@zzplanted/hq').join(), /private name/)
   } finally { PRIVATE.delete(hash('zzplanted')) }
   assert.deepEqual(textProblems('HQ agent engineer tpm hq-backend github gh warn'), [])
 })
