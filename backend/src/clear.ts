@@ -21,6 +21,8 @@ import { keepLastTpm, keptLastTpm, restartTpm, tpmStarting } from './tpm.ts'
 import { stopPreview } from './preview.ts'
 import { stopFirstMap } from './firstmap.ts'
 import { git } from './repos.ts'
+import { allButSubmodules } from './gitsafe.ts'
+import { deleteWorktree } from './worktrees.ts'
 import { dropFindings } from './findings.ts'
 import { stopAutoTests } from './testrun.ts'
 import { stopPlanChecks } from './plancheck.ts'
@@ -172,13 +174,15 @@ async function saveWork(repo: Repo, tks: Ticket[]): Promise<Map<string, Saved>> 
       if (!ownChild(path.join(repo.path, '.claude', 'worktrees'), wt)) throw new Error("HQ won't touch it: it isn't a plain folder in the repo's .claude/worktrees")
       s.branch = await git(wt, 'rev-parse', '--abbrev-ref', 'HEAD')
       if (await git(wt, 'status', '--porcelain')) {
-        await git(wt, 'add', '-A') // ignored folders (seeded node_modules, Try it data) stay out
-        await git(wt, '-c', 'user.name=HQ', '-c', 'user.email=hq@localhost', 'commit', '--no-verify', '-q', '-m', `WIP (HQ clear): ${t.key} ${t.title}`)
-        s.wip = true
+        // ignored folders (seeded node_modules, Try it data) stay out, and submodules (Bug 582)
+        await git(wt, 'add', '-A', '--', ...allButSubmodules(await git(wt, 'ls-files', '-s', '-z')))
+        if (await git(wt, 'diff', '--cached', '--name-only')) { // nothing staged when all that changed is a submodule
+          await git(wt, '-c', 'user.name=HQ', '-c', 'user.email=hq@localhost', 'commit', '--no-verify', '-q', '-m', `WIP (HQ clear): ${t.key} ${t.title}`)
+          s.wip = true
+        }
       }
       s.head = await git(wt, 'rev-parse', '--short', 'HEAD')
-      await git(repo.path, 'worktree', 'unlock', wt).catch(() => {})
-      await git(repo.path, 'worktree', 'remove', '--force', wt)
+      await deleteWorktree(repo.path, wt, { registered: true }) // Bug 580: git's refusal of a folder that isn't a worktree is kept
     } catch (e) { s.failed = (e as Error).message.trim().split('\n')[0] ?? 'git failed' }
     for (const x of tks.filter((y) => y.worktree_path === wt)) out.set(x.id, s)
   }

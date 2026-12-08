@@ -23,7 +23,10 @@ const state = (o: Partial<State> = {}): State => ({
   agents: [tpm(), eng()], messages: [], reviews: [], attention: [], asks: [], settings: {}, defaults: {}, held: 0, ports: {}, previews: [], testRuns: [], ...o,
 } as State)
 const dm = (to: string) => ({ id: `m-${to}`, channel: 'dm', to_id: to, from_id: 'hq', repo_id: 'r1', feature_id: 'f1', delivered_at: null, created_at: 5 })
-const team = (o: Record<string, unknown> = {}) => ({ id: 'm-team', channel: 'team', to_id: null, from_id: 'eng-1', repo_id: 'r1', feature_id: 'f1', delivered_at: null, created_at: 5, ...o })
+/** Bug 579: a team message as HQ stores it: its team row, out of every queue, and a copy for each teammate (`to`), addressed to it. */
+const team = (to: string[], o: Record<string, unknown> = {}) => [{ id: 'm-team', channel: 'team', to_id: null, from_id: 'eng-1', repo_id: 'r1', feature_id: 'f1',
+  delivered_at: 5, delivery_method: 'team', created_at: 5, ...o }, ...to.map((x) => ({ id: `m-team-${x}`, channel: 'team', to_id: x, team_of: 'm-team', from_id: 'eng-1',
+  repo_id: 'r1', feature_id: 'f1', delivered_at: null, created_at: 5, ...o }))]
 const lines = (s: State, node: string) => buildBoard(s, NOW, s.repos[0]).nodes.find((n: any) => n.id === node).data.view.lines.map((l: any) => l.text) as string[]
 
 test('typed in its terminal, nothing waiting yet: the box and the menu say what HQ sends it next is held, and until when', () => {
@@ -44,15 +47,17 @@ test('a message held: the count and why, as before', () => {
   assert.match(waitLine(s.agents[0]!, s, NOW)!.text, /^✉ 1 waiting · held · you typed in its terminal · until /)
   assert.equal(waitLine(tpm(), state({ messages: [dm('tpm-1')] }), NOW)!.text, '✉ 1 waiting · delivering…')
 })
-test("the TPM hears its project's team messages, whatever the feature, and they show as waiting (they read as idle before)", () => {
-  const s = state({ agents: [tpm({ takeover_locked_until: HOLD }), eng()], messages: [team()] })
+test("the TPM's copy of a team message shows as waiting (they read as idle before); Bug 579: each teammate counts its own copy only", () => {
+  const s = state({ agents: [tpm({ takeover_locked_until: HOLD }), eng()], messages: team(['tpm-1', 'eng-2']) })
   assert.equal(waitingFor(s.agents[0]!, s, NOW)!.count, 1)
   assert.ok(lines(s, 'tpm').some((l) => /^✉ 1 waiting · held/.test(l)))
-  // what it must not catch: its own team message, another project's, an engineer on another feature; an engineer on that feature hears it
-  assert.equal(waitingFor(tpm(), state({ messages: [team({ from_id: 'tpm-1' })] }), NOW), null)
-  assert.equal(waitingFor(tpm(), state({ messages: [team({ repo_id: 'r2' })] }), NOW), null)
-  assert.equal(waitingFor(eng({ id: 'eng-2', feature_id: 'f2' }), state({ messages: [team()] }), NOW), null)
-  assert.equal(waitingFor(eng({ id: 'eng-2' }), state({ messages: [team()] }), NOW)!.count, 1)
+  assert.equal(waitingFor(eng({ id: 'eng-2' }), s, NOW)!.count, 1, 'the other teammate has its own')
+  // what it must not catch: the team row itself (its sender's or anyone's), another teammate's copy, a copy already handed to it
+  assert.equal(waitingFor(eng(), s, NOW), null, 'the sender has no copy')
+  assert.equal(waitingFor(tpm(), state({ messages: team(['eng-2']) }), NOW), null)
+  assert.equal(waitingFor(eng({ id: 'eng-3' }), s, NOW), null)
+  const handed = team(['tpm-1', 'eng-2']).map((m) => m.to_id === 'tpm-1' ? { ...m, delivered_at: 9 } : m)
+  assert.equal(waitingFor(tpm(), state({ messages: handed }), NOW), null); assert.equal(waitingFor(eng({ id: 'eng-2' }), state({ messages: handed }), NOW)!.count, 1)
 })
 test('a notice on the box keeps the held line under it; one waiting without a hold stays behind the notice, as before', () => {
   const att = [{ id: 'x1', kind: 'message_for_user', agent_id: 'tpm-1', ticket_id: null, detail: 'TPM: a question', created_at: 9 }]

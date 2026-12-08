@@ -23,7 +23,7 @@ const ask = (port: number, ms = 3000) => new Promise<string>((resolve) => {
   c.on('data', (d) => { got += d }); c.on('close', () => resolve(got)); c.on('error', () => {}); setTimeout(() => { c.destroy(); resolve(got) }, ms)
 })
 const opened = (port: number) => new Promise<net.Socket>((resolve) => { const c = net.connect({ host: '127.0.0.1', port }, () => resolve(c)); c.on('error', () => {}) })
-const until = async (ok: () => boolean) => { for (const end = Date.now() + 5000; !ok() && Date.now() < end;) await new Promise((r) => setTimeout(r, 10)); return ok() }
+const until = async (ok: () => boolean, ms = 5000) => { for (const end = Date.now() + ms; !ok() && Date.now() < end;) await new Promise((r) => setTimeout(r, 10)); return ok() }
 
 test('Bug 551: past the cap a connection is refused in plain words before the server reads it; under it, and once one closes, all goes on as before', async () => {
   const s = await capped(3)
@@ -67,5 +67,29 @@ test('Bug 551: a hundred requests one after another on fresh connections, as hoo
   try {
     for (let i = 0; i < 100; i++) assert.equal(await (await fetch(`http://127.0.0.1:${s.port}/`, { headers: { connection: 'close' } })).text(), 'ok')
     assert.equal(s.cap.refused(), 0); assert.equal(s.requests(), 100)
+  } finally { await s.close() }
+})
+
+test('Bug 590: with idleMs a connection that sends nothing is answered 408 and closed; one whose answer the server holds longer is never cut', async () => {
+  let requests = 0
+  const srv = http.createServer((q, s) => { requests++; setTimeout(() => s.end(`held ${q.url}`), 600) }) // held past idleMs, as a permission or a `next` is
+  const cap = capConnections(srv, { perSource: 2, total: 2, why: WHY, idleMs: 200 })
+  await new Promise<void>((r) => srv.listen(0, '127.0.0.1', r)); const port = (srv.address() as net.AddressInfo).port
+  try {
+    const idle = await opened(port); let said = ''; idle.on('data', (d) => { said += d })
+    const closed = new Promise<void>((r) => idle.once('close', () => r()))
+    const held = fetch(`http://127.0.0.1:${port}/next`).then((r) => r.text())
+    await closed
+    assert.match(said, /^HTTP\/1\.1 408 Request Timeout\r\n/); assert.ok(said.endsWith('\r\n\r\nHQ closes a connection that sends nothing.\n'), said)
+    assert.equal(await held, 'held /next') // sent at once, answered after 600 ms: never timed
+    assert.equal(requests, 1); assert.equal(cap.refused(), 0); assert.ok(await until(() => cap.open() <= 1))
+  } finally { srv.closeAllConnections(); srv.close() }
+})
+
+test('Bug 590: without idleMs (the page server, the tester\'s host) an idle connection is left as before', async () => {
+  const s = await capped(3)
+  try {
+    const idle = await opened(s.port); let closed = false; idle.once('close', () => { closed = true })
+    assert.equal(await until(() => closed, 500), false); assert.equal(s.cap.open(), 1); idle.destroy()
   } finally { await s.close() }
 })

@@ -5,6 +5,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { execFileSync, spawn } from 'node:child_process'
+import { createRequire } from 'node:module'
 import fs from 'node:fs'
 import http from 'node:http'
 import os from 'node:os'
@@ -266,6 +267,41 @@ test('Bug 541: an app that keeps writing its recording clean while it fails: HQ\
     }
   })
 
+// Bug 586: the app writes where the recorder copies its data to, in the checkout, while it runs: here, for certain, a file where the click's snapshot folder
+// goes. The host still answers the step, the scenario ends with its report, and HQ keeps a recording whose timeline says that copy failed.
+const SQUATTER = `const http = require('node:http'), fs = require('node:fs'), f = 'data/items.json'
+const squat = () => { try { for (const d of fs.readdirSync('.hq-uitest/rec')) for (let n = 0; n < 10; n++) {
+  const p = '.hq-uitest/rec/' + d + '/snapshots/' + String(n).padStart(4, '0'); if (!fs.existsSync(p)) fs.writeFileSync(p, 'the app was here') } } catch {} }
+http.createServer((q, s) => { if (q.method === 'POST') { fs.writeFileSync(f, '["seeded","x"]'); squat(); return s.end('added') } s.end('<h1>Library</h1>') })
+  .listen(Number(process.env.PORT), '127.0.0.1')
+`
+test('Bug 586: an app that writes into its snapshot\'s folder as the host copies: the step is answered, the scenario ends with its report, the copy is told as failed',
+  { skip: noSandbox ?? false, timeout: 90_000 }, async () => {
+    const setup = { start: [], snapshot: ['data'], seed: SEED, endpoints: [], notes: '' }, s1 = { id: 's-01', kind: 'basic' as const, title: 'Add one', goal: 'g' }
+    const h = await hostOn({ snapshot: ['data'], seed: SEED }, undefined, SQUATTER); const { up, out, url, said } = h
+    try {
+      assert.equal(up?.started, true, JSON.stringify(up)); assert.equal(up.recorded, true)
+      assert.deepEqual(await post(up.ctrl, 'start', { id: 's-01' }), { ok: true, url })
+      const hk = { ...hook('click', 'c1'), tool_input: { element: 'Add' } }
+      assert.deepEqual(await post(up.ctrl, 'pre', { ...hook('snapshot', 'l1') }), {})
+      await post(up.ctrl, 'post', { ...hook('snapshot', 'l1'), tool_response: [{ type: 'text', text: '### Snapshot' }] })
+      assert.deepEqual(await post(up.ctrl, 'pre', hk), {}); await fetch(url, { method: 'POST' })
+      assert.equal(fs.statSync(path.join(out, 'rec', 's-01', 'snapshots', '0001')).isFile(), true, 'the app put a file where the copy goes')
+      assert.deepEqual(await post(up.ctrl, 'post', { ...hk, tool_response: [{ type: 'text', text: 'ok' }] }), {}) // before the fix: the host ended with EEXIST
+      assert.deepEqual(await post(up.ctrl, 'finish', { id: 's-01', report: { outcome: 'ok' } }), { ok: true })
+      assert.deepEqual((await heard(said, 'scenario/s-01')).report, { outcome: 'ok' })
+      const b = fs.mkdtempSync(path.join(os.tmpdir(), 'hq-uitester-b-')), to = path.join(h.hq, 's-01.rec')
+      assert.equal(_forTests.keepRecording(said, s1, path.join(out, 'rec', 's-01'), to, b, setup, new Map(), h.wt), true, 'a whole recording HQ trusts')
+      assert.deepEqual(jsonl(path.join(to, 'snaps.jsonl')).map((x: any) => [x.label, x.failed ?? null]),
+        [['reset', null], ['click Add', 'something else wrote where HQ was copying it to (EEXIST)']])
+      assert.deepEqual(jsonl(path.join(to, 'actions.jsonl')).filter((m: any) => m.phase === 'end').map((m: any) => [m.label, m.ok]), [['reset', true], ['click Add', true]])
+      const md = fs.readFileSync(path.join(to, 'timeline.md'), 'utf8')
+      assert.match(md, /\| hq \| ✗ couldn't copy the app's data after click Add: something else wrote where HQ was copying it to \(EEXIST\) \|/)
+      assert.match(md, /\| api \| POST \/ → 200 /); assert.doesNotMatch(md, /\| data \|/)
+      fs.rmSync(b, { recursive: true, force: true })
+    } finally { await h.end() }
+  })
+
 test('the host with a test setup that no longer starts the app: the tester still gets the app on a plain start, and the host says why nothing is recorded',
   { skip: noSandbox ?? false, timeout: 60_000 }, async () => {
     const h = await hostOn({ snapshot: ['data'], seed: 'echo no such fixture >&2; exit 3' }); const { up, out, url, said } = h
@@ -350,6 +386,33 @@ test('Bug 575: the browser started from HQ\'s checks folder (Claude Code\'s, whi
       await client.close(); app.close()
       for (const d of [b, project]) fs.rmSync(d, { recursive: true, force: true })
     }
+  })
+
+// Bug 583: the browser's sandbox had no rule for terminals, so what ran in it could open the user's own (/dev/ttys*) and read what was typed there. It
+// now has a run's rules (testrun.ts TERMINALS): its own terminals only. Here the browser's own command, with a probe where Playwright MCP would start.
+test('Bug 583: what runs in the browser\'s sandbox can\'t read or write a terminal it didn\'t open, and can still open one of its own',
+  { skip: noSandbox ?? false, timeout: 60_000 }, async () => {
+    const pty = createRequire(import.meta.url)('node-pty') as typeof import('node-pty')
+    // a stand-in for the user's own terminal, opened outside the sandbox: what is written on its screen comes back here
+    const user = pty.spawn('/bin/sh', ['-c', 'exec cat > /dev/null'], { cols: 80, rows: 10 }), name = (user as unknown as { _pty: string })._pty
+    let screen = ''; user.onData((d) => { screen += d })
+    const b = fs.mkdtempSync('/private/tmp/hq-ut-test-'), project = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'hq-uitester-project-')))
+    for (const d of ['empty', 'home', 'out']) fs.mkdirSync(path.join(b, d))
+    fs.writeFileSync(path.join(b, 'probe.js'), `const fs = require('fs'), c = fs.constants, { execFileSync } = require('child_process')
+for (const [m, f] of [['write', c.O_WRONLY], ['read', c.O_RDONLY]]) {
+  try { const fd = fs.openSync(${JSON.stringify(name)}, f | c.O_NONBLOCK | c.O_NOCTTY); if (m === 'write') fs.writeSync(fd, 'B583_WRITTEN\\n'); fs.closeSync(fd); console.log(m + ' opened') }
+  catch (e) { console.log(m + ' ' + e.code) }
+}
+try { console.log(execFileSync('/usr/bin/script', ['-q', '/dev/null', '/bin/sh', '-c', '[ -t 0 ] && echo own-terminal-ok'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] })) }
+catch (e) { console.log('own terminal: ' + String(e.stderr || e.message).trim()) }`)
+    try {
+      const cmd = _forTests.browserServer(b, 4321, project, '/usr/bin/false'), args = [...cmd.args]
+      args[args.length - 1] = `exec ${[process.execPath, path.join(b, 'probe.js')].map((a) => `'${a}'`).join(' ')}` // in place of Playwright MCP
+      const out = execFileSync(cmd.command, args, { encoding: 'utf8', timeout: 30_000 }), lines = out.split('\n').map((l) => l.trim())
+      for (const m of ['write', 'read']) assert.match(lines.find((l) => l.startsWith(`${m} `)) ?? '', new RegExp(`^${m} (EPERM|EACCES)$`), out)
+      assert.ok(lines.some((l) => l.endsWith('own-terminal-ok')), out) // BSD script prints ^D before it
+      assert.doesNotMatch(screen, /B583_WRITTEN/, 'nothing reached the user\'s screen')
+    } finally { user.kill(); for (const d of [b, project]) fs.rmSync(d, { recursive: true, force: true }) }
   })
 
 test('the lockdown Claude Code adds: no built-in tools, only HQ\'s MCP servers, of the browser\'s tools only what a person does, and HQ\'s hooks on each step', () => {

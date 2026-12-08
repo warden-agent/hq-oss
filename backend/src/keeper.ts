@@ -23,8 +23,10 @@ export type HooksAt = { sock: string } | { port: number }
 const TAKEN = 3
 
 export const keeperOff = (env: NodeJS.ProcessEnv = process.env): boolean => /^(off|0|no|false)$/i.test(env.HQ_HOOKS_KEEPER ?? '')
+/** The files the keeper runs: itself and (Bug 590) the connection cap it imports. */
+export const KEEPER_CODE = [KEEPER_FILE, path.join(import.meta.dirname, 'conncap.mjs')]
 /** The keeper's code, by a short hash: a backend whose keeper runs other code (an update) starts it again. */
-export const keeperVersion = (): string => createHash('sha256').update(fs.readFileSync(KEEPER_FILE)).digest('hex').slice(0, 12)
+export const keeperVersion = (): string => { const h = createHash('sha256'); for (const f of KEEPER_CODE) h.update(fs.readFileSync(f)); return h.digest('hex').slice(0, 12) }
 /** The backend's socket: next to HQ's tmux socket, one per HQ home (several HQs can share a tmux folder). A short path: a socket's must fit in 104 bytes. */
 export const backendSock = (tmuxSock: string = socket(), home: string = PATHS.home): string =>
   path.join(path.dirname(tmuxSock), `hq-hooks-${createHash('sha256').update(path.resolve(home)).digest('hex').slice(0, 8)}.sock`)

@@ -71,12 +71,11 @@ export const nextHoldEnd = (agents: Agent[], now = Date.now()): number | null =>
 }, null)
 /** Bug 370: kinds of message the agent reads at its next tool step while its turn is at work (backend delivery.ts MID_TURN_REASONS). */
 const MID_TURN_REASONS = ['spec_change']
-/** Messages HQ hasn't handed to this agent yet (same rule as the backend's pendingFor), and why they're waiting. Bug 228: the project's TPM hears every
- *  team message in its project, whatever the feature; counted only by feature, those held for it didn't show. */
+/** Messages HQ hasn't handed to this agent yet (same rule as the backend's pendingFor), and why they're waiting. Bug 579: a team message's copy for
+ *  this agent is addressed to it, like a DM (Bug 228's TPM, which hears every team message in its project, has its own copy of each). */
 export function waitingFor(a: Agent, s: State, now = Date.now()): { count: number; held: boolean; why: string } | null {
   if (a.status === 'exited') return null
-  const team = (m: any) => m.channel === 'team' && m.from_id !== a.id && m.repo_id === a.repo_id && (a.role === 'tpm' || !m.feature_id || m.feature_id === a.feature_id)
-  const waiting = s.messages.filter((m) => !m.delivered_at && (m.to_id === a.id || team(m))), count = waiting.length
+  const waiting = s.messages.filter((m) => !m.delivered_at && m.to_id === a.id), count = waiting.length
   if (!count) return null
   const hold = holdWhy(a, now); if (hold) return { count, held: true, why: hold }
   if (a.status === 'paused') return { count, held: true, why: 'held · paused' }

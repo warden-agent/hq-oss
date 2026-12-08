@@ -10,7 +10,8 @@ import os from 'node:os'
 import path from 'node:path'
 import { liveAgents, nothingLeft, TAKEN } from './portkeeper.mjs'
 import { whoIsThere } from './hqhello.mjs'
-import { backendSock, keeperOff, readState, sockProblem } from './keeper.ts'
+import { backendSock, KEEPER_CODE, keeperOff, readState, sockProblem } from './keeper.ts'
+import { AGENT_CONN_CAP } from './conncap.mjs'
 
 const KEEPER = path.join(import.meta.dirname, 'portkeeper.mjs')
 const dir = fs.mkdtempSync(path.join(fs.existsSync('/tmp') ? '/tmp' : os.tmpdir(), 'b543k-')) // short: a socket's path must fit in 104 bytes
@@ -28,11 +29,11 @@ const tryListen = (port: number, host = '127.0.0.1'): Promise<string | null> => 
   const s = net.createServer(); s.once('error', (e: NodeJS.ErrnoException) => resolve(e.code ?? String(e))); s.listen(port, host, () => s.close(() => resolve(null)))
 })
 /** A keeper process on a free port for a backend socket of its own. `exit`: resolves with its exit code. */
-async function keeper(o: { port?: number; checkMs?: number; tmuxSock?: string; agents?: string } = {}) {
+async function keeper(o: { port?: number; checkMs?: number; tmuxSock?: string; agents?: string; env?: NodeJS.ProcessEnv } = {}) {
   const k = ++n, port = o.port ?? await freePort(), sock = path.join(dir, `b${k}.sock`), state = path.join(dir, `k${k}.json`)
   const agents = o.agents ?? path.join(dir, `agents${k}`); fs.mkdirSync(agents, { recursive: true })
   const child = spawn(process.execPath, [KEEPER, String(port), sock, state, 'v1', o.tmuxSock ?? path.join(dir, `tmux${k}`), agents, String(o.checkMs ?? 60_000)],
-    { stdio: ['ignore', 'ignore', 'pipe', 'pipe'], env: { ...process.env, HQ_KEEPER_READY_FD: '3' } })
+    { stdio: ['ignore', 'ignore', 'pipe', 'pipe'], env: { ...process.env, HQ_KEEPER_READY_FD: '3', ...o.env } })
   started.push(child)
   let err = ''; child.stderr!.on('data', (d) => { err += d })
   const exit = new Promise<number | null>((r) => child.once('exit', (c) => r(c)))
@@ -129,4 +130,107 @@ test('Bug 543: the backend\'s socket is short, one per HQ home, in the tmux fold
 test('Bug 543: HQ_HOOKS_KEEPER=off turns the keeper off; anything else leaves it on', () => {
   for (const v of ['off', 'OFF', '0', 'no', 'false']) assert.equal(keeperOff({ HQ_HOOKS_KEEPER: v }), true, v)
   for (const v of [undefined, '', 'on', '1', 'yes']) assert.equal(keeperOff({ HQ_HOOKS_KEEPER: v }), false, String(v))
+})
+
+/** Bug 590: a stand-in backend that holds each request for its `?ms=` and counts the connections handed to it, and the most at once. */
+async function holdingBackend(sock: string) {
+  let conns = 0, open = 0, most = 0, requests = 0
+  const s = http.createServer((req, res) => {
+    requests++; req.resume()
+    const ms = Number(new URL(req.url ?? '/', 'http://x').searchParams.get('ms') ?? 0)
+    setTimeout(() => { res.writeHead(200, { 'content-type': 'text/plain' }); res.end(`ok ${req.url}`) }, ms)
+  })
+  s.on('connection', (c) => { conns++; open++; most = Math.max(most, open); c.once('close', () => { open-- }) })
+  await new Promise<void>((r) => s.listen(sock, r))
+  return { s, conns: () => conns, open: () => open, most: () => most, requests: () => requests,
+    close: () => new Promise((r) => { s.closeAllConnections(); s.close(r) }) }
+}
+/** A raw connection to the keeper (127.0.0.1, or `host`), once it is made; `said()`: what came back, `closed`: when it closed. */
+async function rawConn(port: number, host = '127.0.0.1', allowHalfOpen = false) {
+  const c = net.connect({ port, host, allowHalfOpen }); let said = ''
+  c.on('data', (d) => { said += d }); c.on('error', () => {})
+  const closed = new Promise<void>((r) => c.once('close', () => r()))
+  await new Promise<void>((r) => c.once('connect', () => r()))
+  return { c, said: () => said, closed }
+}
+const waitUntil = async (what: string, ok: () => boolean | Promise<boolean>, ms = 10_000) => {
+  for (const end = Date.now() + ms; !(await ok());) { if (Date.now() > end) throw new Error(`timed out waiting for ${what}`); await new Promise((r) => setTimeout(r, 20)) }
+}
+const words = (cap: number) => `HQ's hooks port refuses more than ${cap} connections at once; this one was closed. Try again shortly.\n`
+const hasV6 = async () => await tryListen(0, '::1') === null
+
+test('Bug 590: past its cap the keeper answers 503 in plain words and hands the backend nothing; 127.0.0.1 and ::1 count together; then all is as before', async () => {
+  const k = await keeper({ env: { HQ_KEEPER_CONN_CAP: '4' } }); assert.equal(k.ready, true, k.err())
+  const be = await holdingBackend(k.sock)
+  try {
+    const v6 = await hasV6(), held = [await rawConn(k.port), await rawConn(k.port), await rawConn(k.port), await rawConn(k.port, v6 ? '::1' : '127.0.0.1')]
+    await waitUntil('four connections handed to the backend', () => be.open() === 4)
+    const r = await fetch(`http://127.0.0.1:${k.port}/hooks`, { method: 'POST', body: '{}' })
+    assert.equal(r.status, 503); assert.equal(await r.text(), words(4))
+    if (v6) assert.equal((await fetch(`http://[::1]:${k.port}/hooks`)).status, 503) // the other address shares the cap
+    assert.equal(be.conns(), 4, 'a refused connection never reached the backend'); assert.equal(be.requests(), 0)
+    held[0]!.c.destroy(); await held[0]!.closed
+    await waitUntil('a place again', async () => (await fetch(`http://127.0.0.1:${k.port}/again`)).status === 200)
+    for (const h of held) h.c.destroy()
+  } finally { await be.close() }
+})
+
+test('Bug 590: the keeper closes a connection that sends nothing, and one the backend has closed that its caller keeps open; a held request is never cut', async () => {
+  const k = await keeper({ env: { HQ_KEEPER_CONN_CAP: '1', HQ_KEEPER_IDLE_MS: '300', HQ_KEEPER_HALF_OPEN_MS: '300' } }); assert.equal(k.ready, true, k.err())
+  const be = await holdingBackend(k.sock)
+  try {
+    // Sends nothing: told so and closed, and its place is free again
+    const idle = await rawConn(k.port); await idle.closed
+    assert.match(idle.said(), /^HTTP\/1\.1 408 Request Timeout\r\n/); assert.ok(idle.said().endsWith('\r\n\r\nHQ closes a connection that sends nothing.\n'), idle.said())
+    // Held by the backend longer than the idle limit, as a waiting permission or `next` is: answered whole
+    const close = { headers: { connection: 'close' } } // cap 1: a kept-alive connection would hold the only place
+    assert.equal(await (await fetch(`http://127.0.0.1:${k.port}/next?ms=800`, close)).text(), 'ok /next?ms=800')
+    // A caller that reads its answer and never closes its side: the backend has closed, so the keeper closes it in full and frees its place
+    const half = await rawConn(k.port, '127.0.0.1', true)
+    half.c.write('GET /x HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n')
+    await waitUntil('the answer', () => half.said().includes('ok /x'))
+    await waitUntil('its place free again', async () => (await fetch(`http://127.0.0.1:${k.port}/after`, close)).status === 200)
+    half.c.destroy()
+  } finally { await be.close() }
+})
+
+test('Bug 590: at a busy HQ\'s load the keeper drops nothing: 300 requests held at once (waiting `next`s, permissions, hooks) are all answered', async () => {
+  const k = await keeper(); assert.equal(k.ready, true, k.err())
+  const be = await holdingBackend(k.sock)
+  try {
+    assert.ok(AGENT_CONN_CAP >= 300, 'far above a busy HQ'); const errs: string[] = []
+    const one = (i: number) => new Promise<number>((resolve) => {
+      const q = http.request(`http://127.0.0.1:${k.port}/mod/next?ms=3000&i=${i}`, { agent: false }, (res) => { res.resume(); res.on('end', () => resolve(res.statusCode ?? 0)) })
+      q.on('error', (e: NodeJS.ErrnoException) => { errs.push(e.code ?? String(e)); resolve(-1) }); q.end()
+    })
+    // 50 at a time, each lot once the backend has it: agents act on their own, never 300 in one instant (that many connects at once overflow the
+    // listen queues, 128 on a Mac, with or without a cap)
+    const all: Promise<number>[] = []
+    for (let lot = 0; lot < 6; lot++) {
+      for (let i = 0; i < 50; i++) all.push(one(lot * 50 + i))
+      await waitUntil(`lot ${lot + 1} at the backend`, () => be.requests() >= (lot + 1) * 50 || errs.length > 0)
+    }
+    const codes = await Promise.all(all)
+    assert.deepEqual([...new Set(codes)], [200], JSON.stringify(codes.reduce((m: Record<number, number>, c) => ({ ...m, [c]: (m[c] ?? 0) + 1 }), {})) + errs.slice(0, 3).join() + k.err())
+    assert.equal(be.requests(), 300)
+    assert.ok(be.most() >= 290, `${be.most()} held at once`) // they really were at the backend together
+  } finally { await be.close() }
+})
+
+test('Bug 590: across a backend restart the keeper\'s places come free: requests in flight are dropped as before, and the next ones go through', async () => {
+  const k = await keeper({ env: { HQ_KEEPER_CONN_CAP: '2', HQ_KEEPER_HALF_OPEN_MS: '300' } }); assert.equal(k.ready, true, k.err())
+  let be = await holdingBackend(k.sock)
+  const inFlight = [1, 2].map(() => fetch(`http://127.0.0.1:${k.port}/hold?ms=30000`).then((r) => r.status, () => 'dropped'))
+  await waitUntil('both at the backend', () => be.requests() === 2)
+  await be.close() // the backend goes down mid-request
+  assert.deepEqual(await Promise.all(inFlight), ['dropped', 'dropped'])
+  be = await holdingBackend(k.sock)
+  try {
+    assert.deepEqual(await Promise.all([1, 2].map(() => fetch(`http://127.0.0.1:${k.port}/back`).then((r) => r.status))), [200, 200])
+  } finally { await be.close() }
+})
+
+test('Bug 590: the keeper\'s version counts the cap it imports, so a backend with a new cap starts a new keeper', () => {
+  assert.deepEqual(KEEPER_CODE.map((f) => path.basename(f)), ['portkeeper.mjs', 'conncap.mjs'])
+  assert.match(fs.readFileSync(KEEPER, 'utf8'), /from '\.\/conncap\.mjs'/)
 })

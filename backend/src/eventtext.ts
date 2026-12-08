@@ -77,6 +77,15 @@ const kindName = (k: unknown): string => PROTECTED.find((x) => x.allowAs === k)?
 /** The default branch of the ticket's project (Bug 210: not always main); "main" once the ticket is gone. */
 const baseOf = (id: unknown): string => getRepo(getFeature(getTicket(String(id ?? ''))?.feature_id ?? '')?.repo_id ?? '')?.default_branch ?? 'main'
 const nameOf = (id: unknown): string => { const a = getAgent(String(id ?? '')); return a?.display_name ?? (id === 'user' ? 'you' : String(id ?? 'someone')) }
+/** Bug 585: whom a message went to. A team message has no `to` (null; 'team' on a refused one): "the team", with whom it reached when the event says
+ *  (`team`, Bug 579: the teammates who got a copy), at most three names. Events from before Bug 579 have no `team`: just "the team". */
+function toWhom(p: Record<string, unknown>): string {
+  if (p.to && p.to !== 'team') return nameOf(p.to)
+  const team = Array.isArray(p.team) ? p.team.map(nameOf) : []
+  if (!team.length) return 'the team'
+  const shown = team.length > 3 ? [...team.slice(0, 2), `${team.length - 2} more`] : team
+  return `the team (${shown.length > 1 ? `${shown.slice(0, -1).join(', ')} and ${shown.at(-1)}` : shown[0]})`
+}
 /** Bug 206: why a finished ticket came back to its engineer from auto mode's check before merging: `why` is what it went back to fix (tickets.ts). Rows from
  *  before Bug 206 have no `why`: a run that never finished said so, anything else may have been the tests, HQ's look at the app or the reader. */
 const BACK: Record<string, string> = { tests: 'its tests fail', tests_hung: 'its tests never finish', look: "HQ's look at the app found something wrong",
@@ -110,8 +119,8 @@ export function eventLine(kind: string, payload: Record<string, unknown>): strin
     case 'hook.PostModelSwitch': return `Model changed: ${p.from ?? '?'} → ${p.to ?? '?'}`
     case 'hook.TaskCreated': return `New task: ${one(p.task, 100)}`
     case 'hook.TaskCompleted': return `Task done: ${one(p.task, 100)}`
-    case 'message.sent': return `Sent a message to ${nameOf(p.to)}`
-    case 'message.refused': return `HQ didn't send its ${one(p.reason, 20)} to ${p.to === 'team' ? 'the team' : nameOf(p.to)}: ${one(p.why, 200)}` // Bug 550
+    case 'message.sent': return `Sent a message to ${toWhom(p)}`
+    case 'message.refused': return `HQ didn't send its ${one(p.reason, 20)} to ${toWhom(p)}: ${one(p.why, 200)}` // Bug 550
     case 'message.typed': return p.finished ? 'HQ typed the rest of a message into its terminal after its restart (its first part was already in)' // Bug 331
       : `HQ typed a message into its terminal${p.again ? ' after its restart' : ''}`
     case 'message.at_step': { const n = Array.isArray(p.ids) ? p.ids.length : 1 // Bug 370
@@ -160,6 +169,7 @@ export function eventLine(kind: string, payload: Record<string, unknown>): strin
     case 'agent.hq_back': return 'Told that HQ is back'
     case 'agent.idle_fixed': return 'Shown as idle: it had been quiet a while'
     case 'agent.turn_started_away': return 'Its turn started while HQ was down: shown as working' // Bug 346
+    case 'agent.earlier_turn_ended': return `An earlier turn ended while HQ was down${p.last ? `: ${one(p.last, 300)}` : ''}` // Bug 581: a newer one goes on
     case 'agent.turn_ended_away': return `Its turn ended while HQ was down: shown as ${p.status === 'working' ? 'still working on what it left running' : 'idle'}`
     case 'agent.dialog_cleared': return 'A question on its screen was answered'
     case 'urgent.interrupt': return 'You interrupted it with a message'

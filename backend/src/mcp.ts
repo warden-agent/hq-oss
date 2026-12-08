@@ -10,7 +10,7 @@ import { BIND, NOTE_CAP, PORTS } from './config.ts'
 import { run, now, one } from './db.ts'
 import { emit, patch } from './events.ts'
 import { agentByToken, getAgent, type Agent } from './agents.ts'
-import { readInbox, sendMessage, resolveRecipient, dmAllowed, teamAllowed, displayName, patchQuestion, dropOldQuestions, labelledText } from './delivery.ts'
+import { readInbox, sendMessage, resolveRecipient, dmAllowed, teamAllowed, teammates, displayName, patchQuestion, dropOldQuestions, labelledText } from './delivery.ts'
 import { attention } from './attention.ts'
 import { addFeature, changeFinished, createTicket, finishedAndStopped, hqOpened, launchEngineer, liveEngineerOf, setDependencies, waitingOn, withTpmText }
   from './tickets.ts'
@@ -21,6 +21,7 @@ import { autoOn, closedWhy, features, featureByHandle, tickets, getFeature, getR
 import { finishTicket } from './mergewatch.ts'
 import { id, j } from './util.ts'
 import { closing, guardedServer, readJson, requestUrl, trust } from './reqguard.ts'
+import { AGENT_CONN_CAP, capConnections, IDLE_MS } from './conncap.mjs'
 import { noteProblem, saveNote } from './notes.ts'
 import { completeFreshStart } from './freshstart.ts'
 import { cantStart, launchOk, saveLaunch } from './launchhelper.ts'
@@ -97,6 +98,10 @@ function registerTools(s: McpServer, agent: Agent): void {
     if (elsewhere && elsewhere.repo_id !== agent.repo_id) return fail(`${a.to} works on another project, and you can message only your own project's agents. `
       + 'Nothing was sent. Write to "tpm", "team", an agent id from your own project, or "user".')
     if (!to) return fail(a.to === 'tpm' ? 'The project\'s TPM isn\'t running. HQ showed your message to the user instead; stop and wait for a message.' : `Unknown recipient '${a.to}'.`)
+    // Bug 579: a team message goes to the teammates of the moment (delivery.ts teammates); with none, nobody would ever read it
+    const team = to === 'team' ? teammates(agent.repo_id, agent.feature_id, agent.id) : null
+    if (team && !team.length) return fail('Nobody else is on your team right now, so nobody would read this. Nothing was sent. '
+      + (agent.role === 'tpm' ? 'No engineer is running: write to one once it is, or to "user".' : 'Write to "user".'))
     // The limits on agents' messages: DMs to other agents (Bug 86) and messages to the whole team (Bug 550), each counted on its own
     const ok: { ok: boolean; why?: string } = to === 'team' ? teamAllowed(agent) : to !== 'user' ? dmAllowed(agent, to, a.reason) : { ok: true }
     if (!ok.ok) {
@@ -121,7 +126,8 @@ function registerTools(s: McpServer, agent: Agent): void {
       run('INSERT INTO questions(id, ticket_id, from_agent_id, to_target, message_id, asked_at) VALUES (?,?,?,?,?,?)', qid, t.id, agent.id, to, m.id, now())
       patchQuestion(qid) // Bug 129: the box says who it asked, and opens the question
     }
-    return text(`Sent (${m.id}) to ${to === 'user' ? 'the user' : displayName(to)}. ${a.reason === 'question' ? 'End your turn now; the answer will arrive as a new message.' : ''}`)
+    const whom = team ? `the team (${team.map(displayName).join(', ')})` : to === 'user' ? 'the user' : displayName(to)
+    return text(`Sent (${m.id}) to ${whom}. ${a.reason === 'question' ? 'End your turn now; the answer will arrive as a new message.' : ''}`)
   })
   if (agent.role === 'tpm' || agent.role === 'engineer') {
     const cap = NOTE_CAP[agent.role]
@@ -423,6 +429,9 @@ function registerTools(s: McpServer, agent: Agent): void {
 export function startMcpServer(): http.Server {
   // Bug 507: guarded (reqguard.ts): a throw is answered; only one on a request whose token was checked is reported
   const srv = guardedServer('mcp', handle, (e) => emit({ agentId: null, source: 'system', kind: 'backend.error', payload: { server: 'mcp', error: String(e) } }))
+  // Bug 590: at most AGENT_CONN_CAP connections at once, its ::1 ones (ports.ts alsoOnV6) among them, and none held sending nothing
+  capConnections(srv, { perSource: AGENT_CONN_CAP, total: AGENT_CONN_CAP, idleMs: IDLE_MS,
+    why: `HQ's tools port refuses more than ${AGENT_CONN_CAP} connections at once; this one was closed. Try again shortly.` })
   srv.listen(PORTS.mcp, BIND); return srv
 }
 async function handle(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {

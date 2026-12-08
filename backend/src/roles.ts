@@ -10,7 +10,7 @@ import { BROWSER_TOOLS } from './uitesterrules.ts'
 import { REGISTRIES, usableHosts } from './downloads.ts'
 import { keeps, SANDBOX_HIDDEN } from './agentenv.ts'
 import { GIT_DIR_RULE, protectedParents, shutKinds, type ProtectedKind } from './protectedrules.ts'
-import { folderRules, worktreeListing } from './projectfolders.ts'
+import { folderRules, heldFiles, MAX_RULES, worktreeListing } from './projectfolders.ts'
 import { gitExecSync } from './gitsafe.ts'
 import { plainFolder, plainUnder, plainWay } from './safefs.mjs'
 import { ownLockDirs, projectCache } from './cachedirs.ts'
@@ -302,8 +302,19 @@ export function gitDirDenies(repoPath: string, wt: string, branches: string[], p
   const shut = [...new Set(branches.filter(ok))].map((b) => path.join(common, 'refs', 'heads', b))
   shut.push(...['refs/remotes', 'refs/tags', 'refs/replace', 'packed-refs', 'HEAD', 'index', 'info', 'shallow', 'config', 'hooks', 'objects/info/alternates']
     .map((p) => path.join(common, p)), ...(user && user !== common ? ['HEAD', 'index'].map((p) => path.join(user, p)) : []), path.join(wt, '.git'),
-  ...(own && own !== common ? ['commondir', 'config.worktree', 'gitdir'].map((p) => path.join(own, p)) : []))
-  return [...new Set(platform === 'linux' ? shut.filter((p) => fs.existsSync(p)) : shut)]
+  ...(own && own !== common ? ['commondir', 'gitdir'].map((p) => path.join(own, p)) : []))
+  // Bug 589: each checkout's own config (git reads it once the repo turns on extensions.worktreeConfig, as a sparse checkout does): this worktree's and
+  // the user's checkout's. Claude Code 2.1.322 shuts both itself (read from its code; on Linux it first makes an empty one), and HQ names them as well.
+  // On Linux HQ makes the empty one too where there is none, so it is mounted read-only (an empty file is an empty config to git); named even when that
+  // fails (a link there): the sandbox then mounts /dev/null on it
+  const configs = [...new Set([common, user ?? common, ...(own ? [own] : [])])].map((d) => path.join(d, 'config.worktree'))
+  if (platform === 'linux') for (const c of configs) emptyFile(c)
+  shut.push(...configs)
+  return [...new Set(platform === 'linux' ? shut.filter((p) => fs.existsSync(p) || configs.includes(p)) : shut)]
+}
+/** Makes `p` as an empty file if nothing is there, never over or through anything that is (a link included). */
+function emptyFile(p: string): void {
+  try { fs.closeSync(fs.openSync(p, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_NOFOLLOW, 0o644)) } catch { /* there already, or no folder */ }
 }
 /** The branches gitDirDenies keeps an engineer from moving: the repo's default (as HQ knows it) and whatever the user's checkout is on now. */
 function userBranches(repoId: string | undefined, repoPath: string): string[] {
@@ -435,12 +446,15 @@ export function buildSettings(role: Role, token: string, opts: SettingsOpts): Re
 /** Bug 564: the shut kinds' Edit rules and sandbox paths (relative to the worktree). A kind found in any folder (CLAUDE.md files, plugins) gets sandbox
  *  rules for the project's own folders, read from the worktree now (projectfolders.ts), so packages installed into it keep theirs, and its bare names as
  *  Edit rules (any depth for the Write and Edit tools, the top only in the sandbox); with no worktree, or a list HQ can't turn into rules, its rules
- *  for every depth, as before. */
+ *  for every depth, as before. Bug 588: either way, each such file the project has now is named by its own path too, which keeps the folders that
+ *  hold it from being moved out and back with the file changed. */
 export function shutRules(shut: ProtectedKind[], wt: string | null): { edit: string[]; write: string[] }[] {
   const listing = wt && shut.some((k) => k.anyDepth) ? worktreeListing(wt) : null
   return shut.map((k) => {
-    const own = listing && k.anyDepth ? folderRules(listing, k.anyDepth, !MAC) : null
-    return own ? { edit: k.anyDepth!, write: own } : k
+    if (!listing || !k.anyDepth) return k
+    const own = folderRules(listing, k.anyDepth, true); if (own) return { edit: k.anyDepth, write: own }
+    const held = heldFiles(listing, k.anyDepth) // Bug 588: with the rules for every depth too, the folders holding the project's own stay put
+    return held.length && held.length <= MAX_RULES ? { ...k, write: [...k.write, ...held] } : k
   })
 }
 export const sessionWorktree = (repoPath: string, worktreeName: string): string => path.join(real(repoPath), '.claude', 'worktrees', worktreeName)

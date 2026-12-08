@@ -11,7 +11,7 @@
 // - Bug 505: no secret is written down (redact.mjs): a URL keeps its path and its parameters' names, a secret's value is [hidden], and so is every secret
 //   value of the app's own .env files (HQ's copy of the user's, in the checkout), word for word, wherever the app prints it.
 // - After each action, once the app has gone quiet, the state paths are copied to snapshots/<n>/ when they changed (snaps.jsonl says which). HQ diffs
-//   them afterwards (timeline.ts).
+//   them afterwards (timeline.ts). A copy the app spoiled as it was made (it runs meanwhile) is a line that says it failed, never an end to the step.
 // - Bug 541: none of it is a file the recorder writes. The app runs in the same sandbox and checkout and could rewrite such a file (take a 500 out of
 //   api.jsonl, and a finding about it would read "fixed"). Each line goes to `tell` instead: the caller (scenariorun.mjs, uitesthost.mjs) says it to HQ as a
 //   signed line on its own stdout (resultline.mjs), and HQ writes the files in its own folder (recsink.ts). A line is { f, e, s, file, line, snap? }: `f`
@@ -55,6 +55,14 @@ function copyState(paths, from, to) {
     const src = path.join(from, rel); if (!fs.existsSync(src)) continue
     const dst = path.join(to, rel); fs.mkdirSync(path.dirname(dst), { recursive: true }); fs.rmSync(dst, { recursive: true, force: true }); copyPlain(src, dst, { under: from })
   }
+}
+/** Bug 586: why a copy of the app's data failed, in a few words and with no path: the app runs while HQ copies, in the same checkout, and can write into
+ *  the copy's folder (a copy never writes through what is there: copyPlain) or take a file away. */
+function copyWhy(e) {
+  const code = typeof e?.code === 'string' ? e.code : null
+  if (['EEXIST', 'ENOTDIR', 'EISDIR', 'ENOTEMPTY'].includes(code)) return `something else wrote where HQ was copying it to (${code})`
+  if (code === 'ENOENT') return `a file went away while HQ copied it (${code})`
+  return code ?? String(e?.message ?? e).split('\n')[0].slice(0, 120)
 }
 const clearState = (paths, root) => { for (const rel of paths.flatMap(withSidecars)) fs.rmSync(path.join(root, rel), { recursive: true, force: true }) }
 /** The secret values of the app's .env files (`.env`, `.env.local`, …) in its root and in each part's folder: what HQ copied from the user's checkout. */
@@ -119,7 +127,9 @@ export async function startRecording(spec, tell) {
   if (!spec.snapshot.some((rel) => fs.existsSync(path.join(root, rel)))) {
     closeLogs(); return { kind: 'no_seed', why: `the seed command wrote none of ${spec.snapshot.join(', ')}`, output: said(s.output) }
   }
-  copyState(spec.snapshot, root, seedDir)
+  try { copyState(spec.snapshot, root, seedDir) } catch (e) {
+    closeLogs(); return { kind: 'no_seed', why: `HQ couldn't keep a copy of what the seed command wrote: ${copyWhy(e)}`, output: said(s.output) }
+  }
   for (const p of spec.parts.filter((x) => x.build)) {
     const b = await sh(p.build, p.cwd, 10 * 60_000)
     if (b.code !== 0) { closeLogs(); return { kind: 'no_build', why: `building its ${p.name} part failed (\`${p.build}\`, code ${b.code})`, output: said(b.output) } }
@@ -176,12 +186,21 @@ export async function startRecording(spec, tell) {
 
   let snaps = 0, lastHash = null
   /** Copies the state paths when they changed since the last snapshot. Returns its number. The copy's own hash goes to HQ with its line (Bug 541): the copy
-   *  is a file the app could change afterwards, and HQ takes it only as it was. */
+   *  is a file the app could change afterwards, and HQ takes it only as it was. Bug 586: a copy that fails (the app wrote into the snapshot's folder or
+   *  removed a file while HQ copied) is a line that says so (`failed`), with no hash and its part-copy removed, and the step goes on; the next snapshot
+   *  copies again whatever the state is. */
   const snapshot = (label) => {
-    const n = snaps++, hash = stateHash(spec.snapshot, root), changed = hash !== lastHash
-    let snap = null
-    if (changed) { const to = path.join(out, 'snapshots', String(n).padStart(4, '0')); copyState(spec.snapshot, root, to); snap = { n, hash: stateHash(spec.snapshot, to) } }
-    log('snaps', { n, at: Date.now(), label, changed, hash: hash.slice(0, 16), action }, snap); lastHash = hash
+    const n = snaps++, to = path.join(out, 'snapshots', String(n).padStart(4, '0'))
+    let hash = null, changed = false, snap = null, failed = null, copying = false
+    try {
+      hash = stateHash(spec.snapshot, root); changed = hash !== lastHash
+      if (changed) { copying = true; copyState(spec.snapshot, root, to); snap = { n, hash: stateHash(spec.snapshot, to) } }
+    } catch (e) {
+      failed = copyWhy(e); snap = null
+      if (copying) { try { fs.rmSync(to, { recursive: true, force: true }) } catch { /* left: HQ goes by the line, which says it failed */ } }
+    }
+    log('snaps', { n, at: Date.now(), label, changed, hash: hash?.slice(0, 16) ?? null, action, ...(failed ? { failed } : {}) }, snap)
+    lastHash = failed ? null : hash
     return n
   }
   let marks = 0
@@ -234,7 +253,9 @@ export async function startRecording(spec, tell) {
     async reset() {
       rec.mark('reset', 'start'); down = true
       await stopApp(app.kids, Object.values(app.ports ?? {}))
-      clearState(spec.snapshot, root); copyState(spec.snapshot, seedDir, root)
+      try { clearState(spec.snapshot, root); copyState(spec.snapshot, seedDir, root) } catch (e) { // Bug 586: said as a reset that failed, its end stamped
+        const why = `HQ couldn't put the seed back: ${copyWhy(e)}`; rec.mark('reset', 'end', { ok: false, why }); throw new Error(why)
+      }
       const again = await startApp(spec, { ports: app.ports, onLine, group: true })
       if (!again.port) { await stopApp(again.kids); rec.mark('reset', 'end', { ok: false, why: again.why }); throw new Error(`the app didn't start again after the reset: ${said(again.why)}`) }
       app = again; target = again.port; down = false; lastHash = null

@@ -28,7 +28,7 @@ import { messageRoute } from './msgroute.ts'
 import { pump } from './heavy.ts'
 import { addRepo, defaultParent, pickParent, pickRepo, repoAroundProject, syncGithubRepos, syncRepo } from './repos.ts'
 import { createProject, githubReady, RepoHere } from './newproject.ts'
-import { checkMerges, makePr, mergeTicket } from './mergewatch.ts'
+import { checkMerges, makePr, mergeTicket, pushAgain } from './mergewatch.ts'
 import { allowProtected } from './protectedpaths.ts'
 import { sendCheck, startCheck, stopCheck } from './hqcheck.ts'
 import { answerReview, openReviews, pageReviews, getReview, getRevision, heldCount, isVerdict, VERDICTS } from './gate.ts'
@@ -208,6 +208,9 @@ async function api(req: http.IncomingMessage, url: URL, res: http.ServerResponse
     }
     if (r0 === 'tickets' && r1 && r2 === 'cancel') { try { return json(res, 200, await cancelTicket(r1)) } catch (e) { return json(res, 409, { error: (e as Error).message }) } }
     if (r0 === 'tickets' && r1 && r2 === 'fix-conflicts') { try { return json(res, 200, await fixConflicts(r1)) } catch (e) { return json(res, 409, { error: (e as Error).message }) } }
+    // Bug 587: Push again on a "couldn't push" notice: HQ pushes what the engineer handed in at open_pr, and the ticket goes on
+    if (r0 === 'tickets' && r1 && r2 === 'push-again' && req.method === 'POST') {
+      try { return json(res, 200, await pushAgain(r1)) } catch (e) { return json(res, 409, { error: (e as Error).message }) } }
     if (r0 === 'tickets' && r1 && r2 === 'make-pr') { try { return json(res, 200, await makePr(r1)) } catch (e) { return json(res, 409, { error: (e as Error).message }) } }
     // "Have HQ test this" (hqcheck.ts): start a check of a finished ticket, stop it, and send what it found to the ticket's engineer
     if (r0 === 'tickets' && r1 && r2 === 'check' && req.method === 'POST') {

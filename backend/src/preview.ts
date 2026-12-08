@@ -231,7 +231,9 @@ function watch(repoId: string, since: number, done: string | null): void {
       const printed = printedPorts(tag ? out.split('\n').filter((l) => l.startsWith(`[${tag}] `)).join('\n') : out, Object.values(PORTS)) // another part's URL isn't the page
       for (const p of [cur.port!, ...printed.filter((x) => x !== cur.port)]) {
         const r = await probe(p); if (!r) continue
-        const pane = await tmux.panePid(session), who = whoAnswers(await portHolders(p, 'listening'), pane ? await pgidOf(pane) : null, Date.now() - since)
+        // Bug 584: lsof or ps couldn't tell counts as lsof seeing nobody: waited for, then shown after whoAnswers' patience
+        const pane = await tmux.panePid(session), look = await Promise.all([portHolders(p, 'listening'), pane ? pgidOf(pane) : null]).catch((): [Holder[], null] => [[], null])
+        const who = whoAnswers(look[0], look[1], Date.now() - since)
         if (who.kind === 'wait') continue // something else answers there and this app isn't listening yet
         if (who.kind === 'clash') { unwatch(repoId); void clash(repoId, since, p, who.others); return }
         save(repoId, { status: 'running', url: `http://localhost:${p}/`, frameable: r.frameable ? 1 : 0, detail: [done, unsafeWords(p)].filter(Boolean).join(' ') || null })
@@ -407,7 +409,7 @@ async function startJob(repoId: string, why: string | null, opts: { ticket?: str
     // Bug 410: HQ's own test copy of an app has the port (listening or not yet): it is named as HQ's test, never offered to the user to stop (Stop it…)
     const tested = got.taken.map((x) => got.copies.has(x.port) ? getRepo(got.copies.get(x.port) ?? '')?.name ?? 'another project' : null)
     const all = repos(), held = await Promise.all(got.taken.map(async (x, i) => tested[i] !== null ? [] :
-      (await portHolders(x.port)).map((h): PortHolder => ({ ...h, ...whose(h.cwd, all, repoId), port: x.port, part: x.part }))))
+      (await portHolders(x.port).catch(() => [])).map((h): PortHolder => ({ ...h, ...whose(h.cwd, all, repoId), port: x.port, part: x.part })))) // Bug 584: none named
     // Bug 362: another app here was given the port and doesn't listen yet (installing, slow to start), so no program holds it: that app is named
     const apps = got.taken.map((x, i) => held[i]!.length || tested[i] !== null ? null : getRepo(got.given.get(x.port) ?? '')?.name ?? null)
     const says = (x: { port: number; part: string }, i: number) => tested[i] !== null ? `port ${x.port} (${x.part}) is being used by HQ's own test of ${tested[i]}'s app`

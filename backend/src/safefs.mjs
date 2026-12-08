@@ -185,7 +185,10 @@ export function stateHash(paths, root) {
   const h = createHash('sha256')
   const walk = (abs, rel) => {
     let st; try { st = fs.lstatSync(abs) } catch { return }
-    if (st.isDirectory()) { for (const n of fs.readdirSync(abs).sort()) walk(path.join(abs, n), `${rel}/${n}`); return }
+    if (st.isDirectory()) { // Bug 586: a folder the app removed after the look at it counts as gone, as a file does
+      let names; try { names = fs.readdirSync(abs).sort() } catch { return }
+      for (const n of names) walk(path.join(abs, n), `${rel}/${n}`); return
+    }
     if (!isPlainFile(st)) return
     let data; try { data = readPlain(abs, { encoding: null }) } catch { return }
     h.update(`${rel}\0`); h.update(data); h.update('\0')

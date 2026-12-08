@@ -97,9 +97,11 @@ export async function startApp(spec, o = {}) {
   }
 }
 
+const psLimitMs = () => { const v = Number(process.env.HQ_PROCS_LIMIT_MS); return v > 0 && Number.isFinite(v) ? v : 10_000 } // procs.ts toolLimitMs
 /** Every process under `pid`, deepest last. */
 function under(pid) {
-  const r = spawnSync('ps', ['-axo', 'pid=,ppid='], { maxBuffer: 1 << 26, encoding: 'utf8' }); if (r.error || !r.stdout) return []
+  // Bug 584: a ps that takes too long is killed (r.error), and only the part itself is stopped
+  const r = spawnSync('ps', ['-axo', 'pid=,ppid='], { maxBuffer: 1 << 26, encoding: 'utf8', timeout: psLimitMs(), killSignal: 'SIGKILL' }); if (r.error || !r.stdout) return []
   const kids = new Map()
   for (const [c, p] of r.stdout.trim().split('\n').map((l) => l.trim().split(/\s+/).map(Number))) kids.set(p, [...(kids.get(p) ?? []), c])
   const out = [], todo = [pid]

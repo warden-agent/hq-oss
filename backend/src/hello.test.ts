@@ -66,7 +66,7 @@ test('the server: answers a GET with a nonce, refuses a bad nonce, and leaves ev
   assert.equal(u.proof, proof(pageKey(), 'ui', n), "the page's proof is under the page's key")
 })
 
-test("agents' scripts: HQ is 'hq'; a server with another key, an error, a 404 or no JSON is 'other'; nothing listening or no answer in time is 'away'", async () => {
+test("agents' scripts: HQ is 'hq'; a server with another key, an error, a 404 or no JSON is 'other'; nothing listening, no answer in time or a 503 is 'away'", async () => {
   const tokenFile = agentToken(); helloKey()
   const hq = await server(); assert.equal(await whoIsThere(`http://127.0.0.1:${hq.port}/hooks`, 'hooks', tokenFile), 'hq')
   assert.equal(await whoIsThere(`http://127.0.0.1:${hq.port}/hooks`, 'mcp', tokenFile), 'other', "the hooks server's proof isn't the tools server's")
@@ -82,6 +82,9 @@ test("agents' scripts: HQ is 'hq'; a server with another key, an error, a 404 or
   const silent = await server({ answer: () => {} }), started = Date.now()
   assert.equal(await whoIsThere(`http://127.0.0.1:${silent.port}/hooks`, 'hooks', tokenFile, 300), 'away'); assert.ok(Date.now() - started < 3000)
   const dying = await server({ answer: (q) => q.socket.destroy() }); assert.equal(await whoIsThere(`http://127.0.0.1:${dying.port}/hooks`, 'hooks', tokenFile), 'away')
+  // Bug 590: a 503 (HQ's connection cap, conncap.mjs) is a server too busy to take the connection: away for now, the token still unsent
+  const busy = await server({ answer: (_q, r) => { r.writeHead(503, { 'content-type': 'text/plain' }); r.end("HQ's hooks port refuses more than 512 connections at once\n") } })
+  assert.equal(await whoIsThere(`http://127.0.0.1:${busy.port}/hooks`, 'hooks', tokenFile), 'away'); assert.match(busy.asked[0]!, / auth=$/)
 })
 
 test("what it must not catch: with no key file to check with (a backend from before Bug 491) the scripts go on as before ('unchecked')", async () => {

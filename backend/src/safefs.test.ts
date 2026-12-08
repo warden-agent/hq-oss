@@ -114,6 +114,18 @@ test('Bug 547: a folder swapped for a link while HQ copies or reads in it is nev
   assert.equal(r2.copied, 1); assert.deepEqual(tree(path.join(base, 'dst-gone')), ['0001/', '0002/', '0002/data.json'])
   assert.deepEqual(d.state(), d.before)
 })
+// Bug 586: the recorder fingerprints the app's data while the app runs: a folder it removes between HQ's look and HQ's listing counts as gone, as a file
+// that goes does, never an error that ends the step
+test('Bug 586: stateHash with a folder that goes as HQ lists it: the state without it; must not catch: the same state hashes the same, a change changes it', async () => {
+  const { stateHash } = await import('./safefs.mjs')
+  const base = fresh('hash'), data = path.join(base, 'data'), sub = path.join(data, 'sub')
+  fs.mkdirSync(sub, { recursive: true }); fs.writeFileSync(path.join(data, 'a.json'), '[1]'); fs.writeFileSync(path.join(sub, 'b.json'), '[2]')
+  const whole = stateHash(['data'], base); assert.equal(stateHash(['data'], base), whole)
+  const undo = swapAt('readdirSync', (_n, at) => at === sub, () => fs.rmSync(sub, { recursive: true }))
+  let got: string | Error; try { got = stateHash(['data'], base) } catch (e) { got = e as Error } finally { undo() }
+  assert.equal(got, stateHash(['data'], base), 'the state as it is with the folder gone'); assert.notEqual(got, whole)
+  fs.writeFileSync(path.join(data, 'a.json'), '[1,3]'); assert.notEqual(stateHash(['data'], base), got)
+})
 test('readPlain and writePlain never go through a link, a hard link or a pipe; plain files, and a root under a link, work as before (must not catch)', () => {
   const base = fresh('rw'), d = dummies(base), wt = path.join(base, 'wt'); fs.mkdirSync(path.join(wt, 'out'), { recursive: true })
   const at = (n: string) => path.join(wt, 'out', n)

@@ -257,6 +257,26 @@ test('Bug 248: a refused open_pr shows on its engineer\'s Events in plain words,
   assert.equal(agentEvents('eng-2', 300).some((e) => /as finished/.test(e.text)), false) // only its own engineer's tab
 })
 
+test('Bug 585: a team message reads as one to the team, naming whom it reached (three at most); a DM and older events still read sensibly', () => {
+  const sent = (p: Record<string, unknown>) => eventLine('message.sent', p)
+  assert.equal(sent({ to: null, channel: 'team', team: ['tpm-1'] }), 'Sent a message to the team (TPM)')
+  assert.equal(sent({ to: null, channel: 'team', team: ['tpm-1', 'eng-2'] }), 'Sent a message to the team (TPM and eng PAY-2)')
+  assert.equal(sent({ to: null, channel: 'team', team: ['tpm-1', 'eng-2', 'eng-1'] }), 'Sent a message to the team (TPM, eng PAY-2 and eng PAY-1)')
+  assert.equal(sent({ to: null, channel: 'team', team: ['tpm-1', 'eng-2', 'eng-9', 'eng-8', 'eng-7'] }), 'Sent a message to the team (TPM, eng PAY-2 and 3 more)')
+  // events from before Bug 579 have no `team`; a teammate gone from the agents table is named by its id, as a DM's is
+  assert.equal(sent({ to: null, channel: 'team' }), 'Sent a message to the team')
+  assert.equal(sent({ to: null }), 'Sent a message to the team')
+  assert.equal(sent({ to: null, channel: 'team', team: [] }), 'Sent a message to the team')
+  assert.equal(sent({ to: null, channel: 'team', team: ['eng-gone'] }), 'Sent a message to the team (eng-gone)')
+  assert.ok(!/someone/.test(String(sent({ to: null, channel: 'team' }))))
+  // what it must not change: a message to one agent, or to the user, names it
+  assert.equal(sent({ to: 'tpm-1', channel: 'dm' }), 'Sent a message to TPM')
+  assert.equal(sent({ to: 'user', channel: 'dm' }), 'Sent a message to you')
+  assert.equal(eventLine('message.refused', { to: 'team', reason: 'fyi', why: 'Team message limit: 5 per hour' }),
+    "HQ didn't send its fyi to the team: Team message limit: 5 per hour")
+  assert.equal(eventLine('message.refused', { to: 'eng-2', reason: 'fyi', why: 'DM limit' }), "HQ didn't send its fyi to eng PAY-2: DM limit")
+})
+
 test('Bug 289: a background run that ended names its command, a turn with no Stop hook gets a "Turn ended" line, and a wait for a turn says behind whom', () => {
   assert.equal(eventLine('bg.ended', { task: 'b1', why: 'gone', command: 'npm test -- --runInBand' }), 'Background run ended: npm test -- --runInBand (its process is gone)')
   assert.equal(eventLine('bg.ended', { task: 'b1', why: 'done', command: `node --test ${'x'.repeat(200)}` }), `Background run ended: node --test ${'x'.repeat(88)}… (it finished)`)
@@ -319,6 +339,11 @@ test('Bug 309: HQ\'s own wait for its turn reaches its ticket\'s engineer\'s Eve
 
 test('Bug 346: a turn HQ learnt of late (it started while HQ was down) says so', () => {
   assert.equal(eventLine('agent.turn_started_away', { was: 'idle' }), 'Its turn started while HQ was down: shown as working')
+})
+
+test('Bug 581: the end of an earlier turn, heard late with a newer turn after it, says so with its answer', () => {
+  assert.equal(eventLine('agent.earlier_turn_ended', { turnId: 'T1', last: 'Here\nit is.' }), 'An earlier turn ended while HQ was down: Here it is.')
+  assert.equal(eventLine('agent.earlier_turn_ended', { turnId: 'T1', last: '' }), 'An earlier turn ended while HQ was down')
 })
 
 test('Bug 373: the Events tab says what the engineer changed when a sent-back ticket is finished again, and tells unseen names from a failed test', () => {

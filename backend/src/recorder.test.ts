@@ -214,3 +214,61 @@ test('Bug 505: server.log hides a key printed over several lines, per part and p
   }, { values: ['Zk3j9sLq8Xw2'] })
   assert.deepEqual(chunks, ['app -----BEGIN PRIVATE KEY-----', 'app [hidden]', 'app -----END PRIVATE KEY-----', 'app Error: key [hidden] now', 'app using salt [hidden]'])
 })
+
+// Bug 586: the app runs while the recorder copies its data, in the same checkout, and can write into the copy's folder as HQ copies into it. A copy that
+// fails is a snapshot line that says so: the step goes on to its end, nothing is written through what the app put there, and the next copy is whole.
+/** Makes the next new-file open (O_EXCL) whose path has `part` in it meet a file the app wrote there a moment before: the race, made certain. `seen`: what
+ *  that file held once HQ's open was done with it. */
+function appWritesAt(part: string): { hits: () => number; seen: () => string | null; restore: () => void } {
+  const real = fs.openSync, { O_EXCL, O_WRONLY, O_CREAT } = fs.constants; let hits = 0, seen: string | null = null
+  ;(fs as any).openSync = (p: fs.PathLike, flags?: unknown, mode?: unknown) => {
+    if (hits || typeof flags !== 'number' || !(flags & O_EXCL) || !String(p).includes(part)) return (real as any)(p, flags, mode)
+    hits++; const fd = real(p, O_WRONLY | O_CREAT, 0o644); fs.writeSync(fd, 'the app\'s own'); fs.closeSync(fd)
+    try { return (real as any)(p, flags, mode) } finally { seen = fs.readFileSync(p, 'utf8') }
+  }
+  return { hits: () => hits, seen: () => seen, restore: () => { (fs as any).openSync = real } }
+}
+
+test('Bug 586: the app writes into a snapshot\'s folder as HQ copies into it: that snapshot is told as failed, the step ends as it went, the next copy is whole', async () => {
+  const { copyPlain } = await import('./safefs.mjs'), { buildTimeline } = await import('./timeline.ts')
+  const { root, out } = project(), told: any[] = [], kept = fs.mkdtempSync(path.join(os.tmpdir(), 'hq-rec-kept-'))
+  const sink = recordingSink((tag) => tag === '' ? kept : null)
+  const started = await startRecording(spec(root, out), (l: unknown) => { told.push(l); sink.take(l) }); assert.ok(started.rec, JSON.stringify(started))
+  const { rec } = started, add = (name: string) => fetch(`${rec.url}/add`, { method: 'POST', body: JSON.stringify({ id: name, name }) })
+  try {
+    const race = appWritesAt(`${path.sep}snapshots${path.sep}0001${path.sep}`)
+    try { await rec.action('add Dune', () => add('Dune')) } finally { race.restore() } // before the fix: EEXIST, and the step's end never stamped
+    assert.equal(race.hits(), 1); assert.equal(race.seen(), 'the app\'s own', 'nothing was written through the file the app put there')
+    assert.equal(fs.existsSync(path.join(out, 'snapshots', '0001')), false, 'the part-copy is gone')
+    await rec.action('add Emma', () => add('Emma'))
+    const snaps = told.filter((l) => l.file === 'snaps'), lines = snaps.map((l) => JSON.parse(l.line))
+    assert.deepEqual(lines.map((s) => [s.n, s.label, s.changed, s.failed]), [[0, 'start', true, undefined],
+      [1, 'add Dune', true, 'something else wrote where HQ was copying it to (EEXIST)'], [2, 'add Emma', true, undefined]])
+    assert.deepEqual(snaps.map((l) => l.snap?.n), [0, undefined, 2], 'no hash is told for a copy that failed')
+    assert.equal(JSON.parse(fs.readFileSync(path.join(out, 'snapshots', '0002', 'data', 'items.json'), 'utf8')).length, 3, 'the next copy: the seed, Dune and Emma')
+    assert.deepEqual(jsonl(path.join(kept, 'actions.jsonl')).filter((m) => m.phase === 'end').map((m) => [m.label, m.ok]), [['add Dune', true], ['add Emma', true]])
+    // What HQ makes of it (scenario.ts): a whole recording it trusts, and a timeline that says the copy failed and shows the change at the next one
+    copyPlain(path.join(out, 'snapshots'), path.join(kept, 'snapshots'), { under: root })
+    assert.equal(sink.complete('', rec.said()), true); assert.equal(sink.snapshotsHold('', kept, ['data']), true)
+    const t = buildTimeline(kept, { name: 'race' })
+    assert.ok(t.rows.some((r) => r.source === 'hq' && r.text === '✗ couldn\'t copy the app\'s data after add Dune: something else wrote where HQ was copying it to (EEXIST)'))
+    assert.deepEqual(t.rows.filter((r) => r.source === 'data').map((r) => r.text), ['items: +Dune, +Emma'])
+    assert.match(t.summary, /^race: 2 steps OK, 2 API calls, data changed in 1 step \(a copy of it failed\), no flags/)
+  } finally { await rec.stop(); sink.close(); fs.rmSync(kept, { recursive: true, force: true }) }
+})
+
+test('Bug 586: a copy of the seed that fails is a seed HQ couldn\'t keep (said, not thrown); one that fails on a reset is a reset that failed, its end stamped', async () => {
+  const a = project(), race = appWritesAt(`${path.sep}.hq-scenario${path.sep}seed${path.sep}`)
+  let first: any; try { first = await startRecording(spec(a.root, a.out), hq(a.out)) } finally { race.restore() }
+  assert.equal(race.hits(), 1)
+  assert.deepEqual({ ...first, output: undefined },
+    { kind: 'no_seed', why: 'HQ couldn\'t keep a copy of what the seed command wrote: something else wrote where HQ was copying it to (EEXIST)', output: undefined })
+  const b = project(), started = await startRecording(spec(b.root, b.out), hq(b.out)); assert.ok(started.rec, JSON.stringify(started))
+  const { rec } = started
+  try {
+    const back = appWritesAt(path.join(b.root, 'data') + path.sep)
+    try { await assert.rejects(rec.reset(), /^Error: HQ couldn't put the seed back: something else wrote where HQ was copying it to \(EEXIST\)$/) } finally { back.restore() }
+    assert.equal(back.hits(), 1); assert.equal(back.seen(), 'the app\'s own')
+    assert.deepEqual(jsonl(path.join(b.out, 'actions.jsonl')).map((m) => [m.label, m.phase, m.ok]), [['reset', 'start', undefined], ['reset', 'end', false]])
+  } finally { await rec.stop() }
+})

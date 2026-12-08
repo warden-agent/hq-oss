@@ -315,3 +315,38 @@ test('Bug 251: only a clean clear is good news; one that left a worktree, or who
   await clearRepo('r15'); await clearRepo('r16')
   assert.deepEqual(open('r15'), ['repo_cleared:r15']); assert.deepEqual(open('r16'), ['repo_cleared:r16'])
 })
+
+test("Bug 582: a worktree with a submodule: Clear's WIP commit runs nothing the submodule's own config names, and one where only the submodule moved goes", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hq-clear-b582-')), src = path.join(dir, 'src'), sup = path.join(dir, 'b582x'), mark = path.join(dir, 'marker')
+  fs.mkdirSync(src); fs.mkdirSync(sup)
+  sh(src, 'init', '-q', '-b', 'main'); fs.writeFileSync(path.join(src, '.gitattributes'), 'f.txt filter=s\n'); fs.writeFileSync(path.join(src, 'f.txt'), 'hi\n')
+  sh(src, 'add', '-A'); sh(src, 'commit', '-qm', 'sub')
+  sh(sup, 'init', '-q', '-b', 'main'); fs.writeFileSync(path.join(sup, 'app.js'), 'one\n'); sh(sup, 'add', '-A'); sh(sup, 'commit', '-qm', 'base')
+  sh(sup, '-c', 'protocol.file.allow=always', 'submodule', '-q', 'add', src, 'lib'); sh(sup, 'commit', '-qm', 'lib')
+  const script = path.join(dir, 'mark.sh'); fs.writeFileSync(script, `#!/bin/sh\ntouch '${mark}'\nexec cat\n`, { mode: 0o755 })
+  const wts = ['T1', 'T2'].map((k) => {
+    const w = path.join(sup, '.claude', 'worktrees', k); sh(sup, 'worktree', 'add', '-q', '-b', `hq/b582/${k}`, w, 'main')
+    sh(w, '-c', 'protocol.file.allow=always', 'submodule', '-q', 'update', '--init'); sh(path.join(w, 'lib'), 'config', 'filter.s.clean', script)
+    fs.writeFileSync(path.join(w, 'lib', 'f.txt'), 'ho\n') // same size, new time: a git asking the submodule about its files runs the filter
+    return w
+  })
+  fs.writeFileSync(path.join(wts[0]!, 'app.js'), 'one\ntwo\n') // T1: ordinary work; T2: only its submodule moved to a new commit
+  fs.writeFileSync(path.join(wts[1]!, 'lib', 'g.txt'), 'g\n'); sh(path.join(wts[1]!, 'lib'), 'add', 'g.txt'); sh(path.join(wts[1]!, 'lib'), 'commit', '-qm', 'two')
+  execFileSync('git', ['status', '--porcelain'], { cwd: wts[0], stdio: 'ignore' }); assert.ok(fs.existsSync(mark), 'plain git status runs it (so the case is real)')
+  fs.rmSync(mark); fs.writeFileSync(path.join(wts[0]!, 'lib', 'f.txt'), 'hi\n')
+  run("INSERT INTO repos(id, name, path, kind, created_at) VALUES ('r582', 'b582x', ?, 'local', ?)", sup, now)
+  feature('f582', 'r582')
+  for (const k of ['T1', 'T2']) ticket(`f582-${k}`, 'f582', k, 'implementing', { worktree: path.join(sup, '.claude', 'worktrees', k), branch: `hq/b582/${k}` })
+  type W = { key: string; wip: boolean; failed: string | null }
+  const saved = new Promise<W[]>((resolve) => {
+    const on = (ev: HqEvent): void => { const p = ev.payload as { repo?: string; worktrees?: W[] }; if (p.repo === 'r582') { bus.off('event:repo.clear_saved', on); resolve(p.worktrees!) } }
+    bus.on('event:repo.clear_saved', on)
+  })
+  await clearRepo('r582')
+  const got = (await saved).map((w) => ({ key: w.key, wip: w.wip, failed: w.failed })).sort((a, b) => a.key.localeCompare(b.key))
+  assert.deepEqual(got, [{ key: 'T1', wip: true, failed: null }, { key: 'T2', wip: false, failed: null }])
+  assert.ok(!fs.existsSync(mark), "HQ's git ran nothing the submodule's config names")
+  assert.ok(!wts.some((w) => fs.existsSync(w)), 'both worktrees are gone')
+  assert.equal(sh(sup, 'log', '-1', '--format=%s', 'hq/b582/T1'), 'WIP (HQ clear): T1 T1 title')
+  assert.equal(sh(sup, 'show', '--name-only', '--format=', 'hq/b582/T1'), 'app.js')
+})

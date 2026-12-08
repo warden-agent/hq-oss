@@ -71,8 +71,15 @@ function report($, obj) {
 // Bugs 297, 298: the start and end of the agent's own turn are reports too. While HQ is away the Stop hook of a turn that ends is
 // lost (the TPM's reply), and so is the sign of an Escape (HQ then hands its next batch to a prompt that drops it). Only the latest
 // turn's are kept: a turn that starts makes the late ones of the turn before it moot. HQ hears them before the mod's next ask.
+// Bug 581: all but a normal end (an answer, not at a tool call: the TPM's reply). That one is kept with its start, as a `turn.earlier_end`
+// with `nextAt` (when the next turn started), so HQ records the reply and leaves the agent's state to the newer turn. The last EARLIER_ENDS.
+const EARLIER_ENDS = 20
+const answered = (x) => x.kind === 'turn.complete' && !x.isAborted && (x.reason || 'answer') === 'answer' && x.atTool === false
 function turnStarted($, obj) {
-  reports = reports.filter((x) => x.kind !== 'turn.start' && x.kind !== 'turn.complete') // on their way too: one that fails now isn't sent again
+  for (const x of reports) if (answered(x)) Object.assign(x, { kind: 'turn.earlier_end', nextAt: obj.at })
+  const ends = reports.filter((x) => x.kind === 'turn.earlier_end').slice(-EARLIER_ENDS), theirs = new Set(ends.map((x) => x.turnId))
+  // on their way too: one that fails now isn't sent again (an end kept here is: it is sent again, late, as an earlier end)
+  reports = reports.filter((x) => x.kind === 'turn.earlier_end' ? ends.includes(x) : x.kind !== 'turn.complete' && (x.kind !== 'turn.start' || theirs.has(x.turnId)))
   return report($, obj)
 }
 // Bug 578: when a turn of the agent's own started, by this machine's clock (HQ's as well). The report of the start can reach HQ after the

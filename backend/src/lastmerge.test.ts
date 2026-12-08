@@ -91,7 +91,7 @@ test('Bug 539: migration 52 gives a project from before its newest merged ticket
   tk('M-2', 'f2', 'merged', { ran: 'pass', test: 'npm test', counts: C(4, { skipped: 1 }), ms: 1, on: 'main', at: 200 })
   tk('M-3', 'f2', 'merged', { ran: 'none', by: 'user', at: 300 }); tk('M-4', 'f2', 'pr_ready', null); tk('M-5', 'f2', 'merged', '{bad')
   tk('N-1', 'f3', 'merged', { ran: 'none', by: 'outside', at: 100 })
-  migrate()
+  migrate(52) // only 52 again: the later ones are applied already
   assert.deepEqual(lastMerge(getRepo('r2')!), { key: 'M-2', test: 'npm test', counts: C(4, { skipped: 1 }), at: 200 })
   assert.equal(one<{ last_merge_test: string | null }>("SELECT last_merge_test FROM repos WHERE id = 'r3'")!.last_merge_test, null)
   assert.equal(lastMerge(getRepo('r1') ?? { last_merge_test: null }), null)

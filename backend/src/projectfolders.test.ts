@@ -5,7 +5,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { execFileSync } from 'node:child_process'
-import { folderRules, MAX_RULES, worktreeListing } from './projectfolders.ts'
+import { folderRules, heldFiles, MAX_RULES, worktreeListing } from './projectfolders.ts'
 
 const NAMES = ['CLAUDE.md', 'CLAUDE.local.md']
 /** What a rule shuts, the way Claude Code 2.1.322's sandbox reads a write rule on a Mac: its glob as a regex (`**`+`/` any folders, `*` within one,
@@ -83,11 +83,13 @@ test('Bug 564: the worktree\'s list: what git tracks, every other folder as one 
   fs.rmSync(tmp, { recursive: true, force: true })
 })
 
-test('Bug 564: for Linux, each such file the project has now, below the top, by its own path too; never one in a package folder', () => {
+test('Bugs 564, 588: each such file the project has now, below the top, by its own path too (asked for); never one in a package folder', () => {
   const l = ['package.json', 'CLAUDE.md', 'src/CLAUDE.md', 'src/deep/claude.local.md', 'web/package.json', 'web/CLAUDE.md', 'node_modules/p/CLAUDE.md',
     'plugins/x/.claude-plugin/plugin.json', 'web/node_modules/q/.claude-plugin/plugin.json']
   const r = folderRules(l, NAMES, true)!
   assert.deepEqual(r.slice(-3), ['src/CLAUDE.md', 'src/deep/claude.local.md', 'web/CLAUDE.md'])
   assert.deepEqual(folderRules(l, NAMES)!.filter((x) => !x.includes('[')), NAMES, 'not asked for: none')
   assert.deepEqual(folderRules(l, ['.claude-plugin'], true)!.filter((x) => !x.includes('[')), ['.claude-plugin', 'plugins/x/.claude-plugin'])
+  assert.deepEqual(heldFiles(l, NAMES), ['src/CLAUDE.md', 'src/deep/claude.local.md', 'web/CLAUDE.md'], 'the top\'s are not in it')
+  assert.deepEqual(heldFiles(['node_modules/p/sub/CLAUDE.md', 'a/.venv/x/CLAUDE.md', 'CLAUDE.md', 'src/', 'docs/CLAUDE.md.bak'], NAMES), [])
 })

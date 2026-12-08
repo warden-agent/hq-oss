@@ -9,7 +9,7 @@ import net from 'node:net'
 import type http from 'node:http'
 import { badPort } from './badports.ts'
 import { BIND, PORTS } from './config.ts'
-import { portHolders } from './procs.ts'
+import { CantTell, portHolders } from './procs.ts'
 import { readState, type HooksAt, type KeeperState } from './keeper.ts'
 
 export type PortName = keyof typeof PORTS
@@ -80,7 +80,8 @@ export async function stop(taken: Taken[]): Promise<never> {
   const holder = async (t: Taken) => {
     const h = (await portHolders(t.port)).find((x) => t.host ? notHq(x.pid) : x.pid !== process.pid); return h ? `${h.cmd} (pid ${h.pid})` : null // not HQ's own 127.0.0.1
   }
-  const withHolder = await Promise.all(taken.map(async (t) => ({ ...t, holder: t.code === 'EADDRINUSE' ? await holder(t).catch(() => null) : null })))
+  const unknown = (e: unknown) => e instanceof CantTell ? `another program (\`${e.cmd}\` ${e.why}, so HQ couldn't say which)` : null // Bug 584
+  const withHolder = await Promise.all(taken.map(async (t) => ({ ...t, holder: t.code === 'EADDRINUSE' ? await holder(t).catch(unknown) : null })))
   fs.writeSync(2, takenMessage(withHolder) + '\n')
   process.exit(PORT_TAKEN_EXIT)
 }

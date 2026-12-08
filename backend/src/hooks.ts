@@ -38,6 +38,7 @@ import { gateCmds, stepsOf } from './teststepsstore.ts'
 import { dialogMayBeOver } from './dialogclear.ts'
 import { sameSecret } from './secretfile.ts'
 import { clearSock, type HooksAt } from './keeper.ts'
+import { AGENT_CONN_CAP, capConnections, IDLE_MS } from './conncap.mjs'
 
 const TAKEOVER_ATTACHED_MS = 365 * 86_400_000 // "until they detach"
 /** Bug 99: the longest a waiting `next` goes without looking, for a change that woke nothing (a write that wake.ts doesn't hear of). */
@@ -200,10 +201,12 @@ const noEndHeard = (agentId: string, turnId: unknown): boolean => {
     OR (id > ? AND kind = 'hook.UserPromptSubmit')) LIMIT 1`, agentId, s.at ?? s.id, s.id)
 }
 /** Bug 578: the TPM's reply of this turn is on record already: a reply since the turn started. The Stop hook records it and then logs itself, two
- *  writes, so a backend that ends between them leaves the reply with no Stop, and the mod's late turn.complete must not record it again. */
+ *  writes, so a backend that ends between them leaves the reply with no Stop, and the mod's late turn.complete must not record it again. Bug 581: not
+ *  the reply of an earlier turn, recorded late (earlierTurnEnded names it). */
 const repliedInTurn = (agentId: string, turnId: unknown): boolean => {
   const s = turnStartOf(agentId, turnId); if (!s) return false
-  return !!one(`SELECT 1 AS x FROM messages WHERE from_id = ? AND to_id = 'user' AND reason = 'reply' AND created_at > ? LIMIT 1`, agentId, s.at ?? s.created)
+  return !!one(`SELECT 1 AS x FROM messages WHERE from_id = ? AND to_id = 'user' AND reason = 'reply' AND created_at > ? AND id NOT IN (SELECT
+    COALESCE(json_extract(payload, '$.reply'), '') FROM events WHERE agent_id = ? AND kind = 'agent.earlier_turn_ended') LIMIT 1`, agentId, s.at ?? s.created, agentId)
 }
 /** Bug 367: the mod's late turn.complete of a turn that ended on an API error (API_ENDED), with no Stop or StopFailure since it started: its StopFailure
  *  hook (fire-and-forget, never waits for HQ) went to an HQ that was down. 2.1.322 sends a StopFailure, never a Stop, for every turn whose last reply is an
@@ -233,13 +236,38 @@ function stoppedWhileAway(agent: Agent, answer: string, turnId: unknown): void {
   else patch('agent', agent.id, { last_message: trim(answer, 2000) })
   emit({ agentId: agent.id, source: 'mod', kind: 'hook.Stop', payload: { event: 'Stop', tool: '', last: trim(answer, 600), away: true } })
 }
+/** Bug 581: the end of an earlier turn of the agent's own (the mod's `turn.earlier_end`): it ended normally while HQ was away, and the next turn started
+ *  before HQ was back, so the mod kept it for its answer, with `nextAt`, when that next turn started by the mod's clock. HQ heard this turn's end if a
+ *  Stop or StopFailure came between its start and `nextAt`, or its reply is on record already: one the Stop recorded (a backend that ended between the
+ *  Stop's two writes, Bug 578), or this report's own, sent twice. Nothing known of its start: heard, so nothing is done. */
+const earlierEndHeard = (agentId: string, turnId: unknown, nextAt: unknown): boolean => {
+  const s = turnStartOf(agentId, turnId); if (!s) return true
+  const from = s.at ?? s.created, until = typeof nextAt === 'number' && Number.isFinite(nextAt) && nextAt >= from ? nextAt : Number.MAX_SAFE_INTEGER
+  return !!one(`SELECT 1 AS x FROM events WHERE agent_id = ? AND kind IN ('hook.Stop', 'hook.StopFailure') AND ${s.at === null ? 'id' : 'created_at'} > ?
+    AND created_at <= ? LIMIT 1`, agentId, s.at ?? s.id, until)
+    || !!one(`SELECT 1 AS x FROM events WHERE agent_id = ? AND id > ? AND kind = 'agent.earlier_turn_ended' AND json_extract(payload, '$.turnId') = ?
+    LIMIT 1`, agentId, s.id, String(turnId ?? ''))
+    || !!one(`SELECT 1 AS x FROM messages WHERE from_id = ? AND to_id = 'user' AND reason = 'reply' AND created_at > ? AND created_at <= ? LIMIT 1`,
+      agentId, from, until)
+}
+/** Bug 581: what the earlier turn's lost Stop said, and only that: the TPM's reply is recorded, once, and the Events tab says the turn ended. The agent's
+ *  state (working, its activity line, an interrupt) is the newer turn's, set by its own hooks or its late start (Bug 346), so it is left as it is. Logged
+ *  as its own kind, not as a Stop or the mod's end of a turn, so nothing that reads the end of the agent's turn (startedWhileAway, noEndHeard, turnAtWork,
+ *  turnHadEnded, rebuildTurns) takes it for the newer turn's. A turn that ended at a tool call, on an error or an Escape isn't one (the mod keeps none). */
+function earlierTurnEnded(agent: Agent, body: Record<string, unknown>): void {
+  if (body.isAborted === true || (body.reason ?? 'answer') !== 'answer' || body.atTool !== false || earlierEndHeard(agent.id, body.turnId, body.nextAt)) return
+  const answer = String(body.answer ?? '')
+  const reply = agent.role === 'tpm' ? recordReply(agent, answer) : null // named, so the newer turn's Bug 578 check doesn't take it for its own
+  emit({ agentId: agent.id, source: 'mod', kind: 'agent.earlier_turn_ended', payload: { turnId: String(body.turnId ?? ''), last: trim(answer, 600), reply } })
+}
 /** Bug 346: the last event id when the hooks server started listening: what is logged after it, HQ heard since it came back. */
 let upFrom = 0
 /** Bug 346: the mod's late turn.start (sent again once HQ was back, Bug 297) of a turn that still goes: its UserPromptSubmit hook went to an HQ that was
  *  down, so the box said idle until the turn's Stop. Working now, as that hook would have made it ('Thinking' until its next tool call says more), and
  *  an API error before it is over. Not a turn the mod saw end (`over`: its turn.complete comes next, Bug 297), not when HQ heard a Stop, an API error or
  *  the mod's end of a turn since it came back (this turn's, which started while HQ was down, so the start is old news), not an agent HQ has working
- *  (a hook since), stopping, on a dialog or paused. */
+ *  (a hook since), stopping, on a dialog or paused. Bug 581: the end of a turn BEFORE this one, which the mod sends just ahead of this start, is
+ *  logged as its own kind (`mod.turn.earlier_end`, earlierTurnEnded), so it doesn't count here. */
 function startedWhileAway(agent: Agent): void {
   const a = getAgent(agent.id)
   if (!a || beingStopped(a.id) || !(a.status === 'idle' || (a.status === 'blocked' && a.blocked_why === 'api_error'))) return
@@ -533,6 +561,7 @@ function handleMod(agent: Agent, action: string, url: URL, body: Record<string, 
       if (late) submittedWhileAway(agent, bid, body.interrupted === true); else markSubmitted(agent.id, bid)
       if (agent.interrupted_at) wake(agent.id) // Bug 110: submitted after an interrupt is dropped; look now
     }
+    if (kind === 'turn.earlier_end' && !body.agentId) earlierTurnEnded(agent, body) // Bug 581: a turn before the latest, kept for its reply
     if (kind === 'turn.complete' && !body.agentId) turnEnded(agent, body.isAborted === true) // the agent's own turn, not a helper's
     if (kind === 'turn.complete' && !body.agentId && late && stopLost(agent.id, body)) stoppedWhileAway(agent, String(body.answer ?? ''), body.turnId)
     else if (kind === 'turn.complete' && !body.agentId && late && failureLost(agent.id, body)) failedWhileAway(agent, String(body.reason))
@@ -572,6 +601,10 @@ export function startHooksServer(at: HooksAt = { port: PORTS.hooks }): http.Serv
   })
   upFrom = one<{ id: number | null }>('SELECT MAX(id) AS id FROM events')?.id ?? 0 // Bug 346
   markUrlTokens()
+  // Bug 590: at most AGENT_CONN_CAP connections at once (behind the keeper all come from it; its own cap is the same), and none held sending nothing
+  // (the keeper closes its own idle ones, which closes theirs here: a second timer would answer them twice)
+  capConnections(srv, { perSource: AGENT_CONN_CAP, total: AGENT_CONN_CAP, idleMs: 'sock' in at ? 0 : IDLE_MS,
+    why: `HQ's hooks port refuses more than ${AGENT_CONN_CAP} connections at once; this one was closed. Try again shortly.` })
   if ('sock' in at) { clearSock(at.sock); srv.once('listening', () => { try { fs.chmodSync(at.sock, 0o600) } catch { /* gone */ } }); srv.listen(at.sock) }
   else srv.listen(at.port, BIND)
   return srv

@@ -23,7 +23,8 @@ const GRACE_MS = Number(process.env.HQ_PREVIEW_GRACE_MS) || 5000
 const me = process.pid
 /** Every running process: its parent, group, terminal and when it began (which tells a reused pid from the one seen before). Null when ps can't be run. */
 function procs() {
-  const r = spawnSync('ps', ['-axo', 'pid=,ppid=,pgid=,tty=,stat=,lstart='], { encoding: 'utf8', maxBuffer: 1 << 26 })
+  const limit = Number(process.env.HQ_PROCS_LIMIT_MS), timeout = limit > 0 && Number.isFinite(limit) ? limit : 10_000 // Bug 584 (procs.ts toolLimitMs)
+  const r = spawnSync('ps', ['-axo', 'pid=,ppid=,pgid=,tty=,stat=,lstart='], { encoding: 'utf8', maxBuffer: 1 << 26, timeout, killSignal: 'SIGKILL' })
   if (r.error || !r.stdout) return null
   return r.stdout.split('\n').map((l) => l.trim().split(/\s+/)).filter((f) => f.length >= 6 && Number(f[0]) > 0 && Number(f[0]) !== r.pid && !f[4].startsWith('Z'))
     .map(([pid, ppid, pgid, tty, , ...began]) => ({ pid: Number(pid), ppid: Number(ppid), pgid: Number(pgid), tty, began: began.join(' ') }))

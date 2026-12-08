@@ -203,10 +203,15 @@ const server = http.createServer(async (req, res) => {
       if (cur && cur.id !== id) return answer({ ok: false, why: `${cur.id} isn't finished: call finish_scenario for it first` })
       if (cur) { const again = cur; cur = null; await write(again.id, { id: again.id, began: again.began, ended: Date.now(), log: again.log, used: again.used, report: null }) } // started again
       if (rec) { // its own folder, begun empty (a scenario started again starts over), then the app back on its seed
-        fs.rmSync(recDir(id), { recursive: true, force: true }); rec.cut(recDir(id))
+        // Bug 586: the app runs on meanwhile and can write in the folder as it is emptied: a reset that failed, said, never a throw that ends the host
+        try { fs.rmSync(recDir(id), { recursive: true, force: true }) } catch (e) { return answer(await resetFailed(id, `HQ couldn't empty the scenario's folder (${e?.code ?? 'error'})`)) }
+        rec.cut(recDir(id))
         try { await rec.reset() } catch (e) { rec.cut(REC); return answer(await resetFailed(id, String(e.message ?? e).slice(0, 300))) }
       } else {
-        await stopApp(); restore(); const down = await start()
+        await stopApp()
+        // Bug 586: a file something wrote meanwhile (a program the app left running) is a reset that failed, said, never a throw that ends the host
+        try { restore() } catch (e) { return answer(await resetFailed(id, `HQ couldn't put the app's files back (${e?.code ?? 'error'})`)) }
+        const down = await start()
         if (down) return answer(await resetFailed(id, down))
       }
       cur = { id, began: Date.now(), log: [], used: { actions: 0, looks: 0, screenshots: 0 }, pending: new Map(), looked: false }

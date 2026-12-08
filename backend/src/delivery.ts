@@ -9,11 +9,13 @@ import { agentDir, getAgent, liveAgents, onDialog, update, type Agent } from './
 import { attention, resolveAttention, resolveKind } from './attention.ts'
 import * as tmux from './tmux.ts'
 import { ownHalfLine, paneHasDraft, paneLooksIdle, paneShowsDialog, plainScreen } from './screen.ts'
-import { wake, wakeAll } from './wake.ts'
+import { wake } from './wake.ts'
 
 export type Message = { id: string; repo_id: string | null; feature_id: string | null; channel: string; from_id: string; to_id: string | null; reason: string; in_reply_to: string | null; body: string; created_at: number; batch_id: string | null; delivered_at: number | null; delivery_method: string | null; ack_at: number | null
   /** Bug 187: why HQ dropped it unread (delivery_method 'dropped'; see dropMessage). */
-  dropped_why: string | null }
+  dropped_why: string | null
+  /** Bug 579: on a teammate's copy of a team message, the team row it is a copy of (see sendMessage). */
+  team_of?: string | null }
 export type Batch = { id: string; agent_id: string; text: string; created_at: number; handed_at: number | null; submitted_at: number | null; acked_at: number | null; method: string | null; received_at: number | null; dropped_at: number | null }
 export type Handed = Batch & { raw: boolean; asUser: boolean }
 
@@ -27,21 +29,43 @@ export function displayName(agentOrId: string): string {
 /** `from`: an agent id, 'user' (the person running HQ) or 'hq' (HQ's own notices, which are never the user's words or an answer). */
 export function sendMessage(m: { repoId?: string | null; featureId?: string | null; channel: 'team' | 'dm'; from: string; to?: string | null; reason: string; body: string; inReplyTo?: string | null; method?: string }): Message {
   const body = m.from === 'user' ? m.body : cleanBody(m.body) // Bug 488
-  const row: Message = { id: id('msg'), repo_id: m.repoId ?? repoFor(m.featureId, m.from, m.to), feature_id: m.featureId ?? null, channel: m.channel, from_id: m.from, to_id: m.to ?? null, reason: m.reason, in_reply_to: m.inReplyTo ?? null, body, created_at: now(), batch_id: null, delivered_at: null, delivery_method: null, ack_at: null,
-    dropped_why: null }
-  run('INSERT INTO messages(id, repo_id, feature_id, channel, from_id, to_id, reason, in_reply_to, body, created_at) VALUES (?,?,?,?,?,?,?,?,?,?)', row.id, row.repo_id, row.feature_id, row.channel, row.from_id, row.to_id, row.reason, row.in_reply_to, row.body, row.created_at)
-  patch('message', row.id, row as unknown as Record<string, unknown>)
-  if (row.channel === 'team') wakeAll(); else wake(row.to_id) // Bug 99: its waiting `next` hands it out at once
-  emit({ agentId: m.from === 'user' || m.from === 'hq' ? null : m.from, source: 'system', kind: 'message.sent', payload: { id: row.id, to: row.to_id, reason: m.reason, channel: m.channel } })
+  const inReplyTo = m.inReplyTo ? teamRowOf(m.inReplyTo) : null
+  const row: Message = { id: id('msg'), repo_id: m.repoId ?? repoFor(m.featureId, m.from, m.to), feature_id: m.featureId ?? null, channel: m.channel, from_id: m.from,
+    to_id: m.to ?? null, reason: m.reason, in_reply_to: inReplyTo, body, created_at: now(), batch_id: null, delivered_at: null, delivery_method: null, ack_at: null, dropped_why: null }
+  // Bug 579: a team message is this row, out of every queue (delivered: 'team'), and a copy for each teammate, handed out to that one alone
+  const team = row.channel === 'team' && !row.to_id ? teammates(row.repo_id, row.feature_id, row.from_id) : null
+  if (team) Object.assign(row, { delivered_at: row.created_at, delivery_method: 'team' })
+  const copies: Message[] = (team ?? []).map((to) => ({ ...row, id: id('msg'), to_id: to, team_of: row.id, delivered_at: null, delivery_method: null }))
+  const put = (x: Message): void => run(`INSERT INTO messages(id, repo_id, feature_id, channel, from_id, to_id, reason, in_reply_to, body, created_at, delivered_at,
+    delivery_method, team_of) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`, x.id, x.repo_id, x.feature_id, x.channel, x.from_id, x.to_id, x.reason, x.in_reply_to, x.body,
+    x.created_at, x.delivered_at, x.delivery_method, x.team_of ?? null)
+  tx(() => { put(row); copies.forEach(put) })
+  for (const x of [row, ...copies]) patch('message', x.id, x as unknown as Record<string, unknown>)
+  for (const to of team ?? [row.to_id]) wake(to) // Bug 99: its waiting `next` hands it out at once
+  emit({ agentId: m.from === 'user' || m.from === 'hq' ? null : m.from, source: 'system', kind: 'message.sent',
+    payload: { id: row.id, to: row.to_id, reason: m.reason, channel: m.channel, ...team ? { team } : {} } })
   // What answers an engineer's question: anything the user sends it (their message box says 'fyi'), or the TPM's reply marked as one.
-  const answers = m.from === 'user' || (getAgent(m.from)?.role === 'tpm' && (!!m.inReplyTo || m.reason === 'answer'))
-  if (row.to_id && row.to_id !== 'team' && row.to_id !== 'user' && answers) resolveQuestion(row.to_id, row.id, m.inReplyTo ?? null, m.from)
+  const answers = m.from === 'user' || (getAgent(m.from)?.role === 'tpm' && (!!inReplyTo || m.reason === 'answer'))
+  if (row.to_id && row.to_id !== 'team' && row.to_id !== 'user' && answers) resolveQuestion(row.to_id, row.id, inReplyTo, m.from)
   // The user answered this agent: what it told them and what it's blocked on are dealt with. HQ's notices and the TPM's aren't that.
   if (m.from === 'user' && row.to_id) for (const k of ['message_for_user', 'blocked']) resolveKind(k, row.to_id)
   if (row.to_id === 'user') { run('UPDATE messages SET delivered_at = ?, delivery_method = ? WHERE id = ?', now(), 'ui', row.id); attention('message_for_user', `${displayName(m.from)} (${m.reason}): ${row.body.slice(0, 200)}`, { agentId: m.from }) }
   return row
 }
 
+/** Bug 579: who a team message reaches: the project's TPM, running or not (its copy waits for the next session, as a DM to it does: tpm.ts handOver),
+ *  and the project's running engineers, only those of the sender's feature when it has one (the TPM's has none); never the sender. Not a Launch helper
+ *  or a tester: they aren't on the team. Those of the moment it is sent: an engineer that starts later has its ticket, not the team's old talk. */
+export function teammates(repoId: string | null, featureId: string | null, from: string): string[] {
+  if (!repoId) return []
+  const tpm = one<{ tpm_agent_id: string | null }>('SELECT tpm_agent_id FROM repos WHERE id = ?', repoId)?.tpm_agent_id ?? null
+  const engs = q<{ id: string }>(`SELECT id FROM agents WHERE role = 'engineer' AND status != 'exited' AND repo_id = ? AND (? IS NULL OR feature_id = ?)
+    ORDER BY started_at`, repoId, featureId, featureId).map((r) => r.id)
+  return [...new Set([tpm, ...engs])].filter((x): x is string => !!x && x !== from)
+}
+/** Bug 579: a reply to a teammate's copy of a team message (the id its batch showed) is a reply to the team row: that is the message the sender's
+ *  question (questions.message_id) and the page know. Any other id as it is. */
+const teamRowOf = (msgId: string): string => one<{ team_of: string | null }>('SELECT team_of FROM messages WHERE id = ?', msgId)?.team_of ?? msgId
 /** The project a message belongs to: its feature's, else the sending or receiving agent's (Bug 52: the TPM has no feature). */
 function repoFor(featureId: string | null | undefined, from: string, to: string | null | undefined): string | null {
   if (featureId) { const r = one<{ repo_id: string }>('SELECT repo_id FROM features WHERE id = ?', featureId); if (r) return r.repo_id }
@@ -49,20 +73,21 @@ function repoFor(featureId: string | null | undefined, from: string, to: string 
   return null
 }
 /** A TPM's answer at the end of its turn, kept as a message to the user so it shows outside its terminal (the TPM talks to the
- *  user in its terminal; its send_message is for questions). Already delivered: it's on screen. No ⚠ notice: it isn't a request. */
-export function recordReply(agent: Agent, text: string): void {
-  const body = text.trim(); if (!body) return
+ *  user in its terminal; its send_message is for questions). Already delivered: it's on screen. No ⚠ notice: it isn't a request.
+ *  The new message's id (Bug 581: an earlier turn's reply recorded late is named by it), or null when there is no text. */
+export function recordReply(agent: Agent, text: string): string | null {
+  const body = text.trim(); if (!body) return null
   const t = now(), row: Message = { id: id('msg'), repo_id: agent.repo_id, feature_id: agent.feature_id, channel: 'dm', from_id: agent.id, to_id: 'user', reason: 'reply', in_reply_to: null, body: body.slice(0, 8000),
     created_at: t, batch_id: null, delivered_at: t, delivery_method: 'terminal', ack_at: t, dropped_why: null }
   run('INSERT INTO messages(id, repo_id, feature_id, channel, from_id, to_id, reason, body, created_at, delivered_at, delivery_method, ack_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)',
     row.id, row.repo_id, row.feature_id, row.channel, row.from_id, row.to_id, row.reason, row.body, t, t, 'terminal', t)
   patch('message', row.id, row as unknown as Record<string, unknown>)
+  return row.id
 }
-/** Undelivered messages addressed to this agent: DMs to it, and team messages not sent by it. An engineer hears its feature's
- *  team and the TPM's; the project's TPM (Bug 52) hears every team message in its project. */
+/** Undelivered messages addressed to this agent: DMs to it, and its copies of team messages (Bug 579: each teammate has its own, see sendMessage;
+ *  the team row itself is in nobody's queue). Who hears a team message is settled when it is sent (teammates). */
 export function pendingFor(agent: Agent): Message[] {
-  return q<Message>(`SELECT * FROM messages WHERE delivered_at IS NULL AND (to_id = ? OR (channel = 'team' AND from_id != ? AND repo_id = ?
-    AND (? = 'tpm' OR feature_id IS NULL OR feature_id = ?))) ORDER BY created_at`, agent.id, agent.id, agent.repo_id ?? '', agent.role, agent.feature_id ?? '')
+  return q<Message>('SELECT * FROM messages WHERE delivered_at IS NULL AND to_id = ? ORDER BY created_at, rowid', agent.id)
 }
 export function pausedRoles(): string[] { return getSetting<string[]>('paused_roles', []) }
 
@@ -600,10 +625,12 @@ export function dmAllowed(agent: Agent, to: string, reason: string): { ok: boole
  *  project, so an agent sends at most `team_per_hour` an hour; a normal team sends one or two a day. As with DMs, one that passes on what the user told the
  *  agent since its last team message always gets through (it still counts toward the hour). */
 export function teamAllowed(agent: Agent): { ok: boolean; why?: string } {
-  const last = one<{ r: number | null }>("SELECT MAX(rowid) r FROM messages WHERE from_id = ? AND channel = 'team'", agent.id)!.r ?? 0
+  // Bug 579: the team rows only, not the teammates' copies of them
+  const last = one<{ r: number | null }>("SELECT MAX(rowid) r FROM messages WHERE from_id = ? AND channel = 'team' AND team_of IS NULL", agent.id)!.r ?? 0
   if (one("SELECT 1 AS x FROM messages WHERE from_id = 'user' AND to_id = ? AND rowid > ? AND created_at > ?", agent.id, last, now() - RELAY_MS)) return { ok: true }
   const perHour = getSetting('team_per_hour', DEFAULTS.team_per_hour)
-  const sent = one<{ c: number }>("SELECT COUNT(*) c FROM messages WHERE from_id = ? AND channel = 'team' AND created_at > ?", agent.id, now() - 3_600_000)!.c
+  const sent = one<{ c: number }>("SELECT COUNT(*) c FROM messages WHERE from_id = ? AND channel = 'team' AND team_of IS NULL AND created_at > ?", agent.id,
+    now() - 3_600_000)!.c
   return sent >= perHour ? { ok: false, why: `Team message limit: ${perHour} per hour` } : { ok: true }
 }
 

@@ -146,6 +146,46 @@ test('Bug 578: the start of a turn of the agent\'s own carries when it started, 
   assert.equal(helper.at, undefined)
 })
 
+/** Bug 581: the mod's own-turn reports kept for HQ, once none of them is on its way any more (each found HQ away). */
+const keptTurns = (mod: ModHost, n: number): Promise<any[]> => until(`${n} kept reports`, () => {
+  const v = (mod.state.get('hq/reports')?.value ?? []) as any[]; return v.length === n && v.every((x) => x.late) && v
+})
+
+test('Bug 581: a turn that ended normally while HQ was away is kept with its start when the next turn starts, for its reply; an Escape, an error or a dialog\'s end is not', async () => {
+  const hq = await hqStub(), mod = await modOn(hq.url)
+  hq.o.impostor = true // HQ away from here on (the session's start went to it)
+  await mod.fire('turn.start', { turnId: 't-1' }); await mod.step({ turnId: 't-1' }, { toolUses: [] })
+  await mod.fire('turn.complete', { turnId: 't-1', isAborted: false, reason: 'answer', answer: 'Answer one.', durationMs: 5 })
+  const from = Date.now(); await mod.fire('turn.start', { turnId: 't-2' }); const to = Date.now()
+  await mod.fire('turn.complete', { turnId: 't-2', isAborted: true, reason: 'aborted', answer: 'Half.', durationMs: 5 }) // Escape
+  await mod.fire('turn.start', { turnId: 't-3' }); await mod.step({ turnId: 't-3' }, { toolUses: [{ name: 'Read' }] })
+  await mod.fire('turn.complete', { turnId: 't-3', isAborted: false, reason: 'answer', answer: 'I will read it.', durationMs: 5 }) // No on its dialog
+  await mod.fire('turn.start', { turnId: 't-4' })
+  await mod.fire('turn.complete', { turnId: 't-4', isAborted: false, reason: 'error', answer: '', durationMs: 5 }) // an API error
+  await mod.fire('turn.start', { turnId: 't-5' })
+  await keptTurns(mod, 3)
+  hq.o.impostor = false; mod.tick(); await hq.ask(1)
+  const own = hq.events.filter((e) => e.late)
+  assert.deepEqual(own.map((e) => [e.kind, e.turnId]), [['turn.start', 't-1'], ['turn.earlier_end', 't-1'], ['turn.start', 't-5']])
+  assert.equal(own[0].over, true, 'its start is of a turn that has ended')
+  assert.equal(own[1].answer, 'Answer one.'); assert.equal(own[1].atTool, false); assert.ok(own[1].nextAt >= from && own[1].nextAt <= to, 'when t-2 started')
+  assert.deepEqual(mod.state.get('hq/reports')?.value, [], 'nothing left to send')
+})
+
+test('Bug 581: the mod keeps the last 20 earlier ends at most, and a normal end of the latest turn stays a turn.complete', async () => {
+  const hq = await hqStub(), mod = await modOn(hq.url)
+  hq.o.impostor = true
+  for (let i = 1; i <= 25; i++) {
+    await mod.fire('turn.start', { turnId: `t-${i}` })
+    await mod.fire('turn.complete', { turnId: `t-${i}`, isAborted: false, reason: 'answer', answer: `Answer ${i}.`, durationMs: 5 })
+  }
+  await mod.fire('turn.start', { turnId: 't-26' })
+  await mod.fire('turn.complete', { turnId: 't-26', isAborted: false, reason: 'answer', answer: 'Last.', durationMs: 5 })
+  const kept = await keptTurns(mod, 42) // 20 earlier turns, each its start and end, then the latest's start and end
+  assert.deepEqual(kept.filter((x) => x.kind === 'turn.earlier_end').map((x) => x.turnId), Array.from({ length: 20 }, (_, i) => `t-${i + 6}`))
+  assert.deepEqual(kept.slice(-2).map((x) => [x.kind, x.turnId]), [['turn.start', 't-26'], ['turn.complete', 't-26']])
+})
+
 test('Bug 510: with no hello key beside its folder (a backend from before Bug 491) the mod asks as before, the token still in its header', async () => {
   const hq = await hqStub(), mod = await modOn(hq.url, async () => {}, agentFolder('old', false))
   mod.tick(); (await hq.ask(1)).answer({})

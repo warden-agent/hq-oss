@@ -23,13 +23,22 @@ import { execFile, execFileSync, type ExecFileException } from 'node:child_proce
 
 export const FIXED = ['-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false', '-c', 'protocol.ext.allow=never', '-c', 'protocol.git.allow=never',
   '-c', 'log.showSignature=false', '--no-pager']
-const NO_DIFF_PROGRAMS = ['--no-ext-diff', '--no-textconv']
+// Bug 582: a submodule's own config (its `.git` file sits in the worktree; its git folder in `<git dir>/modules`) is out of HQ's read, and git runs
+// a second git in the submodule for some commands: status and a worktree diff ask it whether its files changed (and that one runs the submodule's
+// clean filters), and `--submodule=diff` diffs it there (with its own external diff and textconv). `dirty` still shows a submodule moved to another
+// commit (read from its HEAD, nothing run) and hides only changes inside it; `short` is git's default submodule line. `git add -A`: clear.ts.
+const NO_SUB_PROGRAMS = ['--submodule=short'], NO_SUB_STATUS = '--ignore-submodules=dirty'
+const NO_DIFF_PROGRAMS = ['--no-ext-diff', '--no-textconv', ...NO_SUB_PROGRAMS]
 export const PER_COMMAND: Record<string, string[]> = {
-  diff: NO_DIFF_PROGRAMS, log: NO_DIFF_PROGRAMS, show: NO_DIFF_PROGRAMS,
+  diff: [...NO_DIFF_PROGRAMS, NO_SUB_STATUS], log: NO_DIFF_PROGRAMS, show: NO_DIFF_PROGRAMS, status: [NO_SUB_STATUS],
   fetch: ['--upload-pack=git-upload-pack', '--no-recurse-submodules'], 'ls-remote': ['--upload-pack=git-upload-pack'],
   push: ['--receive-pack=git-receive-pack', '--recurse-submodules=no'],
   'hash-object': ['--no-filters'],
 }
+/** Bug 582: `git add -A` has no switch for it, and asks each submodule about its files the same way: the pathspec for everything in the worktree but
+ *  its submodules, from `git ls-files -s -z` (mode 160000: a submodule's commit). A submodule moved to another commit isn't staged either. */
+export const allButSubmodules = (lsFilesStage: string): string[] => ['.', ...new Set(lsFilesStage.split('\0').filter((l) => l.startsWith('160000 '))
+  .map((l) => `:(top,literal,exclude)${l.slice(l.indexOf('\t') + 1)}`))]
 /** git's options before the command word that take a value as the next argument. */
 const TAKES_VALUE = new Set(['-c', '-C', '--git-dir', '--work-tree', '--namespace', '--config-env'])
 

@@ -7,7 +7,6 @@
 // change to what is started, built or seeded, or one that makes HQ's checks see less, then waits for the user's OK (testsetupstore.ts setupAsks), in every
 // mode: HQ's check can't tell the app from a stub that answers on its port. Until the user answers, HQ tests with the setup it had; that ticket's own check
 // (hqcheck.ts) already uses its change.
-import fs from 'node:fs'
 import path from 'node:path'
 import { modelsOf } from './roles.ts'
 import { emit, type HqEvent } from './events.ts'
@@ -17,7 +16,7 @@ import { getAgent, launchAgent, stopAgent, type Agent } from './agents.ts'
 import { git } from './reposync.ts'
 import { mergeBase } from './conflicts.ts'
 import { ensureFresh } from './repos.ts'
-import { excludeHqFolders, listWorktrees, seedPackages } from './worktrees.ts'
+import { deleteWorktree, excludeHqFolders, listWorktrees, seedPackages } from './worktrees.ts'
 import { killUnder } from './procs.ts'
 import { sendMessage } from './delivery.ts'
 import { outputBlock } from './fence.ts'
@@ -93,9 +92,7 @@ export async function finishSetup(repoId: string, ended: SetupFile['ended'], byU
 }
 async function removeWorktree(repoPath: string, wt: string): Promise<void> {
   await killUnder(wt).catch(() => [])
-  await git(repoPath, ['worktree', 'unlock', wt]).catch(() => {}) // Claude Code locks the worktree it runs in
-  await git(repoPath, ['worktree', 'remove', '--force', wt]).catch(() => { fs.rmSync(wt, { recursive: true, force: true }) })
-  await git(repoPath, ['worktree', 'prune']).catch(() => {})
+  await deleteWorktree(repoPath, wt) // Bug 580
   await git(repoPath, ['branch', '-D', `hq-testsetup/${path.basename(wt)}`]).catch(() => {})
 }
 

@@ -176,7 +176,7 @@ test('messages to the whole team: six an hour from each agent, the seventh refus
     assert.equal(over.isError, true)
     assert.equal(over.text, 'Team message limit: 6 per hour. Nothing was sent, and nothing will remind you to send it later: don\'t promise to resend it. '
       + 'If it still matters, send it only to the one it is for ("tpm" or that engineer).')
-    assert.equal(q("SELECT 1 FROM messages WHERE from_id = ? AND channel = 'team'", id).length, 6, 'the seventh was not stored')
+    assert.equal(q("SELECT 1 FROM messages WHERE from_id = ? AND channel = 'team' AND team_of IS NULL", id).length, 6, 'the seventh was not stored') // Bug 579: not the copies
     const ev = q<{ kind: string; payload: string }>("SELECT kind, payload FROM events WHERE agent_id = ? AND kind = 'message.refused'", id)
     assert.equal(ev.length, 1); assert.equal(eventLine(ev[0]!.kind, JSON.parse(ev[0]!.payload)), 'HQ didn\'t send its fyi to the team: Team message limit: 6 per hour')
     const blocker = await team('I can\'t install the packages.', 'blocker') // never lost: the user sees it

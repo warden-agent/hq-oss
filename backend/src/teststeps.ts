@@ -16,7 +16,7 @@ import { getRepo, getTicket, notClearing, type Repo } from './records.ts'
 import { getAgent, launchAgent, stopAgent, type Agent } from './agents.ts'
 import { git } from './reposync.ts'
 import { mergeBase } from './conflicts.ts'
-import { excludeHqFolders, listWorktrees, seedPackages } from './worktrees.ts'
+import { deleteWorktree, excludeHqFolders, listWorktrees, seedPackages } from './worktrees.ts'
 import { killUnder } from './procs.ts'
 import { sendMessage } from './delivery.ts'
 import { repush, serial } from './preview.ts'
@@ -176,9 +176,7 @@ export async function finishSteps(repoId: string, ended: StepsFile['ended'], byU
 }
 async function removeWorktree(repoPath: string, wt: string): Promise<void> {
   await killUnder(wt).catch(() => [])
-  await git(repoPath, ['worktree', 'unlock', wt]).catch(() => {}) // Claude Code locks the worktree it runs in
-  await git(repoPath, ['worktree', 'remove', '--force', wt]).catch(() => { fs.rmSync(wt, { recursive: true, force: true }) })
-  await git(repoPath, ['worktree', 'prune']).catch(() => {})
+  await deleteWorktree(repoPath, wt) // Bug 580
   await git(repoPath, ['branch', '-D', `hq-teststeps/${path.basename(wt)}`]).catch(() => {})
 }
 

@@ -638,6 +638,12 @@ test('Bug 560: a Mac run\'s rules give it /dev/ptmx and the terminals it opened,
     assert.deepEqual(dev, [{ opt: '--dev', dest: '/dev' }], 'bubblewrap\'s own /dev (its own /dev/pts and /dev/ptmx), with nothing mounted over it')
     assert.ok(dests.findIndex((d) => d.opt === '--dev') < dests.findIndex((d) => d.opt === '--bind'))
   })
+test('Bug 583: the UI tester\'s browser takes the same terminal rules as a run, after its write rules, and no other rule names a terminal', () => {
+  const own = fs.mkdtempSync(path.join(tmp, 'b583-')), p = browserProfile(own, 4321, tmp).split('\n'), at = TERMINALS.map((r) => p.indexOf(r))
+  const writes = p.findIndex((l) => l.startsWith('(allow file-write*'))
+  assert.ok(writes > 0 && at.every((i, n) => i > (n === 0 ? writes : at[n - 1]!)), JSON.stringify({ writes, at }))
+  assert.deepEqual(p.filter((l) => !TERMINALS.includes(l)).flatMap((l) => [...l.matchAll(/"\^?(\/dev\/(?:tty|pty)[^"]*)"/g)].map((m) => m[1])), [], 'nothing undoes the deny')
+})
 const nodePty = path.dirname(createRequire(import.meta.url).resolve('node-pty/package.json'))
 test('Bug 560: a run can open a terminal of its own (node-pty, `script`, tmux), and can\'t read or write one it didn\'t open (Mac and Linux)', boxed, async () => {
   const pty = createRequire(import.meta.url)('node-pty') as typeof import('node-pty')

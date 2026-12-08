@@ -73,3 +73,60 @@ test('Bug 45: Merge from HQ opens and merges the PR on GitHub; Make PR only open
   x = await tk(t2); assert.deepEqual([x.status, x.conflict_files, gh.read().merged], ['pr_open', '["orders.txt"]', [2]])
   assert.equal((await hq.api(`tickets/${t2.id}/make-pr`, {})).status, 409) // it has a PR already
 })
+
+// Bug 587: a push that failed as the engineer finished had no retry: the user had to get the engineer, or the TPM, to call open_pr again. Push again on the
+// notice pushes what the engineer handed in, and the ticket goes on; a push that fails again says why; a ticket that moved on since isn't pushed.
+test('Bug 587: Push again on a failed push: says why while GitHub still refuses, then pushes and the ticket goes on; not once the branch moved on', async () => {
+  const dir = hq.repo('b587p'), bare = path.join(hq.root, 'bare', 'b587p.git')
+  sh(hq.root, 'clone', '-q', '--bare', dir, bare)
+  gh.write({ ...gh.read(), bares: { ...gh.read().bares, 'e2e/b587p': bare } })
+  sh(dir, 'remote', 'add', 'origin', 'git@github.com:e2e/b587p.git')
+  fs.appendFileSync(path.join(hq.home, '.gitconfig'), `[url "file://${bare}"]\n\tinsteadOf = https://github.com/e2e/b587p.git\n`)
+  const repo = (await hq.api('repos', { path: dir })).json; assert.equal(repo.kind, 'github')
+  const f = (await hq.api('features', { repoId: repo.id, title: 'b587p', request: 'Build b587p' })).json
+  const tk = async (id: string) => (await hq.state()).tickets.find((x: any) => x.id === id)
+  const notice = async (id: string) => (await hq.state()).attention.find((a: any) => a.ticket_id === id && a.kind === 'push_failed' && !a.resolved_at)
+  const hook = path.join(bare, 'hooks', 'pre-receive') // GitHub refusing the push, as for an account without Write access
+  fs.writeFileSync(hook, '#!/bin/sh\necho "remote: Permission to e2e/b587p.git denied to hq-e2e-bot." >&2\nexit 1\n', { mode: 0o755 })
+  const finish = async (title: string) => {
+    const t = (await hq.api('tickets', { featureId: f.id, title, size: 'S', spec: `${title}.` })).json
+    assert.equal((await hq.api(`tickets/${t.id}/launch`, {})).status, 200)
+    const e = await waitFor(`an engineer on ${t.key}`, async () => (await hq.state()).agents.find((a: any) => a.role === 'engineer' && a.ticket_id === t.id && a.status === 'working'))
+    const wt = path.join(dir, '.claude', 'worktrees', t.key)
+    fs.writeFileSync(path.join(wt, `${title}.txt`), 'x\n'); sh(wt, 'add', '.'); sh(wt, 'commit', '-qm', title)
+    await hq.mcp(e.id, 'update_handoff', { kind: 'before_pr', text: 'done' })
+    const r = await hq.mcp(e.id, 'open_pr', { title, body: `${title}.\n\n## Deviations from approved plan\nNone` })
+    assert.equal(r.isError, true); assert.match(r.text, /HQ could not push .*Stop and wait\.$/s)
+    await hq.hook(e.id, { hook_event_name: 'Stop', last_assistant_message: 'waiting' }) // it stops and waits, as told
+    return { t: await tk(t.id), e, wt }
+  }
+  const a = await finish('Cart')
+  const n1 = await notice(a.t.id); assert.match(n1.detail, /hq-e2e-bot can't push to e2e\/b587p/); assert.ok(!['pr_ready', 'pr_open'].includes(a.t.status))
+
+  // Still refused: the reason comes back, the notice stays (the same one: nothing new pops up), nothing is pushed, the ticket is as it was
+  let r = await hq.api(`tickets/${a.t.id}/push-again`, {}); assert.equal(r.status, 409)
+  assert.match(r.json.error, /HQ couldn't push \S+ this time either: hq-e2e-bot can't push to e2e\/b587p/)
+  assert.equal((await notice(a.t.id))?.id, n1.id); assert.equal(sh(bare, 'for-each-ref', `refs/heads/${a.t.branch}`), '')
+  assert.equal((await tk(a.t.id)).status, a.t.status)
+
+  // The account can push now: Push again pushes the commit handed in; the ticket is ready, the notice gone, the waiting engineer stopped
+  fs.rmSync(hook)
+  r = await hq.api(`tickets/${a.t.id}/push-again`, {}); assert.equal(r.status, 200, JSON.stringify(r.json))
+  const x = await tk(a.t.id); assert.deepEqual([x.status, x.pr_state], ['pr_ready', 'waiting'])
+  assert.equal(sh(bare, 'rev-parse', `refs/heads/${x.branch}`), x.finished_sha)
+  assert.equal(await notice(a.t.id), undefined, 'the notice goes with the good push')
+  await waitFor('the finished engineer to stop', async () => (await hq.state()).agents.find((g: any) => g.id === a.e.id)?.status === 'exited')
+  r = await hq.api(`tickets/${a.t.id}/push-again`, {}); assert.equal(r.status, 409); assert.match(r.json.error, /has no failed push to try again/)
+
+  // The engineer went on working after the failed push: HQ won't push its newer commits for it (its next open_pr hands them in)
+  fs.writeFileSync(hook, '#!/bin/sh\necho "remote: Permission to e2e/b587p.git denied to hq-e2e-bot." >&2\nexit 1\n', { mode: 0o755 })
+  const b = await finish('Till'); fs.rmSync(hook)
+  fs.writeFileSync(path.join(b.wt, 'more.txt'), 'y\n'); sh(b.wt, 'add', '.'); sh(b.wt, 'commit', '-qm', 'more')
+  r = await hq.api(`tickets/${b.t.id}/push-again`, {}); assert.equal(r.status, 409)
+  assert.match(r.json.error, /has commits after the ones its engineer handed in, so HQ won't push it on its own/)
+  assert.equal(sh(bare, 'for-each-ref', `refs/heads/${b.t.branch}`), ''); assert.equal((await tk(b.t.id)).status, b.t.status)
+  // its next open_pr hands them in, and that good push takes the notice down too
+  const ok = await hq.mcp(b.e.id, 'open_pr', { title: 'Till', body: 'Till.\n\n## Deviations from approved plan\nNone' }); assert.equal(ok.isError, false, ok.text)
+  assert.equal(await notice(b.t.id), undefined)
+  for (const g of [a.e, b.e]) await hq.api(`agents/${g.id}/stop`, {}).catch(() => {})
+})

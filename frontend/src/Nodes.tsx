@@ -170,6 +170,11 @@ export function FixAct({ t, why, base }: { t: any; why?: FixWhy; base: string })
 const StopRunAct = ({ agentId }: { agentId: string }) => <ActBtn primary label="Stop it and tell the engineer" busyLabel="Stopping…"
   run={() => api(`agents/${agentId}/stop-frozen-runs`, {})}
   title="HQ stops the frozen run (the agent is woken when it ends) and tells the agent to run only its own tests, with a time limit: HQ runs the full suite at merge." />
+/** Bug 587: a push that failed when its engineer finished: HQ pushes what the engineer handed in again, and the ticket goes on (backend pushAgain). */
+const PushAgainAct = ({ ticketId }: { ticketId: string }) => <ActBtn primary label="Push again" busyLabel="Pushing…"
+  run={() => api(`tickets/${ticketId}/push-again`, {})}
+  title={"HQ pushes the commit its engineer handed in once more, as HQ's GitHub account, and the ticket goes on as if the first push had worked. Sort out "
+    + 'what the notice says first (the account\'s access, gh\'s login). If it fails again, the notice keeps the latest reason.'} />
 /** Attention items with ✓ (and Show, in the top-bar menu). A merge conflict also gets Fix conflicts, a frozen run Stop it. */
 /** A stop or a question that stays until it's answered: ticking it away would hide a project that's still stopped (Bug 63). Resume, Turn off or Use it clear it. */
 const answerOnly = (kind: string): boolean => /^(auto_stopped|test_cmd_proposed):/.test(kind)
@@ -182,7 +187,9 @@ export function AttentionList({ items, show, s }: { items: any[]; show?: (a: any
   return <div className="flex flex-col gap-1">{items.map((a) => { const go = show?.(a), paused = pausedBy(a, s)
     return <div key={a.id} className="rounded-md border border-zinc-800 bg-zinc-950/60 p-2 text-xs">
     <div className="flex items-start justify-between gap-2"><span className={`min-w-0 break-words font-medium ${goodNews(a.kind) ? 'text-emerald-300' : plainNews(a.kind) ? 'text-sky-300' : 'text-rose-300'}`}>{kindLabel(a.kind)}</span><span className="flex shrink-0 gap-1">
-      {FIX_KINDS.has(a.kind) && a.ticket_id && <FixAct t={{ id: a.ticket_id }} base={ticketBase(s, a.ticket_id)} why={a.kind === 'fix_stalled' ? fixWhy(s.tickets.find((x) => x.id === a.ticket_id)) ?? 'tests' : a.kind === 'look_stalled' ? 'look' : a.kind === 'review_stalled' ? 'review' : a.kind === 'change_stalled' ? 'change' : undefined} />}{a.kind === 'bg_stalled' && a.agent_id && <StopRunAct agentId={a.agent_id} />}{paused && <ResumeRoleAct role={paused} />}{go && <button className="btn-sm" onClick={go}>Show</button>}{!answerOnly(a.kind) && !paused && <ActBtn label="✓" title="Done: hide it" run={() => api(`attention/${a.id}/resolve`, {})} />}</span></div>
+      {FIX_KINDS.has(a.kind) && a.ticket_id && <FixAct t={{ id: a.ticket_id }} base={ticketBase(s, a.ticket_id)} why={a.kind === 'fix_stalled' ? fixWhy(s.tickets.find((x) => x.id === a.ticket_id)) ?? 'tests' : a.kind === 'look_stalled' ? 'look' : a.kind === 'review_stalled' ? 'review' : a.kind === 'change_stalled' ? 'change' : undefined} />}{a.kind === 'bg_stalled' && a.agent_id && <StopRunAct agentId={a.agent_id} />}
+      {a.kind === 'push_failed' && a.ticket_id && <PushAgainAct ticketId={a.ticket_id} />}
+      {paused && <ResumeRoleAct role={paused} />}{go && <button className="btn-sm" onClick={go}>Show</button>}{!answerOnly(a.kind) && !paused && <ActBtn label="✓" title="Done: hide it" run={() => api(`attention/${a.id}/resolve`, {})} />}</span></div>
     <div className="mt-1 break-words text-zinc-400"><Linked text={a.detail} /></div>
     {a.kind === 'download_refused' && <HostActs a={a} s={s} />}
     {a.kind === 'protected_files' && <ProtectedActs a={a} s={s} />}

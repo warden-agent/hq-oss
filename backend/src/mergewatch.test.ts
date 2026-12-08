@@ -8,7 +8,7 @@ import path from 'node:path'
 import { execFileSync } from 'node:child_process'
 
 process.env.HQ_HOME = fs.mkdtempSync(path.join(os.tmpdir(), 'hq-mw-'))
-const { changedSince, closedWords, didWords, finishWords, startWords } = await import('./mergewatch.ts')
+const { changedSince, closedWords, didWords, finishWords, movedOn, startWords } = await import('./mergewatch.ts')
 const front = (f: string) => fs.readFileSync(path.join(import.meta.dirname, '..', '..', 'frontend', 'src', f), 'utf8')
 
 test('startWords: one ticket or several; Resume only while auto mode is on but stopped; the parallel limit when no slot is free', () => {
@@ -85,4 +85,31 @@ test('Bug 441: the closed questions of a ticket merged while its engineer waited
     ' Its engineer was waiting on an answer and has stopped, as its work is in trunk: its question to the user ("Keep both lines?") is closed unanswered.')
   const two = closedWords([...asked, { to_target: 'team', body: 'x'.repeat(300) }], 'user', 'main')
   assert.match(two, /: its question to you \("Keep both lines\?"\) and its question to the team \("x{197}\.\.\."\) are closed unanswered\.$/)
+})
+
+// Bug 587: Push again pushes what the engineer handed in at open_pr only while the ticket is still where that failed push left it.
+test('Bug 587: movedOn lets Push again through only for a ticket still as its failed push left it', () => {
+  const owed = { sha: 'abc', status: 'implementing', prior: null, fixing: null, did: null }
+  const t = { key: 'T-01', status: 'implementing', prior_status: null, fixing: null, finished_sha: 'abc', branch: 'hq/t-01', worktree_path: '/wt' } as any
+  const there = () => true
+  // what it must NOT catch: the ticket as the push left it, a send-back's (resolving, for its tests) and a finished ticket's newer commit pushed again
+  assert.equal(movedOn(t, owed, there), null)
+  assert.equal(movedOn({ ...t, status: 'resolving', fixing: 'tests' }, { ...owed, status: 'resolving', fixing: 'tests' }, there), null)
+  assert.equal(movedOn({ ...t, status: 'pr_ready' }, { ...owed, status: 'pr_ready' }, there), null)
+  // what it catches
+  assert.equal(movedOn({ ...t, status: 'merged' }, owed, there), 'T-01 is merged already.')
+  assert.equal(movedOn({ ...t, status: 'cancelled' }, owed, there), 'T-01 was removed.')
+  assert.match(movedOn(t, null, there)!, /HQ didn't keep which commit T-01's engineer handed in.*call open_pr again/)
+  assert.match(movedOn({ ...t, status: 'awaiting_answer', prior_status: 'implementing' }, owed, there)!, /moved on since its push failed \(it is awaiting answer now\)/)
+  assert.match(movedOn({ ...t, status: 'resolving', fixing: 'tests' }, owed, there)!, /moved on/) // sent back since
+  assert.match(movedOn({ ...t, finished_sha: 'def' }, owed, there)!, /moved on/) // a newer open_pr
+  assert.equal(movedOn(t, owed, () => false), "T-01's worktree is gone, so HQ won't push it.")
+  assert.equal(movedOn({ ...t, worktree_path: null }, owed, there), "T-01's worktree is gone, so HQ won't push it.")
+})
+
+test('Bug 587: the push_failed notice has Push again, and it calls the route the backend answers', () => {
+  const nodes = front('Nodes.tsx'), ui = fs.readFileSync(path.join(import.meta.dirname, 'ui.ts'), 'utf8')
+  assert.match(nodes, /a\.kind === 'push_failed' && a\.ticket_id && <PushAgainAct ticketId=\{a\.ticket_id\} \/>/)
+  assert.match(nodes, /label="Push again"[\s\S]{0,120}api\(`tickets\/\$\{ticketId\}\/push-again`, \{\}\)/)
+  assert.match(ui, /r2 === 'push-again' && req\.method === 'POST'[\s\S]{0,80}await pushAgain\(r1\)/)
 })

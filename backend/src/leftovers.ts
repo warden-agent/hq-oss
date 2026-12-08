@@ -7,7 +7,6 @@
 // 70 ms on a busy Mac. Bug 100: after a command ends, the look is narrowed to what can be that command's (see rootsToAsk).
 import fs from 'node:fs'
 import path from 'node:path'
-import { execFile } from 'node:child_process'
 import { RUN_MARK, parseRunMark, runMark } from './apprun.ts'
 import { bashLimitMs, PATHS } from './config.ts'
 import { q } from './db.ts'
@@ -16,7 +15,7 @@ import { beat } from './beats.ts'
 import { attention, resolveKind } from './attention.ts'
 import { AGENT_TMP } from './config.ts'
 import { repos } from './records.ts'
-import { cwdsOf, noTty, parsePs, PS, psEnv, zombie, type Proc } from './procs.ts'
+import { cwdsOf, noTty, parsePs, PS, psEnv, runTool, zombie, type Proc } from './procs.ts'
 import { runsOf } from './bgruns.ts'
 import { testRunDirs } from './testrun.ts'
 import { real, sleep } from './util.ts'
@@ -69,30 +68,28 @@ export function leftoverGroups(procs: Proc[], cwds: Map<number, string>, dirs: H
   return groups.map((g) => { const pids = live.filter((p) => p.pgid === g).map((p) => p.pid); return { pgid: g, pids, folder: left.get(pids[0]!)! } })
 }
 
-type Ran = { ok: boolean; out: string; missing: boolean }
-const exec = (cmd: string, args: string[], env?: NodeJS.ProcessEnv): Promise<Ran> => new Promise((resolve) => execFile(cmd, args, { maxBuffer: 16 * 1024 * 1024, env }, (err, stdout) =>
-  resolve({ ok: !err, out: String(stdout ?? ''), missing: (err as NodeJS.ErrnoException | null)?.code === 'ENOENT' }))) // lsof exits 1 when a pid is gone
+const exec = runTool // Bug 584: with a time limit; lsof exits 1 when a pid is gone
 /** The orphans whose working folder a look asks lsof for: no terminal, parent gone. `since` (a narrowed look, Bug 100): only
  *  those that began after a command did (less ps's slack), the only ones that command can have left. Most of the time none. */
 export function rootsToAsk(procs: Proc[], since?: number): number[] {
   return procs.filter((p) => p.ppid === 1 && noTty(p) && !zombie(p) && (since === undefined || p.start >= since - SLACK_MS)).map((p) => p.pid)
 }
 /** This user's processes, from one ps. */
-export async function readPs(): Promise<{ procs: Proc[]; missing: boolean }> {
+export async function readPs(): Promise<{ procs: Proc[]; missing: boolean; cant: string | null }> {
   const ps = await exec('ps', ['-axo', PS], psEnv()), uid = process.getuid?.() ?? -1
-  return { procs: parsePs(ps.out).filter((p) => p.uid === uid), missing: ps.missing }
+  return { procs: parsePs(ps.out).filter((p) => p.uid === uid), missing: ps.missing, cant: ps.cant }
 }
 /** This user's processes, and the working folders of those that could be leftovers. Null: HQ can't look. HQ's own folder is
  *  asked for too: an lsof that doesn't give it isn't working, and every look would quietly find nothing. A narrowed look
  *  (`since`) with no orphan to ask about doesn't run lsof at all, and leaves raising the alert to the full look. */
 async function look(since?: number): Promise<{ procs: Proc[]; cwds: Map<number, string> } | null> {
   const narrow = since !== undefined, cant = (why: string) => { if (!narrow) cantCheck(why); return null }
-  const { procs, missing } = await readPs()
-  if (!procs.length) return cant(missing ? "`ps` isn't installed" : '`ps` listed no programs')
+  const { procs, missing, cant: slow } = await readPs()
+  if (!procs.length) return cant(missing ? "`ps` isn't installed" : slow ? `\`ps\` ${slow}` : '`ps` listed no programs')
   const roots = rootsToAsk(procs, since); if (narrow && !roots.length) return { procs, cwds: new Map() }
   const lsof = await exec('lsof', ['-a', '-d', 'cwd', '-p', [...roots, process.pid].join(','), '-Fpn'])
   const cwds = cwdsOf(lsof.out)
-  if (!cwds.has(process.pid)) return cant(lsof.missing ? "`lsof` isn't installed (on Linux: `sudo apt install lsof`)" : "`lsof` didn't answer")
+  if (!cwds.has(process.pid)) return cant(lsof.missing ? "`lsof` isn't installed (on Linux: `sudo apt install lsof`)" : `\`lsof\` ${lsof.cant ?? "didn't answer"}`)
   return { procs, cwds }
 }
 const CANT = 'leftovers_cant_check', STUCK = 'leftovers_stuck'

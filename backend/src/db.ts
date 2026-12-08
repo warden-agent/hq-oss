@@ -257,6 +257,16 @@ UPDATE repos SET clear_tpm_was_on = 1 WHERE clearing_at IS NOT NULL AND EXISTS (
 UPDATE repos SET last_merge_test = (SELECT json_object('key', t.key, 'test', json_extract(t.merge_test, '$.test'), 'counts', json(json_extract(t.merge_test, '$.counts')),
   'at', json_extract(t.merge_test, '$.at')) FROM tickets t JOIN features f ON f.id = t.feature_id WHERE f.repo_id = repos.id AND t.status = 'merged'
   AND json_valid(t.merge_test) AND json_extract(t.merge_test, '$.ran') = 'pass' ORDER BY json_extract(t.merge_test, '$.at') DESC LIMIT 1);`,
+// Migration 53 (Bug 579): a message to the whole team is one row (to_id NULL), out of every queue, plus a copy for each teammate (to_id: that agent;
+// team_of: the team row), which is handed out, acked and retried on its own (delivery.ts sendMessage). Before, the first agent to take the one row
+// took it from everyone. Team rows nobody had taken yet get their copies now: the project's TPM and its running engineers who hear them.
+`ALTER TABLE messages ADD COLUMN team_of TEXT;
+INSERT INTO messages(id, repo_id, feature_id, channel, from_id, to_id, reason, in_reply_to, body, created_at, team_of)
+  SELECT m.id || '-' || a.id, m.repo_id, m.feature_id, 'team', m.from_id, a.id, m.reason, m.in_reply_to, m.body, m.created_at, m.id
+  FROM messages m JOIN agents a ON a.repo_id = m.repo_id AND a.id != m.from_id
+  WHERE m.channel = 'team' AND m.to_id IS NULL AND m.delivered_at IS NULL AND (a.id = (SELECT tpm_agent_id FROM repos r WHERE r.id = m.repo_id)
+    OR (a.role = 'engineer' AND a.status != 'exited' AND (m.feature_id IS NULL OR a.feature_id = m.feature_id)));
+UPDATE messages SET delivered_at = created_at, delivery_method = 'team' WHERE channel = 'team' AND to_id IS NULL AND delivered_at IS NULL;`,
 ]
 
 /** Applies the migrations not applied yet, up to `until` (all of them by default; tests replay one on its own). */

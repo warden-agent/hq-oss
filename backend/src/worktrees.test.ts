@@ -6,7 +6,8 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { execFileSync, spawn } from 'node:child_process'
-import { claudeLockPid, claudeRunning, copyPackages, copyTree, excludeHqFolders, excludeLeftovers, listWorktrees, removeMerged, seedPackages, unlockStale } from './worktrees.ts'
+import { claudeLockPid, claudeRunning, copyPackages, copyTree, deleteWorktree, excludeHqFolders, excludeLeftovers, listWorktrees, removeMerged, seedPackages, unlockStale }
+  from './worktrees.ts'
 
 const sh = (cwd: string, ...args: string[]): string => execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', '-c', 'core.hooksPath=/dev/null', ...args], { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim()
 const DEAD = 999_999 // above macOS's pid limit: never running
@@ -197,4 +198,61 @@ test('excludeHqFolders (Bug 486): HQ\'s own folders, the UI tester\'s host\'s am
   fs.writeFileSync(path.join(wt('T-1'), 'hq-uitest.json'), '{}') // a name like it is the project's own
   assert.equal(sh(dir, 'status', '--porcelain', '--untracked-files=all'), '')
   assert.equal(sh(wt('T-1'), 'status', '--porcelain', '--untracked-files=all'), '?? hq-uitest.json')
+})
+
+test('deleteWorktree (Bug 580): removes the folder and git\'s record of it, a locked one too; the branch stays and can have a worktree again', async () => {
+  const { dir, wt } = repo('T-1', 'T-2')
+  fs.mkdirSync(path.join(wt('T-1'), 'src', 'deep'), { recursive: true }); fs.writeFileSync(path.join(wt('T-1'), 'src', 'deep', 'x.txt'), 'x')
+  fs.mkdirSync(path.join(wt('T-1'), 'node_modules', 'p'), { recursive: true }); fs.writeFileSync(path.join(wt('T-1'), 'node_modules', 'p', 'i.js'), '')
+  fs.writeFileSync(path.join(wt('T-1'), 'notes.txt'), 'not committed') // a forced removal: changes go too
+  sh(dir, 'worktree', 'lock', '--reason', lockText('T-1', DEAD), wt('T-1'))
+  await deleteWorktree(dir, wt('T-1'), { registered: true })
+  assert.equal(fs.existsSync(wt('T-1')), false)
+  assert.deepEqual((await listWorktrees(dir)).map((w) => w.path), [wt('T-2')]) // pruned from git's list; the other stays
+  assert.match(sh(dir, 'branch', '--list', 'hq/f/T-1'), /hq\/f\/T-1/)
+  sh(dir, 'worktree', 'add', '-q', wt('T-1'), 'hq/f/T-1') // the branch isn't held by a stale record
+  await deleteWorktree(dir, wt('T-1'), { registered: true, clean: true }) // clean: nothing to lose
+  assert.equal(fs.existsSync(wt('T-1')), false)
+  await deleteWorktree(dir, wt('T-9')) // already gone: nothing to do
+})
+
+test('deleteWorktree (Bug 580): git\'s refusals callers count on are kept, and a link at the worktree goes without what it leads to', async () => {
+  const { dir, wt } = repo('T-1')
+  const keep = path.join(dir, 'a.txt'), refused = (p: Promise<void>, re: RegExp) => assert.rejects(p, re)
+  await refused(deleteWorktree(dir, dir), /isn't a folder in the repo's .claude\/worktrees/) // the main checkout
+  await refused(deleteWorktree(dir, path.join(wt('T-1'), 'sub')), /isn't a folder in the repo's .claude\/worktrees/)
+  assert.equal(fs.existsSync(keep), true)
+  fs.mkdirSync(wt('LOOSE')); fs.writeFileSync(path.join(wt('LOOSE'), 'mine.txt'), 'kept') // a folder git doesn't know
+  await refused(deleteWorktree(dir, wt('LOOSE'), { registered: true }), /git doesn't list it as a worktree/)
+  assert.equal(fs.existsSync(path.join(wt('LOOSE'), 'mine.txt')), true)
+  fs.writeFileSync(path.join(wt('T-1'), 'new.txt'), 'untracked')
+  await refused(deleteWorktree(dir, wt('T-1'), { registered: true, clean: true }), /uncommitted changes or untracked files/)
+  assert.equal(fs.existsSync(path.join(wt('T-1'), 'new.txt')), true)
+  const elsewhere = fs.mkdtempSync(path.join(os.tmpdir(), 'hq-wt-dummy-')); fs.writeFileSync(path.join(elsewhere, 'f.txt'), 'dummy')
+  fs.symlinkSync(elsewhere, wt('LINK')) // Bug 509: a checkout swapped for a link
+  await deleteWorktree(dir, wt('LINK'))
+  assert.equal(fs.existsSync(wt('LINK')), false); assert.equal(fs.readFileSync(path.join(elsewhere, 'f.txt'), 'utf8'), 'dummy')
+})
+
+test('deleteWorktree (Bug 580): a program swapping folders of the worktree for links as it goes never gets a file outside it deleted', async () => {
+  const { dir } = repo(), dummy = fs.mkdtempSync(path.join(os.tmpdir(), 'hq-wt-dummy-')), FILES = 40, DIRS = 12
+  for (let k = 0; k < FILES; k++) fs.writeFileSync(path.join(dummy, `f${k}`), 'dummy')
+  // swaps each folder for a link to the dummy and back, as fast as it can; says "go" once it has started
+  const racer = `const fs = require('fs'), p = require('path'); const [wt, dummy, n] = process.argv.slice(1); let said = false
+    for (;;) { for (let i = 0; i < Number(n); i++) { const a = p.join(wt, 'd' + i)
+      try { fs.renameSync(a, a + '.x'); fs.symlinkSync(dummy, a); fs.unlinkSync(a); fs.renameSync(a + '.x', a) } catch {} }
+      if (!said) { said = true; process.stdout.write('go\\n') } }`
+  for (let round = 0; round < 40; round++) {
+    const wt = path.join(dir, '.claude', 'worktrees', `R-${round}`); sh(dir, 'worktree', 'add', '-q', '--detach', wt)
+    for (let i = 0; i < DIRS; i++) { fs.mkdirSync(path.join(wt, `d${i}`)); for (let k = 0; k < 20; k++) fs.writeFileSync(path.join(wt, `d${i}`, `f${k}`), 'x') }
+    const r = spawn(process.execPath, ['-e', racer, wt, dummy, String(DIRS)], { stdio: ['ignore', 'pipe', 'ignore'] })
+    const gone = new Promise((resolve) => r.once('exit', resolve))
+    try {
+      await new Promise((resolve, reject) => { r.stdout!.once('data', resolve); r.once('exit', () => reject(new Error('the racer ended'))) })
+      await deleteWorktree(dir, wt)
+    } finally { r.kill('SIGKILL'); await gone }
+    assert.equal(fs.readdirSync(dummy).length, FILES, `round ${round}: a file outside the worktree was deleted`)
+    assert.equal(fs.existsSync(wt), false, `round ${round}: the worktree is still there`)
+  }
+  assert.deepEqual(await listWorktrees(dir), [])
 })

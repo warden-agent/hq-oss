@@ -39,9 +39,9 @@ const bearer = () => { if (!token) try { token = fs.readFileSync(tokenFile, 'utf
 let protocol = '' // the version agreed at initialize, sent with every later message as an HTTP client would
 
 let warned = false
-/** One POST of one message. `refused`: nothing was listening, so the backend never saw it, or what listens there couldn't prove it is HQ (Bug 491: said
- *  once on stderr), so it got nothing. `lost`: it got there, and the answer never came back whole. Otherwise the status and the messages the backend sent
- *  back (plain JSON, or one per event). */
+/** One POST of one message. `refused`: nothing was listening, or HQ was too busy to take the connection (a 503: Bug 590), so the backend never saw it,
+ *  or what listens there couldn't prove it is HQ (Bug 491: said once on stderr), so it got nothing. `lost`: it got there, and the answer never came back
+ *  whole. Otherwise the status and the messages the backend sent back (plain JSON, or one per event). */
 async function post(msg, waited = 0, started = () => {}, cancelled = () => false) {
   const who = await whoIsThere(url, 'mcp', tokenFile)
   if (who === 'other' && !warned) { warned = true; log('something other than HQ answers on its port; holding calls until HQ is back') }
@@ -58,6 +58,7 @@ function send(msg, waited, started) {
       res.on('data', (c) => chunks.push(c)); res.on('error', () => {})
       res.on('end', () => {
         whole = true
+        if (res.statusCode === 503) return resolve({ refused: true }) // Bug 590: HQ's connection cap turned it away before reading it: held, sent again
         const text = Buffer.concat(chunks).toString('utf8'), type = String(res.headers['content-type'] ?? '')
         const events = () => text.split(/\r?\n\r?\n/).map((e) => e.split(/\r?\n/).filter((l) => l.startsWith('data:')).map((l) => l.slice(5).trimStart()).join('\n'))
         const messages = (type.includes('text/event-stream') ? events().flatMap(json) : json(text)).filter((x) => x && typeof x === 'object')

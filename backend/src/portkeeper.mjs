@@ -6,27 +6,45 @@
 // drops the connection, which callers already take as "HQ is away" (as they took a port nothing listened on). It costs a hook about 0.03 ms.
 // The backend starts it (keeper.ts) and finds it again at its next start by the state file this writes. It ends when told to (SIGTERM), or when
 // nothing is left that could send a hook: no backend answers and no agent's tmux session is left that still holds a token.
-// Plain Node with no imports from HQ: it runs with the backend's node, on its own, outside the backend's tmux session.
+// Bug 590: it holds at most AGENT_CONN_CAP connections at once, on both addresses together (conncap.mjs); past that one is answered 503 in plain words
+// and closed, before anything is handed to the backend. A connection that sends nothing is closed after IDLE_MS, and one the backend has closed is
+// closed in full HALF_OPEN_MS later, whether or not its caller closes its side.
+// Plain Node with no imports from HQ but conncap.mjs (keeper.ts keeperVersion counts both): it runs with the backend's node, on its own, outside the
+// backend's tmux session.
 // Usage: node portkeeper.mjs <port> <backend socket> <state file> <version> <tmux socket> <agents folder> [check ms]
 import { execFile } from 'node:child_process'
 import fs from 'node:fs'
 import net from 'node:net'
 import path from 'node:path'
+import { AGENT_CONN_CAP, capConnections, IDLE_MS } from './conncap.mjs'
 
 /** The exit code when the port is taken (ports.ts PORT_TAKEN_EXIT): the backend then stops and names who holds it. */
 export const TAKEN = 3
 /** How a connection's bytes go to the backend: both ways, each side's end passed on as an end (half-open, so a caller that ends its side first
  *  still gets the whole answer). An error on either side, or no backend to connect to, drops both. */
-export function relay(client, sock) {
+export function relay(client, sock, halfOpenMs = HALF_OPEN_MS) {
   const up = net.connect({ path: sock, allowHalfOpen: true })
   const drop = () => { client.destroy(); up.destroy() }
   client.on('error', drop); up.on('error', drop)
-  client.on('close', () => up.destroy()); up.on('close', () => client.end()) // what the backend wrote still goes out first
+  // Bug 590: once the backend has ended its side, a caller that keeps its own open is closed halfOpenMs later (it has had the whole answer by then)
+  let timer = null
+  const later = () => { if (!timer) { timer = setTimeout(drop, halfOpenMs); timer.unref?.() } }
+  client.on('close', () => { clearTimeout(timer); up.destroy() })
+  up.on('end', later); up.on('close', () => { client.end(); later() }) // what the backend wrote still goes out first
   client.setNoDelay(true)
   client.pipe(up); up.pipe(client)
 }
-/** A server whose connections go to the backend's socket. */
-const keeperServer = (sock) => net.createServer({ allowHalfOpen: true }, (c) => relay(c, sock))
+/** Bug 590: how long a connection whose backend side has closed may stay open from its caller's side: time enough to read the last of an answer. */
+const HALF_OPEN_MS = 10_000
+/** The keeper's server: its connections go to the backend's socket, at most AGENT_CONN_CAP at once (Bug 590). Its ::1 server hands it the connections
+ *  made there, so one cap counts both addresses. */
+export function keeperServer(sock, o = {}) {
+  const srv = net.createServer({ allowHalfOpen: true }, (c) => relay(c, sock, o.halfOpenMs))
+  const cap = o.cap ?? AGENT_CONN_CAP
+  capConnections(srv, { perSource: cap, total: cap, idleMs: o.idleMs ?? IDLE_MS,
+    why: `HQ's hooks port refuses more than ${cap} connections at once; this one was closed. Try again shortly.` })
+  return srv
+}
 /** Whether a backend accepts on `sock` now. */
 export const backendThere = (sock) => new Promise((resolve) => {
   const c = net.connect(sock); c.once('connect', () => { c.destroy(); resolve(true) }); c.once('error', () => resolve(false))
@@ -62,9 +80,12 @@ const NO_SUCH_ADDRESS = new Set(['EADDRNOTAVAIL', 'EAFNOSUPPORT', 'EPROTONOSUPPO
 export async function main(argv) {
   const [portArg, sock, stateFile, version, tmuxSock, agentsDir, checkArg = '15000'] = argv
   const port = Number(portArg), checkMs = Math.max(50, Number(checkArg) || 15_000)
-  const v4 = await listenOn(keeperServer(sock), port, '127.0.0.1')
+  // tests only: a smaller cap and time limits, so they can be reached
+  const tune = (k) => { const v = Number(process.env[k]); return Number.isInteger(v) && v > 0 ? v : undefined }
+  const srv = keeperServer(sock, { cap: tune('HQ_KEEPER_CONN_CAP'), idleMs: tune('HQ_KEEPER_IDLE_MS'), halfOpenMs: tune('HQ_KEEPER_HALF_OPEN_MS') })
+  const v4 = await listenOn(srv, port, '127.0.0.1')
   if (typeof v4 === 'string') { process.stderr.write(`hooks keeper: can't listen on 127.0.0.1:${port}: ${v4}\n`); process.exit(v4 === 'EADDRINUSE' ? TAKEN : 1) }
-  const v6 = await listenOn(keeperServer(sock), port, '::1')
+  const v6 = await listenOn(net.createServer({ allowHalfOpen: true }, (c) => { srv.emit('connection', c) }), port, '::1')
   if (typeof v6 === 'string' && !NO_SUCH_ADDRESS.has(v6)) {
     process.stderr.write(`hooks keeper: can't listen on [::1]:${port}: ${v6}\n`); process.exit(v6 === 'EADDRINUSE' ? TAKEN : 1)
   }

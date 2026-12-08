@@ -29,7 +29,7 @@ import { backBy, backWords, changeText, clearConflict, clearStalled, fixConflict
   sentBack, testsFailed, whoMergedFirst } from './conflicts.ts'
 import { conflictsWith } from './localmerge.ts'
 import * as tmux from './tmux.ts'
-import { excludeHqFolders, seedPackages } from './worktrees.ts'
+import { deleteWorktree, excludeHqFolders, seedPackages } from './worktrees.ts'
 import type { Failed } from './testrun.ts'
 import { sweepNow } from './leftovers.ts'
 import { actionOf, closeAsks, openAsks } from './asks.ts'
@@ -169,7 +169,7 @@ async function startEngineer(t: Ticket, opts: { synced?: boolean; quiet?: boolea
       const dirty = await git(wtPath, 'status', '--porcelain').catch(() => 'unknown')
       if (dirty) throw new Error(`worktree ${wtPath} is on branch ${cur} with uncommitted work; remove it manually`)
       await sweepNow() // Bug 75
-      await git(repo.path, 'worktree', 'unlock', wtPath).catch(() => {}); await git(repo.path, 'worktree', 'remove', '--force', wtPath); await git(repo.path, 'worktree', 'prune').catch(() => {})
+      await deleteWorktree(repo.path, wtPath, { registered: true }) // Bug 580: git's refusal of a folder that isn't a worktree is kept
       emit({ agentId: null, source: 'system', kind: 'worktree.replaced', payload: { path: wtPath, was: cur, branch } })
     }
   }

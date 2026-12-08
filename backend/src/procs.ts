@@ -5,8 +5,43 @@ import os from 'node:os'
 import path from 'node:path'
 import { real, sleep } from './util.ts'
 
-const out = (cmd: string, args: string[]): Promise<string> =>
-  new Promise((resolve) => execFile(cmd, args, { maxBuffer: 16 * 1024 * 1024 }, (_err, stdout) => resolve(String(stdout ?? '')))) // lsof exits 1 when nothing matches
+/** Bug 584: how long HQ waits for one `ps` or `lsof` (`HQ_PROCS_LIMIT_MS`, else 10 s). lsof can hang on a network mount that stopped answering, and ps
+ *  takes seconds on a busy Mac; nothing HQ does with either may wait for ever. */
+export const toolLimitMs = (): number => { const v = Number(process.env.HQ_PROCS_LIMIT_MS); return v > 0 && Number.isFinite(v) ? v : 10_000 }
+/** What one ps or lsof gave. `ok`: it exited 0 (lsof exits 1 when nothing matches, ps when a pid is gone). `cant`: why its output can't be read
+ *  (it didn't answer in time, or gave more than HQ reads), and `out` is then empty: a cut-off listing would read as "those programs are gone". */
+export type Ran = { ok: boolean; out: string; missing: boolean; cant: string | null }
+/** Bug 584: runs ps or lsof with a time limit. It resolves when the limit is up even if the program never ends (one stuck in the kernel on a hung mount
+ *  can't be killed, and a child it left can keep its output open), and that program is then left to end by itself: killed, and its output let go. */
+export function runTool(cmd: string, args: string[], env?: NodeJS.ProcessEnv): Promise<Ran> {
+  return new Promise((resolve) => {
+    let over = false; const ms = toolLimitMs()
+    const end = (r: Ran) => { if (over) return; over = true; clearTimeout(limit); resolve(r) }
+    const child = execFile(cmd, args, { maxBuffer: 64 * 1024 * 1024, killSignal: 'SIGKILL', ...(env ? { env } : {}) }, (err, stdout) => {
+      const code = (err as NodeJS.ErrnoException | null)?.code
+      if (code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER') return end({ ok: false, out: '', missing: false, cant: 'gave more output than HQ reads' })
+      end({ ok: !err, out: String(stdout ?? ''), missing: code === 'ENOENT', cant: null })
+    })
+    const limit = setTimeout(() => {
+      try { child.kill('SIGKILL') } catch { /* gone */ }
+      child.stdout?.destroy(); child.stderr?.destroy(); child.unref()
+      end({ ok: false, out: '', missing: false, cant: `didn't answer within ${ms >= 1000 ? `${Math.round(ms / 1000)} s` : `${ms} ms`}` })
+    }, ms)
+  })
+}
+/** Bug 584: HQ couldn't tell what ps or lsof would have said. Never read as "nothing there" (nobody holds the port, the process is gone): each caller
+ *  decides what is safe when it can't tell. */
+export class CantTell extends Error {
+  readonly cmd: string; readonly why: string
+  constructor(cmd: string, why: string) {
+    super(`HQ couldn't check which programs are running: \`${cmd}\` ${why}. Try again.`); this.name = 'CantTell'; this.cmd = cmd; this.why = why
+  }
+}
+/** ps or lsof's output; throws CantTell when it couldn't be read. */
+const out = async (cmd: string, args: string[], env?: NodeJS.ProcessEnv): Promise<string> => {
+  const r = await runTool(cmd, args, env); if (r.cant) throw new CantTell(cmd, r.cant)
+  return r.out
+}
 
 /** lsof's program name for people: on Linux it gives node's thread name. */
 const program = (c: string): string => c.replace(/-MainThread$/, '')
@@ -158,9 +193,7 @@ export const parsePs = (s: string, now = Date.now()): Proc[] => s.split('\n').ma
   .map(([pid, ppid, pgid, uid, tty, stat, ...began]) => { const ms = lstartMs(began)
     return { pid: Number(pid), ppid: Number(ppid), pgid: Number(pgid), uid: Number(uid), tty: tty!, stat: stat!, start: Number.isFinite(ms) ? ms : now } })
 /** Every process, from one ps with the fields of PS. */
-export const allProcs = async (): Promise<Proc[]> => parsePs(await outEnv('ps', ['-axo', PS], psEnv()))
-const outEnv = (cmd: string, args: string[], env: NodeJS.ProcessEnv): Promise<string> =>
-  new Promise((resolve) => execFile(cmd, args, { maxBuffer: 16 * 1024 * 1024, env }, (_err, stdout) => resolve(String(stdout ?? ''))))
+export const allProcs = async (): Promise<Proc[]> => parsePs(await out('ps', ['-axo', PS], psEnv()))
 export const noTty = (p: Pick<Proc, 'tty'>): boolean => /^\?+$/.test(p.tty) // macOS shows ??, Linux ?
 export const zombie = (p: Pick<Proc, 'stat'>): boolean => p.stat.startsWith('Z')
 type Seen = Pick<Proc, 'pid' | 'pgid' | 'start'>
@@ -201,7 +234,7 @@ export async function killUnder(dir: string, spare: number[] = []): Promise<numb
   for (const g of groups) { try { process.kill(-g, 'SIGTERM') } catch { /* gone */ } }
   if (groups.length) {
     await sleep(2000)
-    const now = await allProcs()
+    const now = await allProcs().catch(() => []) // Bug 584: a ps that couldn't tell kills nothing more (a group's number may be someone else's by now)
     for (const g of groups) if (sameGroup(g, procs, now)) { try { process.kill(-g, 'SIGKILL') } catch { /* stopped */ } }
   }
   return groups
@@ -231,7 +264,8 @@ export async function endMarked(mark: string): Promise<number> {
   if (process.platform !== 'darwin') return 0
   const uid = process.getuid?.() ?? -1; let ended = 0
   for (let round = 0; round < 5; round++) {
-    const pids = markedIn(await psOut(MARK_PS), uid, (_b, m) => m === mark); if (!pids.length) break
+    const look = await runTool('ps', MARK_PS); if (look.cant) break // Bug 584: ends what it could; the next sweep (start-up, exit) looks again
+    const pids = markedIn(look.out, uid, (_b, m) => m === mark); if (!pids.length) break
     killAll(pids); ended += pids.length
   }
   return ended
@@ -241,9 +275,8 @@ const pidAlive = (pid: number): boolean => { try { process.kill(pid, 0); return 
  *  mid-run never got to end them. Synchronous (it runs in the exit handler). How many it ended. */
 export function sweepMarked(o: { all?: boolean } = {}): number {
   if (process.platform !== 'darwin') return 0
-  let listing = ''; try { listing = execFileSync('ps', MARK_PS, { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 }) } catch { return 0 }
+  let listing = '' // Bug 584: a ps that takes too long is killed, and nothing is ended (it runs at start-up and in the exit handler)
+  try { listing = execFileSync('ps', MARK_PS, { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024, timeout: toolLimitMs(), killSignal: 'SIGKILL' }) } catch { return 0 }
   const pids = markedIn(listing, process.getuid?.() ?? -1, (b) => (o.all && b === process.pid) || (b !== process.pid && !pidAlive(b)))
   killAll(pids); return pids.length
 }
-const psOut = (args: string[]): Promise<string> =>
-  new Promise((resolve) => execFile('ps', args, { maxBuffer: 64 * 1024 * 1024 }, (_err, stdout) => resolve(String(stdout ?? ''))))

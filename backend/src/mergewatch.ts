@@ -15,7 +15,8 @@ import { backWords, mergeStep, clearConflict, clearStalled, fixButton, fixWords,
   whoMergedFirst } from './conflicts.ts'
 import { getAgent, stopAgent, type Agent } from './agents.ts'
 import { displayName, dropOldQuestions, openQuestions, sendMessage, type QuestionView } from './delivery.ts'
-import { autoGoing, getFeature, getRepo, getTicket, keepCheck, sweepNotices, setTicket, ticketForAgent, tickets, usesGithub, type Feature, type MergeTest, type Repo, type Ticket, liveTpm,
+import { autoGoing, getFeature, getRepo, getTicket, keepCheck, sweepNotices, setTicket, ticketForAgent, tickets, usesGithub, type Feature, type Fixing, type MergeTest, type Repo,
+  type Ticket, liveTpm,
   closedWhy, hqMoves } from './records.ts'
 import { countWords, took } from './testcounts.ts'
 import { keepLastMerge } from './lastmerge.ts'
@@ -47,6 +48,12 @@ export async function mergedPart(repoPath: string, base: string, t: { key: strin
  *  ones HQ can't push to: the ticket waits for the user's "Merge into main" (mergeTicket). Either way HQ notices the merge (checkMerges). Waiting for a merge isn't an alert: the
  *  box and the ⚠ menu show it until it's merged. */
 export async function finishTicket(agent: Agent, title: string, body: string, named?: ProofEntry[], mapUnchanged = false): Promise<string> {
+  const t0 = ticketForAgent(agent); if (!t0) throw new Error('no ticket bound')
+  // Bug 587: one finish of a ticket at a time: an open_pr waits for the user's Push again under way, then finds the ticket as that left it
+  for (let w = finishing.get(t0.id); w; w = finishing.get(t0.id)) await w.catch(() => {})
+  return hold(t0.id, finishNow(agent, title, body, named, mapUnchanged))
+}
+async function finishNow(agent: Agent, title: string, body: string, named: ProofEntry[] | undefined, mapUnchanged: boolean): Promise<string> {
   const t = ticketForAgent(agent); if (!t || !t.branch || !t.worktree_path) throw new Error('no ticket bound')
   const f = getFeature(t.feature_id)!; const repo = getRepo(f.repo_id)!
   const sha = await git(repo.path, 'rev-parse', '--verify', '--quiet', `refs/heads/${t.branch}^{commit}`).catch(() => '') // what this open_pr hands over (Bug 143)
@@ -86,6 +93,30 @@ export async function finishTicket(agent: Agent, title: string, body: string, na
     markUnchanged(cur, f.repo_id)
   }
   setTicket(t.id, { proof: JSON.stringify(checked.proof), finished_sha: sha || null })
+  const done = doneOf(agent.id, t, f, repo, base, sha, did)
+  clearConflict(t.id); clearStalled(t.id)
+  run('INSERT INTO docs(scope, key, text, updated_at) VALUES (?,?,?,?) ON CONFLICT(scope, key) DO UPDATE SET text = excluded.text, updated_at = excluded.updated_at',
+    `ticket:${t.id}`, 'pr', `# ${title}\n\n${body}`, now())
+  if (!slug) return landFinished(done, false)
+  // Bug 546: the commit its protected-files check read, not the branch as it is by now: a commit that lands meanwhile waits for the next check
+  try { await pushBranch(repo.path, slug, t.branch, { ...ghOpts(`push ${t.branch}`), sha: sha || undefined }) } catch (e) {
+    // Bug 587: what the user's Push again needs: the commit handed in, and the ticket as it was, to tell whether it has moved on since
+    const now0 = getTicket(t.id) ?? t
+    keepOwed(t.id, { sha, status: now0.status, prior: now0.prior_status, fixing: now0.fixing, did })
+    attention('push_failed', `${t.key}: ${(e as Error).message}`, { agentId: agent.id, ticketId: t.id })
+    throw new Error(`HQ could not push ${t.branch}: ${(e as Error).message}. The user has been told: HQ pushes it again at their word (and you are stopped then), or `
+      + 'they message you. Stop and wait.')
+  }
+  return landFinished(done, true)
+}
+/** A finished ticket on its way to pr_ready: who finished it, and how HQ words it (Bug 373: why it had gone back, what its engineer did). */
+type Done = { agentId: string | null; t: Ticket; f: Feature; repo: Repo; base: { name: string; ref: string }; files: { files?: string[]; more?: number }
+  why: { tests: boolean; changed: boolean; fixed: boolean; again?: { back: string; did: string } }; keepBack: () => void }
+/** `t` as read before anything was saved for this finish; `sha`: the commit handed in; `did`: what its engineer changed since HQ's check (changedSince). */
+function doneOf(agentId: string | null, t: Ticket, f: Feature, repo: Repo, base: { name: string; ref: string }, sha: string,
+  did: { files: string[]; more: number } | null): Done {
+  const fixed = sentBack(t)
+  const tests = fixed && forTests(t.fixing) // it went back for its tests, not conflicts (Bug 84)
   const changed = fixed && t.fixing === 'changes' // or for a spec the TPM changed after it was finished
   // Bug 373: the TPM hears why it had gone back and what its engineer did about it (the files, and what it wrote in its handoff log meanwhile), not "fixed
   // its tests": HQ can't know that, and here nothing had failed. The user's check that sent it keeps the same on the ticket (hqcheckrules.ts CheckBack),
@@ -96,36 +127,32 @@ export async function finishTicket(agent: Agent, title: string, body: string, na
     keepCheck(t.id, { ...sent, back: { at: now(), sha: sha || null, files: did?.files ?? [], ...(did?.more ? { more: did.more } : {}), note: clip(note, 2000) } })
   }
   const files = tests && did ? { files: did.files, more: did.more } : {} // for the Events tab
-  const why = { tests, changed, fixed, again: back }
-  clearConflict(t.id); clearStalled(t.id)
-  run('INSERT INTO docs(scope, key, text, updated_at) VALUES (?,?,?,?) ON CONFLICT(scope, key) DO UPDATE SET text = excluded.text, updated_at = excluded.updated_at',
-    `ticket:${t.id}`, 'pr', `# ${title}\n\n${body}`, now())
-  if (!slug) {
-    setTicket(t.id, { status: 'pr_ready', pr_url: null, pr_state: 'local', prior_status: null, fixing: null }); keepBack()
-    emit({ agentId: agent.id, source: 'system', kind: 'ticket.pr_ready', payload: { ticket: t.id, key: t.key, branch: t.branch, pushed: false, fixed, ...files } })
-    const w = finishWords(getRepo(repo.id) ?? repo, getTicket(t.id) ?? t, { ...why, base: repo.default_branch, pushed: false, plans: planWords(getTicket(t.id) ?? t, repo.id) })
-    if (w.notice) attention('conflicts_fixed', w.notice, { agentId: agent.id, ticketId: t.id })
-    tellTpm(f, w.tpm)
-    bus.emit('slot.freed') // its parallel slot is free now (listeners.ts)
-    return w.reply
+  return { agentId, t, f, repo, base, files, why: { tests, changed, fixed, again: back }, keepBack }
+}
+/** The ticket is finished: pr_ready (local projects, and GitHub ones once pushed), what HQ tells the TPM, and the engineer's reply. `retry`: the user's Push
+ *  again did the push (Bug 587). */
+function landFinished(d: Done, pushedIt: boolean, retry = false): string {
+  const { t, f, repo, agentId } = d, fixed = d.why.fixed, again = retry ? { retry: true } : {}
+  dropOwed(t.id)
+  if (!pushedIt) {
+    setTicket(t.id, { status: 'pr_ready', pr_url: null, pr_state: 'local', prior_status: null, fixing: null }); d.keepBack()
+    emit({ agentId, source: 'system', kind: 'ticket.pr_ready', payload: { ticket: t.id, key: t.key, branch: t.branch, pushed: false, fixed, ...d.files, ...again } })
+  } else {
+    pushed(t)
+    const p = getTicket(t.id) ?? t, hasPr = !!p.pr_number && p.pr_state === 'open' // fixed after a conflict: the push updated its open PR (read after the push)
+    // Bug 334: a PR closed on GitHub stays the ticket's closed PR (the box's Merge and Make PR open a new one); as 'waiting' the watcher saw it as newly closed
+    // and raised "PR #N was closed" again after the user had dismissed it
+    const closedPr = !hasPr && p.pr_state === 'closed'
+    setTicket(t.id, hasPr || closedPr ? { status: hasPr ? 'pr_open' : 'pr_ready', prior_status: null, fixing: null }
+      : { status: 'pr_ready', pr_url: null, pr_state: 'waiting', prior_status: null, fixing: null })
+    d.keepBack()
+    emit({ agentId, source: 'system', kind: 'ticket.pr_ready', payload: { ticket: t.id, key: t.key, branch: t.branch, pushed: true, waiting: !hasPr, fixed, ...d.files,
+      ...again } })
   }
-  // Bug 546: the commit its protected-files check read, not the branch as it is by now: a commit that lands meanwhile waits for the next check
-  try { await pushBranch(repo.path, slug, t.branch, { ...ghOpts(`push ${t.branch}`), sha: sha || undefined }) } catch (e) {
-    attention('push_failed', `${t.key}: ${(e as Error).message}`, { agentId: agent.id, ticketId: t.id })
-    throw new Error(`HQ could not push ${t.branch}: ${(e as Error).message}. The user has been told; stop and wait for a message.`)
-  }
-  pushed(t)
-  const p = getTicket(t.id) ?? t, hasPr = !!p.pr_number && p.pr_state === 'open' // fixed after a conflict: the push updated its open PR (read after the push)
-  // Bug 334: a PR closed on GitHub stays the ticket's closed PR (the box's Merge and Make PR open a new one); as 'waiting' the watcher saw it as newly closed
-  // and raised "PR #N was closed" again after the user had dismissed it
-  const closedPr = !hasPr && p.pr_state === 'closed'
-  setTicket(t.id, hasPr || closedPr ? { status: hasPr ? 'pr_open' : 'pr_ready', prior_status: null, fixing: null }
-    : { status: 'pr_ready', pr_url: null, pr_state: 'waiting', prior_status: null, fixing: null })
-  keepBack()
-  emit({ agentId: agent.id, source: 'system', kind: 'ticket.pr_ready', payload: { ticket: t.id, key: t.key, branch: t.branch, pushed: true, waiting: !hasPr, fixed, ...files } })
   // read after the push: auto may have stopped, gone off or come back meanwhile
-  const w = finishWords(getRepo(repo.id) ?? repo, getTicket(t.id) ?? t, { ...why, base: base.name, pushed: true, plans: planWords(getTicket(t.id) ?? t, repo.id) })
-  if (w.notice) attention('conflicts_fixed', w.notice, { agentId: agent.id, ticketId: t.id })
+  const cur = getTicket(t.id) ?? t
+  const w = finishWords(getRepo(repo.id) ?? repo, cur, { ...d.why, base: pushedIt ? d.base.name : repo.default_branch, pushed: pushedIt, plans: planWords(cur, repo.id) })
+  if (w.notice) attention('conflicts_fixed', w.notice, { agentId, ticketId: t.id })
   tellTpm(f, w.tpm)
   bus.emit('slot.freed') // its parallel slot is free now (listeners.ts)
   return w.reply
@@ -204,6 +231,83 @@ export function prWords(repo: Repo, t: Ticket, o: { pr: number | null; branch: s
 
 /** Bug 266: the branch is on GitHub now, so an older "couldn't push" notice is moot (on auto it stopped the project again at every Resume). */
 const pushed = (t: Ticket): void => resolveKindForTicket('push_failed', t.id)
+
+// Bug 587: a push that failed at open_pr waits for the user's Push again on its notice (pushAgain), or for its engineer's next open_pr.
+const finishing = new Map<string, Promise<unknown>>() // by ticket: an open_pr or a Push again under way
+function hold<T>(ticketId: string, job: Promise<T>): Promise<T> {
+  finishing.set(ticketId, job)
+  return job.finally(() => { if (finishing.get(ticketId) === job) finishing.delete(ticketId) })
+}
+/** What the push that failed was to hand over: the commit its engineer handed in, the ticket as it was then (to tell whether it has moved on since) and, for
+ *  a send-back, what its engineer had changed (Bug 373's words, which need the commit before this one). Kept in docs, so a restart keeps it. */
+type Owed = { sha: string; status: string; prior: string | null; fixing: Fixing; did: { files: string[]; more: number } | null }
+const OWED = 'push_owed'
+const keepOwed = (ticketId: string, o: Owed): void => void run('INSERT INTO docs(scope, key, text, updated_at) VALUES (?,?,?,?) '
+  + 'ON CONFLICT(scope, key) DO UPDATE SET text = excluded.text, updated_at = excluded.updated_at', `ticket:${ticketId}`, OWED, JSON.stringify(o), now())
+const owedOf = (ticketId: string): Owed | null => j<Owed | null>(one<{ text: string }>('SELECT text FROM docs WHERE scope = ? AND key = ?', `ticket:${ticketId}`, OWED)?.text ?? null, null)
+const dropOwed = (ticketId: string): void => void run('DELETE FROM docs WHERE scope = ? AND key = ?', `ticket:${ticketId}`, OWED)
+/** Why HQ won't push `t` again on its own, or null: it has moved on since its push failed (merged, removed, sent back, asked a question, handed in a newer
+ *  commit), or its worktree is gone. */
+export function movedOn(t: Ticket, o: Owed | null, exists: (p: string) => boolean = fs.existsSync): string | null {
+  if (t.status === 'merged') return `${t.key} is merged already.`
+  if (t.status === 'cancelled') return `${t.key} was removed.`
+  if (!o?.sha) return `HQ didn't keep which commit ${t.key}'s engineer handed in, so it can't push it on its own: message its engineer to call open_pr again.`
+  if (t.status !== o.status || t.prior_status !== o.prior || t.fixing !== o.fixing || t.finished_sha !== o.sha) {
+    return `${t.key} has moved on since its push failed (it is ${t.status.replace(/_/g, ' ')} now): it goes on from there.`
+  }
+  if (!t.branch || !t.worktree_path || !exists(t.worktree_path)) return `${t.key}'s worktree is gone, so HQ won't push it.`
+  return null
+}
+const openPush = (ticketId: string): Attention | undefined =>
+  one<Attention>("SELECT * FROM needs_attention WHERE kind = 'push_failed' AND ticket_id = ? AND resolved_at IS NULL ORDER BY created_at DESC", ticketId)
+/** Bug 587: Push again, on a "couldn't push" notice. HQ pushes the commit the engineer handed in at open_pr, as HQ's account (Bug 549's login check
+ *  included), and the ticket goes on as if that push had worked: ready to try and merge, the TPM told, its idle engineer stopped (stopFinished). Not via the
+ *  engineer: nothing reaches it. Refused, with why, while another finish of it runs, once it has moved on, or when the branch has commits after the one
+ *  handed in (its engineer is working again: its next open_pr hands them in). A push that fails again keeps the notice, with GitHub's latest reason. */
+export async function pushAgain(ticketId: string): Promise<Ticket> {
+  const t = getTicket(ticketId), repo = t && repoOfTicket(t); if (!t || !repo) throw new Error('unknown ticket')
+  const shut = closedWhy(repo.id); if (shut) throw new Error(shut) // Bug 294: nothing goes to GitHub while the project is cleared or removed
+  if (finishing.has(t.id)) throw new Error(`HQ is finishing ${t.key} right now (its engineer's open_pr, or a Push again already under way).`)
+  return hold(t.id, pushOwed(t.id, repo))
+}
+async function pushOwed(ticketId: string, repo: Repo): Promise<Ticket> {
+  const t = getTicket(ticketId)!, notice = openPush(t.id); if (!notice) throw new Error(`${t.key} has no failed push to try again.`)
+  const owed = owedOf(t.id), base = mergeBase(repo)
+  const check = (): Ticket => { // read again after each wait (a cancel, merge or send-back can come meanwhile)
+    const cur = getTicket(t.id); const no = cur ? movedOn(cur, owed) : `${t.key} is gone.`; if (no) throw new Error(`HQ won't push it again: ${no}`)
+    return cur!
+  }
+  check()
+  const tip = await tipOf(repo.path, t.branch!); let cur = check()
+  if (tip !== owed!.sha) {
+    throw new Error(`${cur.branch} has commits after the ones its engineer handed in, so HQ won't push it on its own: its engineer hands them in with open_pr `
+      + '(message it if it has stopped).')
+  }
+  const no = await protectedRefusal(cur, repo.path, base, owed!.sha, 'push'); if (no) throw new Error(no.user) // Bug 487: before any push
+  cur = check()
+  const given = proofOf(cur)?.tests.map(({ state: _, ...e }) => e) ?? null, from = (await mergedPart(repo.path, base.ref, cur))?.from ?? base.ref
+  const proved = await checkProof({ repoPath: repo.path, base: from, branch: cur.branch!, criteria: criteriaOf(cur), tests: given, expected: j<string[]>(cur.expected_files, []),
+    at: now() })
+  cur = check()
+  if ('problem' in proved) throw new Error(`HQ won't push ${cur.key} as it is: its tests no longer match its criteria. Its engineer sorts that out and calls open_pr again `
+    + `(message it). What HQ found: ${proved.problem}`)
+  setTicket(cur.id, { proof: JSON.stringify(proved.proof) })
+  const slug = usesGithub(repo) ? parseGithubRemote(repo.remote ?? '') : null // a project no longer on GitHub finishes as a local one
+  if (slug) {
+    try { await pushBranch(repo.path, slug, cur.branch!, { ...ghOpts(`push ${cur.branch}`), sha: owed!.sha }) } catch (e) {
+      const why = (e as Error).message
+      attention('push_failed', `${cur.key}: ${why}`, { agentId: notice.agent_id, ticketId: cur.id }) // the same words again change nothing
+      throw new Error(`HQ couldn't push ${cur.branch} this time either: ${why}`)
+    }
+    const after = getTicket(t.id) // removed, merged or sent back during the push: it is on GitHub now, and the ticket stays where it went
+    if (!after || movedOn(after, owed)) { pushed(t); dropOwed(t.id); return after ?? cur }
+    cur = after
+  }
+  const f = getFeature(cur.feature_id)!
+  landFinished(doneOf(cur.assignee_agent_id ?? notice.agent_id, cur, f, getRepo(repo.id) ?? repo, base, owed!.sha, owed!.did), !!slug, true)
+  if (!slug) resolveKindForTicket('push_failed', cur.id)
+  return getTicket(t.id)!
+}
 /** The ticket has an open PR, opened by HQ or by the user by hand (Bug 265): an older link, "couldn't open the PR" or "PR closed" notice is moot. By ticket, not
  *  engineer: the notice outlives the engineer that finished it. */
 const prOpened = (t: Ticket): void => { for (const k of ['pr_ready', 'pr_failed', 'pr_closed']) resolveKindForTicket(k, t.id) } // a new PR: the closed one is moot (Bug 301)

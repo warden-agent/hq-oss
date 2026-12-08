@@ -113,7 +113,7 @@ async function dialogSweep(a: Agent): Promise<void> {
  *  the engineer, or on auto HQ stops it at once. It clears when the run moves again or ends. */
 async function runSweep(a: Agent): Promise<void> {
   if (!hasRuns(a.id)) { resolveKind('bg_stalled', a.id); return }
-  const frozen = await lookAtRuns(a); if (!live(a.id)) return // Bug 138: stopped while `ps` ran: its notices went with it, and none comes back
+  const frozen = await lookAtRuns(a); if (!live(a.id) || !frozen) return // Bug 138: stopped while `ps` ran: its notices went with it, and none comes back
   if (!frozen.length) { resolveKind('bg_stalled', a.id); return }
   const who = a.ticket_id ? `${getTicket(a.ticket_id)?.key ?? 'Its ticket'}'s ${a.role === 'engineer' ? 'engineer' : a.role}` : a.display_name ?? a.id
   const f = frozen[0]!, what = `${who} is waiting on \`${f.run.command.slice(0, 100)}\`, which has done nothing (no CPU, no output) for ${f.quietMin} min`

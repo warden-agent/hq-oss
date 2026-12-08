@@ -33,7 +33,7 @@ import { ModeMenu } from './Mode'
 import { Events } from './Events'
 import { MapBtn } from './FeatureMap'
 import { eventLog } from './eventlog.ts'
-import { deliveryMark } from './msgmark.ts'
+import { deliveryMark, teamMark } from './msgmark.ts'
 import { sendHere } from './atend.ts'
 
 type Tab = 'agent' | 'ticket' | 'messages' | 'events'
@@ -628,7 +628,8 @@ function AgentPane({ a, ws, feed }: { a: any; ws: WebSocket | null; feed: (id: s
  *  adds HQ's notices and the agents' messages to each other. With a feature's box picked, only that feature's. */
 function Messages({ state, featureId }: { state: State; featureId: string | null }) {
   const [all, setAll] = useState(false)
-  const msgs = useMemo(() => [...state.messages].filter((m) => (!featureId || m.feature_id === featureId) && (all || m.from_id === 'user' || m.to_id === 'user'))
+  // Bug 579: a team message shows once, as its team row; each teammate's copy of it only in its mark (MsgMark)
+  const msgs = useMemo(() => [...state.messages].filter((m) => !m.team_of && (!featureId || m.feature_id === featureId) && (all || m.from_id === 'user' || m.to_id === 'user'))
     .sort((a, b) => b.created_at - a.created_at).slice(0, 80), [state.messages, all, featureId])
   const name = (id: string) => id === 'user' ? 'You' : id === 'hq' ? 'HQ' : (state.agents.find((a) => a.id === id)?.display_name ?? id)
   const what = featureId ? state.features.find((f) => f.id === featureId)?.title : null
@@ -638,14 +639,14 @@ function Messages({ state, featureId }: { state: State; featureId: string | null
       {what && <span className="min-w-0 text-zinc-500 wrap-anywhere">· {what}</span>}</div>
     {/* Bug 270: a long name with no spaces (the TPM is "TPM <project>") wraps in a message's "from → to" line instead of running out of the panel */}
     <div className="min-h-0 grow overflow-y-auto wrap-anywhere">{!msgs.length && <div className="p-4 text-sm text-zinc-500">No messages yet.</div>}
-      {msgs.map((m) => <div key={m.id} className="mb-2"><div className="text-zinc-500">{name(m.from_id)} → {m.to_id ? name(m.to_id) : 'everyone'}{all ? ` [${m.reason}]` : ''}
-        {' '}<MsgMark m={m} /> · {new Date(m.created_at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}</div>
+      {msgs.map((m) => <div key={m.id} className="mb-2"><div className="text-zinc-500">{name(m.from_id)} → {m.to_id ? name(m.to_id) : 'the team'}{all ? ` [${m.reason}]` : ''}
+        {' '}<MsgMark m={m} copies={m.delivery_method === 'team' ? state.messages.filter((c) => c.team_of === m.id) : null} name={name} /> · {new Date(m.created_at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}</div>
         <div className="text-zinc-300"><Md text={m.body} /></div></div>)}</div>
   </div>
 }
 /** Bug 187: a dropped or undelivered message has its own mark, never the delivered "·"; the hover says what each mark means. */
-function MsgMark({ m }: { m: any }) {
-  const k = deliveryMark(m), tone = k.kind === 'dropped' ? 'text-amber-400' : k.kind === 'failed' ? 'text-rose-400' : ''
+function MsgMark({ m, copies, name }: { m: any; copies: any[] | null; name: (id: string) => string }) {
+  const k = copies ? teamMark(copies, name) : deliveryMark(m), tone = k.kind === 'dropped' ? 'text-amber-400' : k.kind === 'failed' ? 'text-rose-400' : ''
   return <span data-mark={k.kind} title={k.title} className={`cursor-help ${tone}`}>{k.text}</span>
 }
 /** The handoff note the last engineer left for the next one (fresh start), read-only; refetched when the ticket's engineer changes. */

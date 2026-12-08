@@ -7,7 +7,6 @@
 // The list is in memory and in the events log (bg.started / bg.ended), so a backend restart in the middle of a wait reads it back, and the box's line (Bug 203).
 import fs from 'node:fs'
 import path from 'node:path'
-import { execFile } from 'node:child_process'
 import { agentTmpDir, DEFAULTS } from './config.ts'
 import { getSetting, now, one, q } from './db.ts'
 import { bus, emit, patch, type HqEvent } from './events.ts'
@@ -17,7 +16,7 @@ import { sendMessage } from './delivery.ts'
 import { heavyKind } from './heavy.ts'
 import { heldByPause } from './pause.ts'
 import { savedCmd, stepsOf } from './teststepsstore.ts'
-import { lstartMs, psEnv, sameGroup } from './procs.ts'
+import { CantTell, lstartMs, psEnv, runTool, sameGroup } from './procs.ts'
 import { getRepo, repoOfAgent, type Ticket } from './records.ts'
 import * as tmux from './tmux.ts'
 import { sleep } from './util.ts'
@@ -114,8 +113,8 @@ export function outputBytes(a: Pick<Agent, 'id' | 'claude_session_id'>, task: st
   for (const d of dirs) { try { return fs.statSync(path.join(base, d, a.claude_session_id ?? '', 'tasks', `${task}.output`)).size } catch { /* not this one */ } }
   return -1
 }
-export const ps = (): Promise<PsRow[]> => new Promise((resolve) =>
-  execFile('ps', PS_ARGS, { maxBuffer: 16 * 1024 * 1024, env: psEnv() }, (_e, out) => resolve(parseRows(String(out ?? '')))))
+/** Every process's row. Bug 584: throws CantTell when ps didn't answer in time: an empty list would read as every run gone. */
+export const ps = async (): Promise<PsRow[]> => { const r = await runTool('ps', PS_ARGS, psEnv()); if (r.cant) throw new CantTell('ps', r.cant); return parseRows(r.out) }
 
 /** CPU time a run must use, or output it must write, to count as moving: a frozen node process still ticks a few ms now and then. */
 const MOVED_CPU_MS = 1000
@@ -126,11 +125,12 @@ export function judge(r: BgRun, seen: { cpu: number; bytes: number }, t: number)
 }
 export const stallMs = (): number => Number(getSetting('bg_stall_min', DEFAULTS.bg_stall_min)) * 60_000
 /** The stuck loop, each minute: the agent's runs whose process is gone on two looks in a row end (their notice was missed); the rest are judged.
- *  Returns the frozen ones, with how many minutes they've done nothing. */
-export async function lookAtRuns(a: Agent, rows?: PsRow[]): Promise<{ run: BgRun; quietMin: number }[]> {
+ *  Returns the frozen ones, with how many minutes they've done nothing. Null: ps couldn't tell (Bug 584), so this look counts for nothing. */
+export async function lookAtRuns(a: Agent, rows?: PsRow[]): Promise<{ run: BgRun; quietMin: number }[] | null> {
   const rs = runsOf(a.id); if (!rs.length) return []
   const pane = await tmux.panePid(a.tmux_session); if (!pane) return []
-  const all = rows ?? await ps(), t = now(), frozen: { run: BgRun; quietMin: number }[] = []
+  const all = rows ?? await ps().catch((e) => { if (e instanceof CantTell) return null; throw e }); if (!all) return null
+  const t = now(), frozen: { run: BgRun; quietMin: number }[] = []
   const gone: string[] = []
   for (const r of rs) {
     const g = groupOf(all, pane, r)
@@ -166,7 +166,7 @@ export async function stopFrozen(agentId: string, by: 'user' | 'auto'): Promise<
   if (!hit.length) throw new Error('Nothing frozen to stop: the run has ended or is moving again.')
   const kill = (sig: NodeJS.Signals) => { for (const x of hit) try { process.kill(-x.g, sig) } catch { /* gone */ } }
   kill('SIGTERM'); await sleep(2000)
-  const now2 = await ps(); for (const x of hit) if (sameGroup(x.g, rows, now2)) try { process.kill(-x.g, 'SIGKILL') } catch { /* gone */ } // Bug 537: still the group it looked at
+  const now2 = await ps().catch(() => []); for (const x of hit) if (sameGroup(x.g, rows, now2)) try { process.kill(-x.g, 'SIGKILL') } catch { /* gone */ } // Bug 537: still the group it looked at
   const minutes = Math.max(1, Math.round((t - Math.min(...hit.map((x) => x.r.quietSince))) / 60_000)), cmds = hit.map((x) => `\`${cut(x.r.command, 120)}\``).join(', ')
   // Bug 181: read the agent again after the waits; one stopped, replaced or begun anew meanwhile isn't told about a run of a session that's over
   const still = getAgent(a.id), same = !!still && still.status !== 'exited' && !beingStopped(a.id) && still.claude_session_id === a.claude_session_id

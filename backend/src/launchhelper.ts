@@ -4,7 +4,6 @@
 // OKs the commands once (they'll run outside the sandbox); HQ runs them for real on the main checkout and messages the helper
 // what happened, until it calls launch_ok, report_cant_start, or runs out of saves. From then on HQ runs the recipe itself, with
 // no tokens per launch; the helper comes back only when the user asks Claude to fix it. Spikes S1/S5, 2026-10-30.
-import fs from 'node:fs'
 import path from 'node:path'
 import { emit } from './events.ts'
 import { scrub } from './secrets.ts'
@@ -17,11 +16,11 @@ import { modelFor } from './roles.ts'
 import { git } from './reposync.ts'
 import { ensureFresh } from './repos.ts'
 import { mergeBase } from './conflicts.ts'
-import { excludeHqFolders, listWorktrees, seedPackages } from './worktrees.ts'
+import { deleteWorktree, excludeHqFolders, listWorktrees, seedPackages } from './worktrees.ts'
 import { checkRecipe, commandRecipe, detectCommand, PREVIEW_PORTS, refusedWords, sameCommands, strayPorts, type Recipe, type Refusal } from './apprun.ts'
 import { chooseTestPorts, helperPorts, helperPortsHeld, PortTaken, previewSession, previewView, row, save, serial, startPreview, stopPreview,
   stoppedByStop, takeRestart } from './preview.ts'
-import { killUnder, listenersUnder, pgidOf } from './procs.ts'
+import { CantTell, killUnder, listenersUnder, pgidOf } from './procs.ts'
 import { sendMessage } from './delivery.ts'
 import { one, q } from './db.ts'
 import { readSetup } from './testsetupstore.ts'
@@ -152,9 +151,7 @@ export async function finish(repoId: string, state: string | null, note: string 
 /** HQ's own scratch worktree: nothing in it is the user's, so it's removed even with changes, along with what still runs there. */
 async function removeWorktree(repoPath: string, wt: string): Promise<void> {
   await killUnder(wt).catch(() => [])
-  await git(repoPath, ['worktree', 'unlock', wt]).catch(() => {})
-  await git(repoPath, ['worktree', 'remove', '--force', wt]).catch(() => { fs.rmSync(wt, { recursive: true, force: true }) })
-  await git(repoPath, ['worktree', 'prune']).catch(() => {})
+  await deleteWorktree(repoPath, wt) // Bug 580
   await git(repoPath, ['branch', '-D', `hq-launch/${path.basename(wt)}`]).catch(() => {})
 }
 
@@ -220,9 +217,15 @@ function dropRepeat(repoId: string): boolean {
  *  ports were given). Only servers still running are seen: the prompt tells the helper not to stop them. */
 async function strayTest(agent: Agent, p: NonNullable<ReturnType<typeof row>>, recipe: Recipe): Promise<string | null> {
   const given = helperPorts(p); if (!given.length || !p.helper_worktree) return null
-  const pane = await tmux.panePid(agent.tmux_session), group = pane ? await pgidOf(pane) : null, spare = group ? [group] : [] // the helper itself
-  const stray = strayPorts((await listenersUnder(p.helper_worktree, spare)).map((l) => l.port), given, recipe); if (!stray.length) return null
-  await killUnder(p.helper_worktree, spare)
+  const pane = await tmux.panePid(agent.tmux_session)
+  try { // Bug 584: ps or lsof couldn't tell: no stray port is known, as on a machine whose lsof can't see one, and nothing is stopped
+    const group = pane ? await pgidOf(pane) : null, spare = group ? [group] : [] // the helper itself
+    const stray = strayPorts((await listenersUnder(p.helper_worktree, spare)).map((l) => l.port), given, recipe); if (!stray.length) return null
+    await killUnder(p.helper_worktree, spare).catch(() => [])
+    return strayWords(agent, p, stray, given)
+  } catch (e) { if (e instanceof CantTell) return null; throw e }
+}
+function strayWords(agent: Agent, p: NonNullable<ReturnType<typeof row>>, stray: number[], given: number[]): string {
   emit({ agentId: agent.id, source: 'system', kind: 'launch.test_port', payload: { repo: getRepo(p.id)?.name ?? p.id, ports: stray, given } })
   const one = stray.length === 1
   return `Not saved: your test server${one ? '' : 's'} listened on port${one ? '' : 's'} ${stray.join(', ')}, which HQ didn't give you. Another app on this `
@@ -258,8 +261,9 @@ export async function dismiss(repoId: string): Promise<ReturnType<typeof preview
 async function tryRun(repoId: string): Promise<void> {
   const p = row(repoId)!, helper = live(p.helper_agent_id)
   if (p.helper_worktree && helper) {
-    const pane = await tmux.panePid(helper.tmux_session), group = pane ? await pgidOf(pane) : null // the helper itself stays
-    await killUnder(p.helper_worktree, group ? [group] : [])
+    // the helper itself stays. Bug 584: when ps couldn't say which group is the helper's, nothing is stopped (a leftover server holding a port is named next)
+    const pane = await tmux.panePid(helper.tmux_session), group = pane ? await pgidOf(pane).catch(() => undefined) : null
+    if (group !== undefined) await killUnder(p.helper_worktree, group ? [group] : []).catch(() => [])
   }
   const tk = triedTicket(repoId, p.helper_ticket_id)
   let started: Awaited<ReturnType<typeof startPreview>>

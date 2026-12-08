@@ -19,7 +19,7 @@ export type Call = { i: number; at: number; end: number; ms: number; method: str
   body?: string | null; action: number | null; error?: string; resetting?: boolean; pathKey?: string }
 type Mark = { at: number; phase: 'start' | 'end'; label: string; action: number; ok?: boolean; why?: string }
 type Seen = { at: number; kind: 'console' | 'failed_request' | 'outside'; text?: string; method?: string; path?: string; host?: string; action: number | null }
-type Snap = { n: number; at: number; label: string; changed: boolean; hash: string; action: number | null }
+type Snap = { n: number; at: number; label: string; changed: boolean; hash: string | null; action: number | null; failed?: string }
 
 /** "About 5× its own normal", and far enough above it to matter: a 1 ms call that took 6 ms is no news. A label's "far outside" is about 10× what it names. */
 export const DEFAULT_LIMITS = { slow_factor: 5, slow_gap_ms: 100, label_ms: { instant: 1000, normal: 5000, heavy: 60_000 } as Record<EndpointKind, number> }
@@ -205,8 +205,14 @@ export function buildTimeline(dir: string, o: { endpoints?: Endpoint[]; limits?:
   }
   // Data: each snapshot that changed, against the last one that did
   const dataLines: { at: number; n: number; label: string; changes: string[] }[] = []
-  let last: string | null = null, seedHash: string | null = snaps[0]?.hash ?? null
+  let last: string | null = null, seedHash: string | null = snaps[0]?.hash ?? null, copyFailed = 0
   for (const s of snaps) {
+    // Bug 586: a copy that failed (the app wrote into it, or took a file away, while HQ copied) is said, and never diffed: what changed shows at the next one
+    if (typeof s.failed === 'string') {
+      const named = marks.find((m) => m.phase === 'start' && m.action === s.action)?.label ?? s.label // as the action is named (the UI tester's: what ran)
+      const after = named === 'reset' || named === 'start' ? `the ${named}` : cutText(named, 120)
+      copyFailed++; rows.push({ at: s.at, source: 'hq', text: `✗ couldn't copy the app's data after ${after}: ${cutText(s.failed, 200)}`, flags: [] }); continue
+    }
     const here = path.join(dir, 'snapshots', String(s.n).padStart(4, '0')), there = plainUnder(dir, here) // never through a link (Bug 484)
     if (!s.changed) continue
     if (last && there) {
@@ -249,7 +255,8 @@ export function buildTimeline(dir: string, o: { endpoints?: Endpoint[]; limits?:
   const kinds = [...new Set(all.map((f) => f.kind))].map((k) => `${all.filter((f) => f.kind === k).length} ${k.replace('_', ' ')}`)
   const plural = (k: number, w: string) => `${k} ${w}${k === 1 ? '' : 's'}`
   const summary = `${o.name ? `${o.name}: ` : ''}${plural(steps.length, 'step')}${failed ? `, ${failed} couldn't be done` : ' OK'}, ${plural(apiCount, 'API call')}, `
-    + `data changed in ${dataSteps} step${dataSteps === 1 ? "" : "s"}, ${kinds.length ? `flags: ${kinds.join(', ')}` : 'no flags'} (${(ms / 1000).toFixed(1)} s)`
+    + `data changed in ${dataSteps} step${dataSteps === 1 ? "" : "s"}${copyFailed ? ` (${copyFailed === 1 ? 'a copy' : `${copyFailed} copies`} of it failed)` : ''}, `
+    + `${kinds.length ? `flags: ${kinds.join(', ')}` : 'no flags'} (${(ms / 1000).toFixed(1)} s)`
   const markdown = [`# ${o.name ?? 'Scenario'}`, '', summary, '', '| time | source | what |', '|---|---|---|',
     ...rows.map((r) => `| ${clock(r.at)} | ${r.source} | ${r.text.replace(/\|/g, '\\|').replace(/\n/g, ' ')} |`)].join('\n') + '\n'
   try { writePlain(path.join(dir, 'timeline.md'), markdown) } catch { /* read-only */ }

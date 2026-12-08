@@ -9,7 +9,7 @@ import http from 'node:http'
 import os from 'node:os'
 import path from 'node:path'
 import { execFile, execFileSync } from 'node:child_process'
-import { gitExec, gitExecSync, overrides, parseConfigList, hardened, pins, redirects, FIXED, PER_COMMAND, NETWORK, type ConfigEntry } from './gitsafe.ts'
+import { allButSubmodules, gitExec, gitExecSync, overrides, parseConfigList, hardened, pins, redirects, FIXED, PER_COMMAND, NETWORK, type ConfigEntry } from './gitsafe.ts'
 
 const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'hq-gitsafe-')))
 // The user's own config here is a made-up one: the real ~/.gitconfig and the system's are never read
@@ -180,8 +180,9 @@ test('hardened: fixed settings first, then the overrides, the caller\'s options,
     [['global', 'user.name', 'Sam'], ['local', 'core.sshcommand', 'evil'], ['local', 'core.bare', 'false'], ['local', 'x.novalue', null]])
   const args = hardened(['-C', '/w', '-c', 'credential.helper=', 'diff', '--stat', 'a', 'b'], listing)
   const pinned = pins(parseConfigList(listing)) // Bug 553: after the overrides, before the caller's options
-  assert.deepEqual(args.slice(-(12 + pinned.length)), ['-c', 'core.sshcommand=ssh', ...pinned, '-C', '/w', '-c', 'credential.helper=', 'diff', '--no-ext-diff', '--no-textconv',
-    '--stat', 'a', 'b'])
+  assert.deepEqual(args.slice(-(14 + pinned.length)), ['-c', 'core.sshcommand=ssh', ...pinned, '-C', '/w', '-c', 'credential.helper=', 'diff', '--no-ext-diff', '--no-textconv',
+    '--submodule=short', '--ignore-submodules=dirty', '--stat', 'a', 'b'])
+  assert.deepEqual(hardened(['status', '--porcelain'], '').slice(-3), ['status', '--ignore-submodules=dirty', '--porcelain']) // Bug 582
   assert.ok(args.indexOf('core.hooksPath=/dev/null') < args.indexOf('core.sshcommand=ssh'))
   assert.deepEqual(hardened(['hash-object', '--stdin-paths'], '').slice(-3), ['hash-object', '--no-filters', '--stdin-paths'])
   assert.deepEqual(hardened(['push', 'u', 'r'], '').slice(-5), ['push', '--receive-pack=git-receive-pack', '--recurse-submodules=no', 'u', 'r'])
@@ -363,4 +364,56 @@ test('a test checkout\'s .git pointed elsewhere between the read and the command
     }
   }
   assert.deepEqual(marked(d), [])
+})
+
+// Bug 582: a submodule's own config is out of gitsafe's read (its `.git` file sits in the worktree, its git folder in `<git dir>/modules`), and git runs
+// a second git there: status, a worktree diff and `add -A` ask it whether its files changed (running its clean filter), and `--submodule=diff` (here
+// the caller's own -c, as a user's ~/.gitconfig would set it) diffs it there with its own diff program. In an engineer-like linked worktree.
+function withSubmodule(): { sup: string; wt: string; sub: string } {
+  const src = path.join(root, `b582src${++n}`), sup = path.join(root, `b582sup${n}`), wt = path.join(root, `b582wt${n}`); fs.mkdirSync(src); fs.mkdirSync(sup)
+  plain(src, ['init', '-q', '-b', 'main']); fs.writeFileSync(path.join(src, '.gitattributes'), 'f.txt filter=s diff=s\n'); fs.writeFileSync(path.join(src, 'f.txt'), 'hi\n')
+  plain(src, ['add', '-A']); plain(src, ['commit', '-qm', 'sub'])
+  plain(sup, ['init', '-q', '-b', 'main']); fs.writeFileSync(path.join(sup, 'a.txt'), 'a\n'); plain(sup, ['add', '-A']); plain(sup, ['commit', '-qm', 'one'])
+  plain(sup, ['-c', 'protocol.file.allow=always', 'submodule', '-q', 'add', src, 'lib']); plain(sup, ['commit', '-qm', 'lib'])
+  plain(sup, ['worktree', 'add', '-q', '-b', 'eng', wt]); plain(wt, ['-c', 'protocol.file.allow=always', 'submodule', '-q', 'update', '--init'])
+  return { sup, wt, sub: path.join(wt, 'lib') }
+}
+test("a submodule's own filter and diff program: HQ's status, worktree diff, add (all but submodules), diff/log/show run neither", () => {
+  const { wt, sub } = withSubmodule()
+  for (const k of ['filter.s.clean', 'diff.external', 'diff.s.textconv']) config(sub, k, marker(wt, 'sub', k === 'filter.s.clean' ? 'exec cat' : 'exit 0'))
+  // a submodule moved to a new commit on branch `moved`, for the diffs
+  fs.writeFileSync(path.join(sub, 'g.txt'), 'g\n'); plain(sub, ['add', 'g.txt']); plain(sub, ['commit', '-qm', 'two']); plain(wt, ['checkout', '-qb', 'moved'])
+  plain(wt, ['add', 'lib']); plain(wt, ['commit', '-qm', 'moved']); plain(wt, ['checkout', '-q', 'eng']); plain(wt, ['submodule', '-q', 'update'])
+  const touch = () => fs.writeFileSync(path.join(sub, 'f.txt'), 'ho\n') // same size, new time: git must read it again, through the filter
+  const cases: string[][] = [['status', '--porcelain'], ['status', '--porcelain=v1', '-z', '--untracked-files=all', '--no-renames'], ['diff', '--name-only', 'HEAD'],
+    ['-c', 'diff.submodule=diff', 'diff', 'eng', 'moved'], ['-c', 'diff.submodule=diff', 'log', '-p', '-1', 'moved'], ['-c', 'diff.submodule=diff', 'show', 'moved']]
+  for (const args of cases) {
+    touch(); clear(wt); plain(wt, args); assert.deepEqual(marked(wt), ['marker-sub'], `plain git ${args.join(' ')} ran it (so the case is real)`)
+    touch(); clear(wt); safe(wt, args); assert.deepEqual(marked(wt), [], `HQ's git ${args.join(' ')} ran nothing`)
+  }
+  touch(); clear(wt); plain(wt, ['add', '-A', '--dry-run']); assert.deepEqual(marked(wt), ['marker-sub'], 'plain add -A ran it')
+  touch(); clear(wt); fs.writeFileSync(path.join(wt, 'n.txt'), 'n\n')
+  safe(wt, ['add', '-A', '--', ...allButSubmodules(safe(wt, ['ls-files', '-s', '-z']))]); assert.deepEqual(marked(wt), [], 'HQ\'s add ran nothing')
+  assert.equal(safe(wt, ['diff', '--cached', '--name-only']), 'n.txt\n', 'the ordinary file is staged')
+})
+test('what the submodule rule must not catch: ordinary changes, and a submodule moved to another commit, still show; a project with one still works', () => {
+  const { sup, wt, sub } = withSubmodule()
+  assert.equal(safe(wt, ['status', '--porcelain']), '', 'a clean worktree with a submodule is clean')
+  fs.writeFileSync(path.join(wt, 'a.txt'), 'b\n'); fs.writeFileSync(path.join(sub, 'f.txt'), 'changed inside\n')
+  assert.equal(safe(wt, ['status', '--porcelain']), ' M a.txt\n', 'changes inside a submodule are its own business: not listed')
+  fs.writeFileSync(path.join(sub, 'g.txt'), 'g\n'); plain(sub, ['add', 'g.txt']); plain(sub, ['commit', '-qm', 'two'])
+  assert.equal(safe(wt, ['status', '--porcelain']), ' M a.txt\n M lib\n', 'a submodule moved to another commit is listed')
+  assert.equal(safe(wt, ['diff', '--name-only', 'HEAD']), 'a.txt\nlib\n')
+  safe(wt, ['add', '-A', '--', ...allButSubmodules(safe(wt, ['ls-files', '-s', '-z']))])
+  assert.equal(safe(wt, ['diff', '--cached', '--name-only']), 'a.txt\n', 'add stages all but the submodule')
+  safe(wt, ['commit', '-qm', 'work']); safe(wt, ['add', 'lib']); safe(wt, ['commit', '-qm', 'move lib'])
+  assert.match(safe(wt, ['diff', 'main', 'eng']), /-Subproject commit [0-9a-f]{40}\n\+Subproject commit [0-9a-f]{40}/, "git's own submodule line in a diff")
+  assert.equal(safe(wt, ['diff', '--stat', 'main', 'eng']).trim().split('\n').length, 3)
+  assert.equal(safe(sup, ['merge', '--ff-only', '-q', 'eng']), ''); assert.equal(safe(sup, ['rev-parse', 'HEAD']), safe(wt, ['rev-parse', 'HEAD']))
+  assert.equal(safe(sup, ['status', '--porcelain']), ' M lib\n', "main's own checkout of the submodule wasn't moved (HQ never recurses)")
+})
+test('allButSubmodules: every submodule left out by its literal path, from the top', () => {
+  assert.deepEqual(allButSubmodules(''), ['.'])
+  const ls = ['100644 aa 0\ta.txt', '160000 bb 0\tlib/x (1)', '160000 cc 0\t:odd*', '100644 dd 0\tlib2', ''].join('\0')
+  assert.deepEqual(allButSubmodules(ls), ['.', ':(top,literal,exclude)lib/x (1)', ':(top,literal,exclude):odd*'])
 })

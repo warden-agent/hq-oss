@@ -755,8 +755,8 @@ test('Bug 564: CLAUDE.md files and plugins: sandbox rules by the project\'s own 
     const rel = write.filter((p) => /CLAUDE|claude-plugin/.test(p)).map((p) => path.relative(wt, p))
     assert.deepEqual(rel, ['.claude-plugin', '[w]eb/.claude-plugin', '[s]rc/**/.claude-plugin', '[w]eb/src/**/.claude-plugin', 'CLAUDE.md', 'CLAUDE.local.md',
       '[w]eb/CLAUDE.md', '[w]eb/CLAUDE.local.md', '[s]rc/**/CLAUDE.md', '[s]rc/**/CLAUDE.local.md', '[w]eb/src/**/CLAUDE.md', '[w]eb/src/**/CLAUDE.local.md',
-      // on Linux each one the project has now by its own path too (its sandbox may skip a glob); never on a Mac (the path would pin its folder)
-      ...(process.platform === 'darwin' ? [] : ['web/src/CLAUDE.md'])], role)
+      // each one the project has now by its own path too, on both systems (Linux's sandbox may skip a glob; Bug 588: the path keeps its folders in place)
+      'web/src/CLAUDE.md'], role)
     assert.ok(write.every((d) => d.startsWith(wt + path.sep) || !/CLAUDE|claude-plugin/.test(d)), 'nothing outside its own worktree')
     assert.ok(deny.includes('Edit(.github/workflows/**)') && write.includes(path.join(wt, '.github', 'workflows')), 'the other kinds as before')
   }

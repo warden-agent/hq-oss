@@ -151,3 +151,14 @@ test('Bug 491: a program on HQ\'s port that can\'t prove it is HQ gets no token 
   assert.equal(hq.calls().length, 1); assert.equal(hq.calls()[0]!.headers.authorization, 'Bearer tok-123')
   assert.ok(!r.err().includes('tok-123'))
 })
+
+test('Bug 590: a call HQ\'s connection cap turned away (503, before reading it) is held and sent again, never handed to the agent as an error', async () => {
+  const port = await freePort(), b = backend(port, (_m, n) => n <= 2 ? { status: 503, body: "HQ's tools port refuses more than 512 connections at once" }
+    : { result: { content: [{ type: 'text', text: 'Saved.' }] } })
+  await b.up; const r = relay(port)
+  r.send(call(1, 'update_handoff')); assert.equal((await r.answer(1)).result.content[0].text, 'Saved.')
+  assert.equal(b.calls().length, 3); assert.equal(r.got.filter((m) => m.id === 1).length, 1)
+  // Must not catch: any other refusal still comes back as an error at once, sent once (a 500 above, a 502 here)
+  const port2 = await freePort(), c = backend(port2, () => ({ status: 502, body: '{"error":"bad gateway"}' })); await c.up
+  const r2 = relay(port2); r2.send(call(2)); assert.equal((await r2.answer(2)).error.message, 'HQ answered 502: bad gateway.'); assert.equal(c.calls().length, 1)
+})

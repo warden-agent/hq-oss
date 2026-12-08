@@ -18,7 +18,7 @@ const { createTicket, launchEngineer } = await import('./tickets.ts')
 const { saveNote } = await import('./notes.ts')
 const { archive, clearRepo } = await import('./clear.ts')
 const { testWorktree } = await import('./testrun.ts')
-const { removeMerged } = await import('./worktrees.ts')
+const { excludeHqFolders, removeMerged } = await import('./worktrees.ts')
 const { getRepo } = await import('./records.ts')
 const { PATHS } = await import('./config.ts')
 
@@ -178,4 +178,23 @@ test("HQ's test checkouts and the merged-worktree cleanup take only a plain fold
   const plain = path.join(root, 'T-09'); sh(dir, 'worktree', 'add', '-q', '-b', 'hq/list/T-09-item', plain)
   assert.deepEqual(await removeMerged(dir, plain, 'hq/list/T-09-item', 'main'), { removed: true }, 'a ticket worktree as HQ makes them still goes')
   assert.ok(!ownChild(root, root) && !ownChild(root, deeper))
+})
+
+test("Bug 580: Clear and Launch still refuse a plain folder in .claude/worktrees that git doesn't list as a worktree, and leave it as it is", async () => {
+  const dir = newRepo(), p = project(dir, 'b580c'), root = path.join(dir, '.claude', 'worktrees')
+  await excludeHqFolders(dir) // as HQ does for every project it makes worktrees in
+  const loose = path.join(root, 'T-03'); fs.mkdirSync(loose, { recursive: true }); fs.writeFileSync(path.join(loose, 'mine.txt'), 'kept')
+  stored('b580-loose', p.feature, 'T-03', { status: 'implementing', worktree: loose, branch: 'hq/list/T-03-item' })
+  const fine = path.join(root, 'T-04'); sh(dir, 'worktree', 'add', '-q', '-b', 'hq/list/T-04-item', fine)
+  stored('b580-ok', p.feature, 'T-04', { status: 'implementing', worktree: fine, branch: 'hq/list/T-04-item' })
+  assert.equal((await clearRepo(p.repo)).done, true)
+  assert.equal(fs.readFileSync(path.join(loose, 'mine.txt'), 'utf8'), 'kept')
+  assert.ok(!fs.existsSync(fine), 'an ordinary ticket worktree goes as before')
+  assert.doesNotMatch(sh(dir, 'worktree', 'list'), /T-04/, 'and git forgets it')
+  const notice = one<{ detail: string }>('SELECT detail FROM needs_attention WHERE kind = ?', `repo_cleared_left:${p.repo}`)!.detail
+  assert.match(notice, /These worktrees couldn't be removed .*T-03: HQ won't delete .*T-03: git doesn't list it as a worktree of this repo/)
+  assert.equal(sh(dir, 'log', '--format=%s', 'main'), 'base')
+  const q = project(dir, 'b580l'); stored('b580-launch', q.feature, 'T-03') // Launch finds the folder on another branch than the ticket's: replaced only if git's
+  await assert.rejects(launchEngineer('b580-launch', { synced: true }), /git doesn't list it as a worktree of this repo/)
+  assert.equal(fs.readFileSync(path.join(loose, 'mine.txt'), 'utf8'), 'kept')
 })

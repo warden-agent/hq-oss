@@ -1,12 +1,14 @@
 // Ticket worktrees under <repo>/.claude/worktrees/. Claude Code's --worktree locks its worktree ("claude session APP-1 (pid
 // 12974 start …)") and a killed session leaves that lock behind; HQ clears such locks once the session is gone, and removes
-// a merged ticket's worktree when nothing in it would be lost. Git only, no DB. Never forced.
+// a merged ticket's worktree when nothing in it would be lost. Git only, no DB. Every worktree HQ removes goes through deleteWorktree (Bug 580).
 import fs from 'node:fs'
 import path from 'node:path'
 import { execFile } from 'node:child_process'
 import { branchMerged, git } from './reposync.ts'
 import { packageManager } from './apprun.ts'
 import { ownChild } from './names.ts'
+import { runTool } from './procs.ts'
+import { plainFolder } from './safefs.mjs'
 
 export type Worktree = { path: string; branch: string | null; locked: string | null }
 /** The repo's linked worktrees (`git worktree list --porcelain`, main checkout left out). `locked` is the lock's reason. */
@@ -25,9 +27,15 @@ export const claudeLockPid = (reason: string | null): number | null => { const m
 export function claudeRunning(pid: number): Promise<boolean> {
   try { process.kill(pid, 0) } catch (e) { if ((e as NodeJS.ErrnoException).code !== 'EPERM') return Promise.resolve(false) }
   // macOS's comm is the program's path; Linux's is a thread name, which node can change, so its command line is checked too
-  const ps = (field: string): Promise<string> => new Promise((resolve) => execFile('ps', ['-o', `${field}=`, '-p', String(pid)], (err, out) => resolve(err ? '' : String(out).trim())))
+  // Bug 584: a ps that couldn't tell counts as running: this worktree stays locked until a later look can tell
+  const ps = async (field: string): Promise<string | null> => { const r = await runTool('ps', ['-o', `${field}=`, '-p', String(pid)]); return r.cant ? null : r.ok ? r.out.trim() : '' }
   const ok = (prog: string) => /^(claude(-[\w.]+)?|node)$/.test(path.basename(prog))
-  return ps('comm').then(async (comm) => !!comm && (ok(comm) || ok((await ps('args')).split(/\s+/)[0] ?? '')))
+  return ps('comm').then(async (comm) => {
+    if (comm === null) return true
+    if (!comm) return false
+    if (ok(comm)) return true
+    const args = await ps('args'); return args === null || ok(args.split(/\s+/)[0] ?? '')
+  })
 }
 const ticketWorktree = (repoPath: string, p: string): boolean => p.startsWith(path.join(repoPath, '.claude', 'worktrees') + path.sep)
 
@@ -56,8 +64,41 @@ export async function removeMerged(repoPath: string, wtPath: string, branch: str
     if (pid === null || await running(pid)) return { removed: false, why: `it is locked (${w.locked || 'no reason given'})` }
     await git(repoPath, ['worktree', 'unlock', wtPath])
   }
-  await git(repoPath, ['worktree', 'remove', wtPath]) // git itself refuses if anything would be lost
+  await deleteWorktree(repoPath, wtPath, { registered: true, clean: true }) // checked again right before: nothing may be lost
   return { removed: true }
+}
+
+/** Bug 580: removes the worktree folder `wt` of `repoPath`, then git's record of it, never anything outside it. `git worktree remove` deletes a folder by
+ *  looking it up by its path, then opening it by that path again: a folder that a program still running swaps for a link in between is followed, and what
+ *  the link leads to is deleted. Node's `fs.rmSync` opens each folder without following a link, so it is the one that deletes; `git worktree prune` then
+ *  drops the record. git's own refusals that callers count on are kept here: never a folder that isn't right in `<repo>/.claude/worktrees` (the main
+ *  checkout included); `registered`: only one git lists as a worktree of this repo (Clear and a ticket's replaced worktree); `clean`: none with
+ *  uncommitted changes or untracked files (ignored ones don't count), as a plain `git worktree remove` refuses. A refusal throws, and nothing is removed.
+ *  A link at `wt` itself (Bug 509: a run on a Mac may swap its checkout for one) goes, never what it leads to. */
+export async function deleteWorktree(repoPath: string, wt: string, o: { registered?: boolean; clean?: boolean } = {}): Promise<void> {
+  if (path.dirname(path.resolve(wt)) !== path.join(path.resolve(repoPath), '.claude', 'worktrees')) throw new Error(`HQ won't delete ${wt}: it isn't a folder in the repo's .claude/worktrees`)
+  if (o.registered && !(await listWorktrees(repoPath)).some((w) => samePlace(w.path, wt))) throw new Error(`HQ won't delete ${wt}: git doesn't list it as a worktree of this repo`)
+  if (o.clean && await git(wt, ['status', '--porcelain']).catch(() => 'unreadable')) throw new Error(`HQ won't delete ${wt}: it has uncommitted changes or untracked files`)
+  await git(repoPath, ['worktree', 'unlock', wt]).catch(() => {}) // Claude Code locks the worktree it runs in, and prune leaves a locked one's record
+  await removeTree(wt)
+  await git(repoPath, ['worktree', 'prune']).catch(() => {})
+}
+/** Bug 580: `wt` and all in it, never what a link there leads to (a link at `wt` itself goes as a link). A program still writing there can refill a folder
+ *  as it goes: on a Mac `rmSync` then throws ENOTEMPTY, on Linux it can return with part of the folder left. So it goes again until `wt` is gone, and
+ *  throws when a few seconds of that didn't do it. */
+async function removeTree(wt: string, tries = 40): Promise<void> {
+  for (let i = 1; ; i++) {
+    let err: unknown = null
+    try { fs.rmSync(wt, plainFolder(wt) ? { recursive: true, force: true } : { force: true }) } catch (e) { err = e }
+    try { fs.lstatSync(wt) } catch { return } // gone
+    if (i >= tries) throw err ?? new Error(`HQ couldn't delete ${wt}: something kept writing in it`)
+    await new Promise((resolve) => setTimeout(resolve, Math.min(10 * i, 100)))
+  }
+}
+/** Whether two paths name the same place, the folders above each resolved (git may keep a worktree's path with /tmp as /private/tmp), the last part not. */
+function samePlace(a: string, b: string): boolean {
+  const up = (p: string): string => { try { return path.join(fs.realpathSync(path.dirname(p)), path.basename(p)) } catch { return path.resolve(p) } }
+  return path.resolve(a) === path.resolve(b) || up(a) === up(b)
 }
 
 /** A new ticket worktree has no installed packages (git leaves ignored folders out), so every engineer used to run `npm ci`

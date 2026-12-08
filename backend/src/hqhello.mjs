@@ -14,7 +14,7 @@ export const keyFileFor = (tokenFile) => path.join(path.dirname(path.dirname(tok
 export const proofOf = (key, role, nonce) => crypto.createHmac('sha256', key).update(`hq-hello:${role}:${nonce}`).digest('hex')
 
 /** Who answers at `url`'s origin. 'hq': it proved it holds HQ's key. 'away': nothing answered (not listening, the connection dropped, no answer
- *  within `timeoutMs`), or (Bug 513) the key file holds no key (empty, a few characters): HQ makes a new one before it listens, so nothing to send
+ *  within `timeoutMs`, a 503: Bug 590), or (Bug 513) the key file holds no key (empty, a few characters): HQ makes a new one before it listens, so nothing to send
  *  to yet. 'other': something answered without the proof; the token must not go there. 'unchecked': there is no key file to check with (a backend
  *  from before Bug 491): the caller goes on as before. A new connection each time, like the requests that follow. */
 export function whoIsThere(url, role, tokenFile, timeoutMs = 5000) {
@@ -31,7 +31,8 @@ export function whoIsThere(url, role, tokenFile, timeoutMs = 5000) {
         whole = true
         let got = ''; try { got = String(JSON.parse(Buffer.concat(chunks).toString('utf8')).proof ?? '') } catch { /* not HQ's answer */ }
         const g = Buffer.from(got)
-        resolve(res.statusCode === 200 && g.length === want.length && crypto.timingSafeEqual(g, want) ? 'hq' : 'other')
+        // Bug 590: a 503 is a server too busy to take this connection (HQ's own cap, conncap.mjs): away for now, as when nothing answered
+        resolve(res.statusCode === 200 && g.length === want.length && crypto.timingSafeEqual(g, want) ? 'hq' : res.statusCode === 503 ? 'away' : 'other')
       })
       res.on('close', () => { if (!whole) resolve('away') })
     })

@@ -224,7 +224,7 @@ export async function heldBy(port: number, repoId: string | null): Promise<Holdi
   }
   const copies = copyPorts()
   if (copies.has(port)) return { who: `HQ's own test of ${all.find((r) => r.id === copies.get(port))?.name ?? 'another project'}'s app`, fix: 'Test again once that test is over' }
-  const h = (await portHolders(port))[0]; if (!h) return { who: 'another program', fix: 'Stop it, then test again' }
+  const h = (await portHolders(port).catch(() => []))[0]; if (!h) return { who: 'another program', fix: 'Stop it, then test again' } // Bug 584: or lsof couldn't say
   const w = whose(h.cwd, all, repoId ?? '')
   return { who: w.kind === 'hq' ? `${w.name} (${h.cmd}, pid ${h.pid})` : `${h.cmd} in ${w.name} (pid ${h.pid})`, fix: 'Stop it, then test again' }
 }

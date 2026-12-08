@@ -236,6 +236,37 @@ test('Bug 266: a refused push\'s notice goes with the next good push, and Resume
   assert.equal((await hq.state()).repos.find((r: any) => r.id === repo.id).auto_stopped_why, null)
 })
 
+// Bug 587: the same stop, ended by the user's Push again on the notice instead of the engineer's next open_pr: the ticket is ready, and Resume merges it.
+test('Bug 587: on auto, Push again on a refused push\'s notice: the ticket goes on and Resume merges it', async () => {
+  const dir = hq.repo('b587a'), bare = path.join(hq.root, 'bare', 'b587a.git')
+  sh(hq.root, 'clone', '-q', '--bare', dir, bare)
+  gh.write({ prs: {}, next: 1, bares: { 'e2e/b587a': bare } })
+  sh(dir, 'remote', 'add', 'origin', 'git@github.com:e2e/b587a.git')
+  fs.writeFileSync(path.join(hq.home, '.gitconfig'), `[url "file://${bare}"]\n\tinsteadOf = https://github.com/e2e/b587a.git\n`)
+  const repo = (await hq.api('repos', { path: dir })).json, f = (await hq.api('features', { repoId: repo.id, title: 'b587a', request: 'Build' })).json
+  const tpm = await waitFor('the TPM', async () => (await hq.state()).agents.find((a: any) => a.id === f.tpm_agent_id && a.status === 'working'))
+  assert.equal((await hq.api(`repos/${repo.id}/test-cmd`, { cmd: 'true' })).status, 200)
+  await hq.api(`repos/${repo.id}/auto`, { on: true })
+  const t = (await hq.api('tickets', { featureId: f.id, title: 'one', size: 'S', spec: 'one.' })).json
+  await hq.hook(tpm.id, { hook_event_name: 'Stop', last_assistant_message: 'ok' })
+  const e = await waitFor(`an engineer on ${t.key}`, async () => (await hq.state()).agents.find((a: any) => a.role === 'engineer' && a.ticket_id === t.id && a.status === 'working'))
+  await hq.hook(e.id, exitPlanMode('Plan'))
+  const wt = path.join(dir, '.claude', 'worktrees', t.key); fs.writeFileSync(path.join(wt, 'one.txt'), 'x\n'); sh(wt, 'add', '.'); sh(wt, 'commit', '-qm', 'one')
+  const hook = path.join(bare, 'hooks', 'pre-receive')
+  fs.writeFileSync(hook, '#!/bin/sh\necho "remote: Permission to e2e/b587a.git denied to hq-e2e-bot." >&2\nexit 1\n', { mode: 0o755 })
+  await hq.mcp(e.id, 'update_handoff', { kind: 'before_pr', text: 'done' })
+  const refused = await hq.mcp(e.id, 'open_pr', { title: 'one', body: 'one.\n\n## Deviations from approved plan\nNone', feature_map_unchanged: true })
+  assert.equal(refused.isError, true); assert.match(refused.text, /HQ could not push/)
+  await waitFor('the stop', async () => (await hq.state()).repos.find((r: any) => r.id === repo.id).auto_stopped_why, 15_000)
+  fs.rmSync(hook) // the user gave the account Write access
+  const r = await hq.api(`tickets/${t.id}/push-again`, {}); assert.equal(r.status, 200, JSON.stringify(r.json))
+  assert.equal((await hq.state()).attention.find((a: any) => a.ticket_id === t.id && a.kind === 'push_failed' && !a.resolved_at), undefined)
+  assert.equal((await hq.api(`repos/${repo.id}/auto-resume`, {})).status, 200)
+  await waitFor('the merge after Resume', async () => (await hq.state()).tickets.find((x: any) => x.id === t.id)?.status === 'merged', 20_000)
+  assert.equal((await hq.state()).repos.find((r: any) => r.id === repo.id).auto_stopped_why, null)
+  await hq.api(`agents/${e.id}/stop`, {}).catch(() => {})
+})
+
 // Bug 280: HQ's own PR try on auto was refused, auto stopped with "HQ couldn't open a PR to merge T-01", but the ticket stayed `waiting`, so the box offered a
 // Make PR that failed once more before the link came. The ticket now lands as after a refused Make PR: `not_opened` with GitHub's form, Create PR ↗ on the box.
 const BOARD: string = '../../frontend/src/board.ts' // a plain string: the backend's typecheck stays out of the frontend's files (as src/prformlink.test.ts)

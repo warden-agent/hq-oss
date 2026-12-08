@@ -322,3 +322,92 @@ test('Bug 346, what it must not catch: a turn that also ended while HQ was down,
   const b = await agentNow(busy.tpm); assert.equal(b.status, 'working'); assert.equal(b.activity, 'Reading x/notes.md', 'what it does, not "Thinking"')
   assert.equal((await events(busy.tpm, 'agent.turn_started_away')).length, 0)
 })
+
+// Bug 581: a turn ends while HQ is down and another starts before HQ is back. The mod keeps the earlier turn's normal end for its reply
+// (`turn.earlier_end`, sent just ahead of the newer turn's start); HQ records that reply once and leaves the agent's state to the newer turn.
+const earlierLines = (a: any) => events(a, 'agent.earlier_turn_ended')
+
+test('Bug 581: a reply whose turn ended while HQ was down is recorded once when the next turn started before HQ was back, and the newer turn\'s work still shows', async () => {
+  const t = await tpmWithMod(); await startTurn(t, 'T1')
+  await hq.down()
+  await t.mod.step({ turnId: 'T1' }, { toolUses: [] })
+  await whileDown(t.mod, 'turn.complete', { turnId: 'T1', isAborted: false, reason: 'answer', answer: 'First b581.', durationMs: 900 })
+  await whileDown(t.mod, 'turn.start', { turnId: 'T2', text: 'a waiting message b581' }) // a queued message went in as the turn ended
+  await hq.up()
+  await hq.hook(t.tpm.id, { hook_event_name: 'PreToolUse', tool_name: 'Read', tool_input: { file_path: '/x/plan.md' } }) // T2's step, heard first
+  const asks = t.mod.asks(); t.mod.tick(); await waitFor('the mod\'s next ask', () => t.mod.asks() > asks); await turn()
+  await waitFor('the reply', async () => (await replies(t.tpm)).includes('First b581.'), 5000)
+  const a = await agentNow(t.tpm); assert.equal(a.status, 'working'); assert.equal(a.activity, 'Reading x/plan.md', 'the newer turn\'s step, not hidden')
+  assert.equal((await earlierLines(t.tpm)).length, 1); assert.equal(JSON.parse((await earlierLines(t.tpm))[0].payload).last, 'First b581.')
+  assert.equal((await events(t.tpm, 'hook.Stop')).length, 1, 'only the launch turn\'s: nothing that listens for a Stop hears the earlier turn\'s')
+  assert.equal((await events(t.tpm, 'agent.turn_over')).length, 0, 'no "Escape or No" line')
+  // the newer turn ends with HQ up: its own reply, idle
+  await hq.hook(t.tpm.id, { hook_event_name: 'Stop', last_assistant_message: 'Second b581.' })
+  await t.mod.fire('turn.complete', { turnId: 'T2', isAborted: false, reason: 'answer', answer: 'Second b581.', durationMs: 4000 })
+  assert.equal((await agentNow(t.tpm)).status, 'idle'); assert.deepEqual(await replies(t.tpm), ['Hello.', 'First b581.', 'Second b581.'])
+})
+
+test('Bug 581 with Bug 346: a turn typed and ended while HQ was down, then another typed that still goes: the reply, and the box shows working', async () => {
+  const t = await tpmWithMod(); assert.equal((await agentNow(t.tpm)).status, 'idle')
+  await hq.down()
+  await whileDown(t.mod, 'turn.start', { turnId: 'T1', text: 'typed b581' })
+  await whileDown(t.mod, 'turn.complete', { turnId: 'T1', isAborted: false, reason: 'answer', answer: 'Typed b581.', durationMs: 900 })
+  await whileDown(t.mod, 'turn.start', { turnId: 'T2', text: 'typed again b581' })
+  await backAndTick(t.mod)
+  await waitFor('the reply', async () => (await replies(t.tpm)).includes('Typed b581.'), 5000)
+  const a = await agentNow(t.tpm); assert.equal(a.status, 'working', 'T2 goes on'); assert.equal(a.activity, 'Thinking')
+  assert.equal((await events(t.tpm, 'agent.turn_started_away')).length, 1)
+  assert.deepEqual(await replies(t.tpm), ['Hello.', 'Typed b581.'])
+})
+
+test('Bug 581: two turns that both ended while HQ was down: both replies, in order, and idle', async () => {
+  const t = await tpmWithMod(); await startTurn(t, 'T1')
+  await hq.down()
+  await whileDown(t.mod, 'turn.complete', { turnId: 'T1', isAborted: false, reason: 'answer', answer: 'One b581.', durationMs: 900 })
+  await whileDown(t.mod, 'turn.start', { turnId: 'T2', text: 'next b581' })
+  await whileDown(t.mod, 'turn.complete', { turnId: 'T2', isAborted: false, reason: 'answer', answer: 'Two b581.', durationMs: 900 })
+  await backAndTick(t.mod)
+  await waitFor('both replies', async () => (await replies(t.tpm)).length === 3, 5000)
+  assert.deepEqual(await replies(t.tpm), ['Hello.', 'One b581.', 'Two b581.'])
+  const a = await agentNow(t.tpm); assert.equal(a.status, 'idle'); assert.equal(a.last_message, 'Two b581.', 'the latest turn\'s')
+  assert.equal((await events(t.tpm, 'agent.turn_started_away')).length, 0, 'never shown working')
+})
+
+test('Bug 581, what it must not catch: a Stop HQ heard, the same report twice, and an earlier turn that ended at a dialog, on an error or by Escape', async () => {
+  // T1's Stop got to HQ just before it went down; T2 started while it was down, and T2's Stop got to HQ once it was back, before the mod's tick
+  const heard = await tpmWithMod(); await startTurn(heard, 'T1')
+  await hq.hook(heard.tpm.id, { hook_event_name: 'Stop', last_assistant_message: 'Heard b581.' })
+  await hq.down()
+  await whileDown(heard.mod, 'turn.complete', { turnId: 'T1', isAborted: false, reason: 'answer', answer: 'Heard b581.', durationMs: 900 })
+  await whileDown(heard.mod, 'turn.start', { turnId: 'T2', text: 'quick b581' })
+  await hq.up()
+  await hq.hook(heard.tpm.id, { hook_event_name: 'Stop', last_assistant_message: 'Quick b581.' })
+  const asks = heard.mod.asks(); heard.mod.tick(); await waitFor('the mod\'s next ask', () => heard.mod.asks() > asks); await turn()
+  await waitFor('the earlier end in the log', async () => (await events(heard.tpm, 'mod.turn.earlier_end')).length === 1)
+  assert.deepEqual(await replies(heard.tpm), ['Hello.', 'Heard b581.', 'Quick b581.']); assert.equal((await earlierLines(heard.tpm)).length, 0)
+  assert.equal((await agentNow(heard.tpm)).status, 'idle'); assert.equal((await events(heard.tpm, 'agent.turn_started_away')).length, 0)
+  // the same earlier end twice (HQ took it, and its answer was lost on the way back): once
+  const twice = await tpmWithMod(); await startTurn(twice, 'T1'); await startLogged(twice.tpm, 'T1'); await msLater()
+  const end = { kind: 'turn.earlier_end', turnId: 'T1', agentId: null, isAborted: false, reason: 'answer', atTool: false, answer: 'Twice b581.', late: true, nextAt: Date.now() }
+  await hq.modEvent(twice.tpm.id, end); await hq.modEvent(twice.tpm.id, end)
+  assert.deepEqual(await replies(twice.tpm), ['Hello.', 'Twice b581.']); assert.equal((await earlierLines(twice.tpm)).length, 1)
+  assert.equal((await agentNow(twice.tpm)).status, 'working', 'its state is the newer turn\'s')
+  // ended at a tool call (Escape or No on its dialog), on an API error, by Escape: nothing kept, nothing recorded, no ⚠ for an error a new turn made moot
+  const dialog = await tpmWithMod(), error = await tpmWithMod(), esc = await tpmWithMod()
+  for (const x of [dialog, error, esc]) await startTurn(x, 'T1')
+  await hq.down()
+  await dialog.mod.step({ turnId: 'T1' }, { toolUses: [{ name: 'Read' }] })
+  await dialog.mod.fire('turn.complete', { turnId: 'T1', isAborted: false, reason: 'answer', answer: 'I will read b581.', durationMs: 900 })
+  await error.mod.fire('turn.complete', { turnId: 'T1', isAborted: false, reason: 'error', answer: '', durationMs: 900 })
+  await esc.mod.fire('turn.complete', { turnId: 'T1', isAborted: true, reason: 'aborted', answer: 'Half b581.', durationMs: 900 })
+  for (const x of [dialog, error, esc]) await x.mod.fire('turn.start', { turnId: 'T2', text: 'next b581' })
+  await hq.up()
+  for (const x of [dialog, error, esc]) { const n = x.mod.asks(); x.mod.tick(); await waitFor('the mod\'s next ask', () => x.mod.asks() > n) }
+  await turn()
+  for (const x of [dialog, error, esc]) {
+    assert.deepEqual(await replies(x.tpm), ['Hello.'], x.tpm.id); assert.equal((await events(x.tpm, 'mod.turn.earlier_end')).length, 0, x.tpm.id)
+    assert.equal((await events(x.tpm, 'hook.StopFailure')).length, 0, x.tpm.id); assert.equal((await openAlerts(x.tpm)).length, 0, x.tpm.id)
+    assert.equal((await agentNow(x.tpm)).status, 'working', x.tpm.id)
+  }
+  assert.equal((await agentNow(esc.tpm)).interrupted_at, null, 'an Escape a newer turn made moot (Bug 298)')
+})

@@ -23,7 +23,7 @@ import { ownLockDirs, projectCache, runProject, testCheckoutOf } from './cachedi
 import { git } from './reposync.ts'
 import { asPort, id, real } from './util.ts'
 import { ownFolder, plainFolder, readPlain, writePlain } from './safefs.mjs'
-import { seedPackages } from './worktrees.ts'
+import { deleteWorktree, seedPackages } from './worktrees.ts'
 import { installsPackages, npmLock, npmWorkspace, onPath, ownInstall, packageManager } from './apprun.ts'
 import { heldWords, partAsks } from './stepsok.ts'
 import { countWords, shownLine, summaryLines, testCounts, type Counts } from './testcounts.ts'
@@ -326,7 +326,8 @@ export const MACH_DENIED = '(deny mach-lookup (global-name "com.apple.coreservic
   + '"com.apple.keychainsharingmessagingd" "com.apple.coreservices.appleevents") (global-name-prefix "com.apple.lsd") (global-name-prefix "com.apple.securityd"))'
 /** Bug 560: a run may open terminals of its own (tmux, `script`, node-pty: macOS's /dev/ptmx), and no other: the terminals the user's shells and HQ's agents
  *  are in (/dev/ttys*) are neither read (what is typed there) nor written. macOS marks the one a program opened through /dev/ptmx as that program's
- *  ("com.apple.sandbox.pty", as Apple's own app profile does). Later rules win, so the allow for its own comes after the deny. */
+ *  ("com.apple.sandbox.pty", as Apple's own app profile does). Later rules win, so the allow for its own comes after the deny. Both of HQ's Mac sandboxes
+ *  take them, after their write rules: a test run's (sandboxProfile) and the UI tester's browser's (browserProfile, Bug 583). */
 export const TERMINALS = ['(allow pseudo-tty)', '(allow file-read* file-write* file-ioctl (literal "/dev/ptmx"))',
   '(deny file-read* file-write* (regex #"^/dev/ttys[0-9]+$"))',
   '(allow file-read* file-write* file-ioctl (require-all (regex #"^/dev/ttys[0-9]+$") (extension "com.apple.sandbox.pty")))']
@@ -394,6 +395,7 @@ export function browserProfile(dir: string, port: number, project: string): stri
   const hidden = [...hiddenPaths(), real(project)].map((p) => `(subpath ${q(p)})`).join(' '), d = q(real(dir)), at = asPort(port, 'the app') // Bug 486
   return ['(version 1)', '(allow default)', '(deny file-write*)',
     `(allow file-write* (subpath ${d}) (literal "/dev/null") (literal "/dev/zero") (literal "/dev/stdout") (literal "/dev/stderr") (regex #"^/dev/fd/"))`,
+    ...TERMINALS, // Bug 583: under (allow default) it could read the user's terminals, what is typed in them
     `(deny file-read* ${hidden})`, MACH_DENIED,
     '(deny network-outbound)', `(allow network-outbound (remote ip "localhost:${at}") (remote unix-socket (subpath ${d})))`,
     ...hqPorts().map((p) => `(deny network-bind (local ip "*:${p}"))`),
@@ -658,9 +660,8 @@ async function dropWorktree(repoPath: string, wt: string): Promise<void> {
   // .git names this worktree)
   if (!plainFolder(wt)) fs.rmSync(wt, { force: true })
   if (fs.existsSync(wt)) await killUnder(wt).catch(() => []) // a run that outlived its backend: on a Mac its working folder is all that still names it (Bug 69)
-  await git(repoPath, ['worktree', 'remove', '--force', wt]).catch(() => {})
-  fs.rmSync(wt, { recursive: true, force: true }); releaseCopy(wt) // Bug 410: what its app was given is free again, once nothing runs there
-  await git(repoPath, ['worktree', 'prune']).catch(() => {})
+  await deleteWorktree(repoPath, wt) // Bug 580: never through a folder swapped for a link as it goes
+  releaseCopy(wt) // Bug 410: what its app was given is free again, once nothing runs there
 }
 /** What a backend that stopped mid-test left behind. */
 export async function sweepTestWorktrees(repoPath: string): Promise<void> {
