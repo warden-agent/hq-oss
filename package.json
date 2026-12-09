@@ -2,7 +2,7 @@
   "name": "@prophetic_bobba/hq",
   "private": false,
   "license": "MIT",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "HQ: local multi-agent Claude Code control room",
   "engines": {
     "node": ">=25"
