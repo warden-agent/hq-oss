@@ -775,7 +775,10 @@ test('Bug 564: CLAUDE.md files and plugins: sandbox rules by the project\'s own 
 test('Bug 562: engineers\' and the Launch helper\'s Go builds stamp no commit, and Go may read its own counters folder, never write it', () => {
   // the folder on each system: a Mac's Application Support, else XDG_CONFIG_HOME when it is a full path, else ~/.config
   assert.equal(goTelemetryDir('darwin', '/h', '/x'), '/h/Library/Application Support/go/telemetry')
-  assert.equal(goTelemetryDir('linux', '/h', undefined), '/h/.config/go/telemetry'); assert.equal(goTelemetryDir('linux', '/h', '/x/cfg'), '/x/cfg/go/telemetry')
+  // XDG_CONFIG_HOME unset: an undefined argument takes its default, process.env.XDG_CONFIG_HOME, which GitHub's Linux runners set (/home/runner/.config)
+  const xdg = process.env.XDG_CONFIG_HOME; delete process.env.XDG_CONFIG_HOME
+  try { assert.equal(goTelemetryDir('linux', '/h', undefined), '/h/.config/go/telemetry') } finally { if (xdg !== undefined) process.env.XDG_CONFIG_HOME = xdg }
+  assert.equal(goTelemetryDir('linux', '/h', '/x/cfg'), '/x/cfg/go/telemetry')
   assert.equal(goTelemetryDir('linux', '/h', 'rel'), '/h/.config/go/telemetry')
   const saved = { GOFLAGS: process.env.GOFLAGS, HQ_AGENT_ENV: process.env.HQ_AGENT_ENV, HOME: process.env.HOME, XDG_CONFIG_HOME: process.env.XDG_CONFIG_HOME }
   try {

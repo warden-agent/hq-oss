@@ -91,13 +91,15 @@ export async function main(argv) {
   }
   const state = { pid: process.pid, port, sock, version, started: Date.now() }
   fs.writeFileSync(`${stateFile}.${process.pid}`, JSON.stringify(state), { mode: 0o600 }); fs.renameSync(`${stateFile}.${process.pid}`, stateFile)
-  const readyFd = Number(process.env.HQ_KEEPER_READY_FD) // the backend that started it waits on this pipe (keeper.ts startKeeper)
-  if (readyFd > 2) try { fs.writeSync(readyFd, 'listening\n'); fs.closeSync(readyFd) } catch { /* that backend has gone */ }
   const leave = (code) => {
     try { if (JSON.parse(fs.readFileSync(stateFile, 'utf8')).pid === process.pid) fs.rmSync(stateFile) } catch { /* gone or another's */ }
     process.exit(code)
   }
+  // before it says it is ready: a SIGTERM sent as soon as it has said so was otherwise taken by the system's default, which ends the keeper with no
+  // exit code and leaves its state file behind (GitHub's Linux runners, 2026-12-05 and 2026-12-09)
   process.on('SIGTERM', () => leave(0)); process.on('SIGINT', () => leave(0)); process.on('SIGHUP', () => {}) // a closed terminal is no reason to go
+  const readyFd = Number(process.env.HQ_KEEPER_READY_FD) // the backend that started it waits on this pipe (keeper.ts startKeeper)
+  if (readyFd > 2) try { fs.writeSync(readyFd, 'listening\n'); fs.closeSync(readyFd) } catch { /* that backend has gone */ }
   let busy = false
   setInterval(async () => {
     if (busy) return; busy = true

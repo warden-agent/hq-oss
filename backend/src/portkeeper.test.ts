@@ -157,6 +157,20 @@ const waitUntil = async (what: string, ok: () => boolean | Promise<boolean>, ms 
   for (const end = Date.now() + ms; !(await ok());) { if (Date.now() > end) throw new Error(`timed out waiting for ${what}`); await new Promise((r) => setTimeout(r, 20)) }
 }
 const words = (cap: number) => `HQ's hooks port refuses more than ${cap} connections at once; this one was closed. Try again shortly.\n`
+/** The keeper frees a connection's place once its own side has seen it close, which on a busy machine comes just after the caller's (GitHub's Linux
+ *  runners, 2026-12-08 and 2026-12-09). A step that needs a place a connection has just left is tried again while the keeper refuses it for its cap. */
+const REFUSED = Symbol('refused for the cap')
+async function whenFree<T>(what: string, attempt: () => Promise<T | typeof REFUSED>): Promise<T> {
+  for (const end = Date.now() + 10_000; ;) {
+    const r = await attempt(); if (r !== REFUSED) return r
+    if (Date.now() > end) throw new Error(`timed out waiting for a place for ${what}`); await new Promise((res) => setTimeout(res, 20))
+  }
+}
+/** A fetch through the keeper, or REFUSED when it was refused for the cap, in the cap's own words (a 503 for anything else fails). */
+const capped = async (cap: number, url: string, init?: RequestInit) => {
+  const r = await fetch(url, init); if (r.status !== 503) return r
+  assert.equal(await r.text(), words(cap)); return REFUSED
+}
 const hasV6 = async () => await tryListen(0, '::1') === null
 
 test('Bug 590: past its cap the keeper answers 503 in plain words and hands the backend nothing; 127.0.0.1 and ::1 count together; then all is as before', async () => {
@@ -184,11 +198,16 @@ test('Bug 590: the keeper closes a connection that sends nothing, and one the ba
     assert.match(idle.said(), /^HTTP\/1\.1 408 Request Timeout\r\n/); assert.ok(idle.said().endsWith('\r\n\r\nHQ closes a connection that sends nothing.\n'), idle.said())
     // Held by the backend longer than the idle limit, as a waiting permission or `next` is: answered whole
     const close = { headers: { connection: 'close' } } // cap 1: a kept-alive connection would hold the only place
-    assert.equal(await (await fetch(`http://127.0.0.1:${k.port}/next?ms=800`, close)).text(), 'ok /next?ms=800')
+    const next = await whenFree('/next', () => capped(1, `http://127.0.0.1:${k.port}/next?ms=800`, close))
+    assert.equal(await next.text(), 'ok /next?ms=800')
     // A caller that reads its answer and never closes its side: the backend has closed, so the keeper closes it in full and frees its place
-    const half = await rawConn(k.port, '127.0.0.1', true)
-    half.c.write('GET /x HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n')
-    await waitUntil('the answer', () => half.said().includes('ok /x'))
+    const half = await whenFree('the caller that keeps its side open', async () => {
+      const h = await rawConn(k.port, '127.0.0.1', true)
+      h.c.write('GET /x HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n')
+      await waitUntil('the answer', () => h.said().includes('ok /x') || h.said().endsWith(`\r\n\r\n${words(1)}`))
+      if (h.said().includes('ok /x')) return h
+      assert.match(h.said(), /^HTTP\/1\.1 503 Service Unavailable\r\n/); h.c.destroy(); return REFUSED
+    })
     await waitUntil('its place free again', async () => (await fetch(`http://127.0.0.1:${k.port}/after`, close)).status === 200)
     half.c.destroy()
   } finally { await be.close() }
@@ -226,7 +245,8 @@ test('Bug 590: across a backend restart the keeper\'s places come free: requests
   assert.deepEqual(await Promise.all(inFlight), ['dropped', 'dropped'])
   be = await holdingBackend(k.sock)
   try {
-    assert.deepEqual(await Promise.all([1, 2].map(() => fetch(`http://127.0.0.1:${k.port}/back`).then((r) => r.status))), [200, 200])
+    const back = () => whenFree('/back', () => capped(2, `http://127.0.0.1:${k.port}/back`)).then((r) => r.status)
+    assert.deepEqual(await Promise.all([back(), back()]), [200, 200])
   } finally { await be.close() }
 })
 
