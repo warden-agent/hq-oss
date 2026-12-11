@@ -319,8 +319,11 @@ test('a plan check: a restart while HQ\'s reader has the plan; the board says HQ
   await waitFor('the check of main to end', async () => (await testing(p)) === '', 20_000) // one action at a time
   const planCheck = async () => { const r = (await hq.state()).reviews.find((x: any) => x.ticket_id === t.id && x.status === 'open'); return r?.plan_check ? JSON.parse(r.plan_check) : null }
   hq.hook(e.id, exitPlanMode(text)).catch(() => {}) // its call goes with the backend
-  await waitFor('the reader to have it', async () => (await planCheck())?.state === 'checking')
-  const readers = () => fs.readFileSync(path.join(hq.home, 'fake-checks.jsonl'), 'utf8').trim().split('\n').length
+  // the readers of this plan, by their own log (HQ's one is shared by every test here). HQ says "checking" as it starts a reader, a moment before the
+  // reader has read the plan and logged it: a restart in between ended it unlogged, and the fresh one was then the first (CI, 2026-12-11)
+  const log = path.join(hq.home, 'fake-checks.jsonl')
+  const readers = () => fs.existsSync(log) ? fs.readFileSync(log, 'utf8').split('\n').filter((l) => l.includes('hold b293-answer')).length : 0
+  await waitFor('the reader to have it', async () => (await planCheck())?.state === 'checking' && readers() === 1)
   const was = await restartMidway(p.repo.id)
   assert.ok(was.some((l) => /plan check/i.test(l)), `the board said HQ checks its plan:\n${was.join('\n')}`)
   await waitFor('a fresh reader', () => readers() === 2, 10_000)

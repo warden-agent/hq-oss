@@ -1743,7 +1743,8 @@ test('a plan check ends with what it was for: a restart reads the plan afresh, a
   const p = await project('planstop'), t = await withCriteria(p, 'Adding', CRIT); await turnEnds(p)
   const e = await engineer(t), text = 'Plan.\nFAKE-CHECK: hang', gone = ended
   plan(e, text).catch(() => {}) // its connection goes with the backend
-  await waitFor('the reader to have it', async () => (await planCheck(t))?.state === 'checking'); const first = readerCalls()[0].pid
+  // HQ says "checking" as it starts the reader, a moment before the reader has read the plan and logged its call (CI, 2026-12-11): both, then
+  await waitFor('the reader to have it', async () => (await planCheck(t))?.state === 'checking' && readerCalls().length === 1); const first = readerCalls()[0].pid
   await hq.restart(); await waitFor('the first reader to end', () => gone(first), 5000)
   const held = plan(e, text) // Claude Code asks again, and is held for the same review
   await waitFor('a fresh read', async () => readerCalls().length === 2 && (await planCheck(t))?.state === 'checking'); const second = readerCalls()[1].pid
@@ -1759,7 +1760,7 @@ test('a plan check ends with what it was for: a restart reads the plan afresh, a
 async function readerOnPlan(name: string) {
   const p = await project(name), t = await withCriteria(p, 'Adding', CRIT); await turnEnds(p)
   const e = await engineer(t); plan(e, 'Plan.\nFAKE-CHECK: hang').catch(() => {}) // the engineer is stopped below: its held call ends with it
-  await waitFor('the reader to have it', async () => (await planCheck(t))?.state === 'checking')
+  await waitFor('the reader to have it', async () => (await planCheck(t))?.state === 'checking' && readerCalls().length === 1) // its pid: once it has logged
   return { p, t, e, pid: readerCalls()[0].pid as number }
 }
 const gone = ended
