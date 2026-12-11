@@ -98,6 +98,6 @@ jobs:
         env:
           DIST_TAG: ${{ needs.gate.outputs.dist_tag }}
         run: |
-          set -- release-package/*.tgz
+          set -- ./release-package/*.tgz # ./ makes it a file to npm: `folder/name.tgz` is GitHub's `user/repo` to it (npm 11.12.1, 2026-12-11)
           [ "$#" = 1 ] && [ -f "$1" ] || { echo "::error::expected one tarball from pack, found: $*"; exit 1; }
           npm publish "$1" --provenance --access public --tag "$DIST_TAG"

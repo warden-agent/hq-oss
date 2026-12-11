@@ -69,6 +69,7 @@ test('every workflow pins its actions to commits, keeps no git token, has time l
   assert.match(ci, /^ {6}- name: No known high or critical advisory in what HQ ships\n {8}run: npm audit --omit=dev --audit-level=high$/m)
   const rel = fs.readFileSync(path.join(dir, 'release.yml'), 'utf8')
   assert.match(rel, /npm publish "\$1" --provenance --access public --tag "\$DIST_TAG"/)
+  assert.match(rel, /^ {10}set -- \.\/release-package\/\*\.tgz /m) // the tarball as a path: without ./ npm took it for a GitHub repo and cloned it
   assert.equal(rel.match(/npm publish/g)!.length, 1)
   assert.equal(rel.match(/^ {4}if: needs\.gate\.outputs\.publish == 'true'/gm)!.length, 3) // ci, pack and publish wait on the gate
 })
