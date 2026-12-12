@@ -55,6 +55,21 @@ const check = (files: Record<string, string>, o: { need?: string[]; pkg?: object
 }) as string[]
 
 test('a package with all it needs, and nothing else, passes', () => { assert.deepEqual(check(good()), []) })
+test('package.json may name its repository (npm matches it to the one that built a package with provenance): that exact URL, there only', () => {
+  PRIVATE.add(hash('zzplanted'))
+  try {
+    const url = 'git+https://github.com/zzplanted-bot/hq-oss.git', withRepo = { ...pkg, name: '@x/hq', repository: { type: 'git', url } }
+    const json = (o: object) => JSON.stringify(o)
+    assert.deepEqual(check({ ...good(), 'package.json': json(withRepo) }, { pkg: withRepo }), [])
+    assert.deepEqual(check({ ...good(), 'package.json': json({ ...withRepo, repository: url }) }, { pkg: { ...withRepo, repository: url } }), []) // npm's short form
+    // the same URL in another file, another URL in package.json, the word on its own there: each still fails
+    assert.match(check({ ...good(), 'package.json': json(withRepo), 'README.md': `Source: ${url}` }, { pkg: withRepo }).join('\n'), /^README\.md holds a private name/m)
+    const other = { ...withRepo, homepage: 'https://github.com/zzplanted-bot/other' }
+    assert.match(check({ ...good(), 'package.json': json(other) }, { pkg: other }).join('\n'), /^package\.json holds a private name/m)
+    const author = { ...withRepo, author: 'zzplanted' }
+    assert.match(check({ ...good(), 'package.json': json(author) }, { pkg: author }).join('\n'), /^package\.json holds a private name/m)
+  } finally { PRIVATE.delete(hash('zzplanted')) }
+})
 test('what HQ needs to run, missing: a needed file, the command, the install step, an import, a dependency, the shrinkwrap', () => {
   const drop = (f: string) => { const g = good(); delete g[f]; return g }
   assert.match(check(drop('backend/dist/hookwait.mjs')).join('\n'), /hookwait\.mjs is missing: HQ needs it/)

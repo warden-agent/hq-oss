@@ -4,6 +4,10 @@
   "license": "MIT",
   "version": "0.1.1",
   "description": "HQ: local multi-agent Claude Code control room",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/warden-agent/hq-oss.git"
+  },
   "engines": {
     "node": ">=25"
   },
